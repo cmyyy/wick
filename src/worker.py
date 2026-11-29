@@ -357,6 +357,13 @@ def _watchdog(conn, inflight: dict[int, dict]) -> None:
     stop the lease, settle the event per attempts, and let the thread go. Its
     late writes are fenced; the child still ends on agent's own timeouts.
 
+    "The worker never has one" means no reusable pid kill exists in this repo:
+    eval/reliability.py:179-186 does run `taskkill /F /T`, but only because its
+    own start_worker() got a Popen and kept proc.pid. actions.py:73 and :101 use
+    subprocess.run the same way agent.run_prompt does, so they have no pid to
+    hand on either. A tree kill here would start from a new Popen, not a shorter
+    path through an existing one.
+
     Freeing the slot is the point. MAX_HANDLERS slots consumed by zombie attempts
     is head-of-line blocking one level up: the queue would stall again after
     three hangs, just later.
@@ -402,8 +409,14 @@ def run_once(conn, on_tick=None) -> int:
     writing after the connection closed.
 
     on_tick is what serve() passes so the outbox keeps moving while a slow
-    handler is still running. Without it, deliveries produced by the fast events
-    would wait for the hung one -- the same head-of-line block, one layer up.
+    handler is still running. It fires on EVERY pass, not only when one settles:
+    a hung handler settles nothing, so gating it on `settled` would make the
+    drain wait for exactly the hang it is meant to outlive -- and serve() cannot
+    do the work itself either, because run_once does not return until the hang
+    ends. Every queued delivery (an approval decided elsewhere, a retry coming
+    due) would sit for the whole hang: the same head-of-line block, one layer up.
+    HANDLER_SETTLE bounds how often this fires, and outbox.drain claims under a
+    lease, so an empty pass costs a SELECT.
 
     Every write after handle() is fenced on the claim. If the lease was reclaimed
     and handed to another worker meanwhile, this attempt's result is superseded:
@@ -416,7 +429,7 @@ def run_once(conn, on_tick=None) -> int:
         settled = _collect(conn, inflight)
         processed += settled
         _watchdog(conn, inflight)
-        if settled and on_tick is not None:
+        if on_tick is not None:
             on_tick()
         if inflight:
             # A crashed worker's claim becomes visible while we are busy, not
@@ -785,6 +798,53 @@ def _selftest() -> int:
         assert snapshot.get("hol-2") == "done" and snapshot.get("hol-3") == "done", \
             f"卡死那条还在跑时，后两条没完成: {snapshot}"
 
+        # #26 review S1: the drain has to move DURING the hang, not when it ends.
+        # A delivery that becomes due while a handler is hung -- an approval decided
+        # in the panel, a retry coming due -- used to wait for the whole hang: with
+        # `if settled and on_tick`, a hang settles nothing, so on_tick never fired
+        # (path A); and serve() cannot reach its own _deliver() either, because
+        # run_once does not return until the hang ends (path B). Restore the old
+        # condition and this block goes red instead of the worker stalling outbox.
+        s1_hang = threading.Event()
+        s1_drained: list[tuple[str, str]] = []
+
+        def s1_target(conn, event):
+            if event["source_id"] == "s1-hang":
+                s1_hang.wait(60)
+            return f"[test] 处理了 {event['source_id']}"
+
+        hang_id, _ = db.enqueue(conn, "followup", "s1-hang", {"title": "卡死在跑的那条"})
+
+        def s1_add_mid_hang() -> None:
+            give_up = time.monotonic() + 5.0
+            while time.monotonic() < give_up:  # only once the hang is really running
+                with db.LOCK:
+                    now_status = conn.execute("SELECT status FROM events WHERE id=?",
+                                              (hang_id,)).fetchone()["status"]
+                if now_status == "running":
+                    break
+                time.sleep(0.01)
+            db.add_delivery(conn, hang_id, "[test] 卡死期间排队的投递")
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not any("卡死期间排队" in b for b, _ in s1_drained):
+                time.sleep(0.02)  # give the drain its tick
+            s1_hang.set()         # release only after the drain had its chance
+
+        def s1_send(body: str, channel: str = "feishu") -> None:
+            with db.LOCK:  # status at the instant of the send, not afterwards
+                status = conn.execute("SELECT status FROM events WHERE id=?",
+                                      (hang_id,)).fetchone()["status"]
+            s1_drained.append((body, status))
+
+        threading.Thread(target=s1_add_mid_hang, daemon=True).start()
+        handle = s1_target
+        assert run_once(conn, on_tick=lambda: outbox.drain(conn, send_fn=s1_send)) == 1
+        assert any("卡死期间排队" in b for b, _ in s1_drained), \
+            "卡死期间排队的投递一直没被 drain：on_tick 又被 settled 挡住了"
+        sent_status = [st for b, st in s1_drained if "卡死期间排队" in b][0]
+        assert sent_status == "running", \
+            f"投递等到卡死那条结束才发出去（发送时事件状态 {sent_status}）"
+
         # #26 task 2: a subprocess timeout is not a verdict on the event. First timeout
         # retries (pending), second one fails -- otherwise one network/model hiccup
         # pins the event as failed and a human has to run `cli.py retry`.
@@ -956,6 +1016,7 @@ def _selftest() -> int:
 
     print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / 租约心跳 / "
           "失败隔离 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
+          "卡死期间排队的投递照常发出 / "
           "超时首次回 pending、二次 failed / 看门狗让出槽位 / 超时原因链两种包装 / "
           "--once 回收且暂停真挡住 / 审批三道门 / 常驻循环真发出投递")
 

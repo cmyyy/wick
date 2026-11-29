@@ -42,6 +42,12 @@ from typing import Any
 # inserting 200 rows each, landed 47 of 400. So every operation below runs under
 # this lock: it serializes the DB layer, not the work (each call is a statement or
 # two).
+#
+# Ceiling: one connection and one process-wide lock, held across conn.execute()
+# itself. Another process holding the write lock (cli.py, server.py) parks every
+# thread here on sqlite's 30s busy timeout, and no in-process concurrency buys
+# throughput back. Higher concurrency needs a connection per thread, or WAL plus
+# retry-on-busy, not a smaller lock.
 LOCK = threading.RLock()
 
 
@@ -672,9 +678,44 @@ def _selftest() -> int:
             "老库升级后旧事件领不到了"
         c.close()
 
+    # #26 review S4: LOCK is load-bearing, so the self-check has to notice its
+    # absence. Nothing else here writes from two threads at once (the heartbeat
+    # thread is deliberately kept off the main thread's write windows), so
+    # deleting every @locked used to leave --checks all green -- a lock asserted
+    # only in a comment. Small on purpose: it must red, not reproduce the
+    # reviewer's 3x9x300.
+    cc = connect(":memory:")
+    THREADS, ROUNDS = 3, 60
+    faults: list[BaseException] = []
+    ids: list[int] = []
+
+    def hammer(tag: str) -> None:
+        try:
+            for i in range(ROUNDS):
+                ids.append(add_delivery(cc, None, f"{tag}-{i}"))
+                set_meta(cc, f"k:{tag}:{i}", str(i))
+        except BaseException as exc:  # noqa: BLE001 - the point is to record it
+            faults.append(exc)
+
+    crew = [threading.Thread(target=hammer, args=(f"w{n}",)) for n in range(THREADS)]
+    for th in crew:
+        th.start()
+    for th in crew:
+        th.join()
+    assert not faults, f"并发写抛异常（{len(faults)} 次，首个）: {faults[0]!r}"
+    want = THREADS * ROUNDS
+    got = cc.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"]
+    assert got == want, f"并发写丢了投递：{got} 行，应为 {want}"
+    got_meta = cc.execute("SELECT COUNT(*) c FROM meta").fetchone()["c"]
+    assert got_meta == want, f"并发写丢了 meta：{got_meta} 行，应为 {want}"
+    # lastrowid is read off the connection too: without the lock one insert can
+    # report another thread's id, which would make callers target the wrong row.
+    assert len(set(ids)) == want, f"并发写拿到重复 id：{len(set(ids))}/{want}"
+    cc.close()
+
     conn.close()
     print("db.py selftest OK: 去重 / 原子领取 / 租约心跳 / 状态流转 / 崩溃恢复 / 写路径 fence / "
-          "审批去重 / 定时器 due_at / 迁移幂等")
+          "审批去重 / 定时器 due_at / 迁移幂等 / 并发写零丢行零异常（LOCK 在位）")
     return 0
 
 
