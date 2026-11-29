@@ -21,13 +21,44 @@ sharding by source_type, not more workers on one inbox.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+# One connection is shared by the worker's main thread, every handler thread and
+# each attempt's heartbeat thread (#26). pysqlite's transaction state belongs to
+# the CONNECTION, not to the thread: two threads committing at once can commit
+# each other's half-finished `execute(); commit()` pair, and the loser raises
+# `OperationalError: cannot commit - no transaction is active` (or `not an
+# error`) after its write has already been swallowed. Measured: two threads doing
+# 300 add_delivery()/set_meta() calls through this module on one connection raised
+# once and lost nothing only by luck -- the same loop one level down, two threads
+# inserting 200 rows each, landed 47 of 400. So every operation below runs under
+# this lock: it serializes the DB layer, not the work (each call is a statement or
+# two).
+#
+# Ceiling: one connection and one process-wide lock, held across conn.execute()
+# itself. Another process holding the write lock (cli.py, server.py) parks every
+# thread here on sqlite's 30s busy timeout, and no in-process concurrency buys
+# throughput back. Higher concurrency needs a connection per thread, or WAL plus
+# retry-on-busy, not a smaller lock.
+LOCK = threading.RLock()
+
+
+def locked(fn):
+    """Serialise one DB operation on the shared connection. See LOCK."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
 
 DEFAULT_DB = Path(os.environ.get("WICK_DB") or Path.home() / ".wick" / "wick.db")
 
@@ -146,6 +177,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 # ------------------------------------------------------------------ events
 
+@locked
 def enqueue(conn: sqlite3.Connection, source_type: str, source_id: str,
             payload: dict[str, Any] | None = None, *,
             due_at: str | None = None) -> tuple[int | None, bool]:
@@ -212,6 +244,7 @@ def schedule_followup(conn: sqlite3.Connection, when: str,
                    {"title": note, "text": note, "due_at": ts}, due_at=ts)
 
 
+@locked
 def claim_next(conn: sqlite3.Connection, worker_id: str, *,
                exclude_sources: tuple[str, ...] | None = None) -> sqlite3.Row | None:
     """Atomically claim one pending event that is due now.
@@ -245,6 +278,7 @@ def claim_next(conn: sqlite3.Connection, worker_id: str, *,
     return row
 
 
+@locked
 def heartbeat(conn: sqlite3.Connection, event_id: int, worker_id: str) -> bool:
     """Renew the lease on one in-flight event. False when it is no longer ours.
 
@@ -259,6 +293,7 @@ def heartbeat(conn: sqlite3.Connection, event_id: int, worker_id: str) -> bool:
     return cur.rowcount == 1
 
 
+@locked
 def finish_event(conn: sqlite3.Connection, event_id: int, status: str,
                  worker_id: str, attempts: int, error: str | None = None) -> bool:
     """Complete one in-flight event. False when the claim is no longer ours.
@@ -279,6 +314,7 @@ def finish_event(conn: sqlite3.Connection, event_id: int, status: str,
     return cur.rowcount == 1
 
 
+@locked
 def requeue_stale(conn: sqlite3.Connection) -> int:
     """Reclaim events whose worker stopped beating (kill -9, crash, power loss).
 
@@ -307,6 +343,7 @@ def requeue_stale(conn: sqlite3.Connection) -> int:
 
 # -------------------------------------------------------------- deliveries
 
+@locked
 def add_delivery(conn: sqlite3.Connection, event_id: int | None, body: str,
                  channel: str = "feishu") -> int:
     cur = conn.execute(
@@ -319,6 +356,7 @@ def add_delivery(conn: sqlite3.Connection, event_id: int | None, body: str,
 
 # --------------------------------------------------------------- approvals
 
+@locked
 def request_approval(conn: sqlite3.Connection, event_id: int | None, action: str,
                      detail: dict[str, Any] | None = None, *,
                      worker_id: str | None = None,
@@ -360,6 +398,7 @@ def request_approval(conn: sqlite3.Connection, event_id: int | None, action: str
     return aid
 
 
+@locked
 def decide_approval(conn: sqlite3.Connection, approval_id: int, approved: bool) -> None:
     status = "approved" if approved else "rejected"
     cur = conn.execute(
@@ -371,6 +410,7 @@ def decide_approval(conn: sqlite3.Connection, approval_id: int, approved: bool) 
         raise ValueError(f"审批 {approval_id} 不在 waiting 状态，无法决策")
 
 
+@locked
 def approved_undone(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     """Approvals the user said yes to that have not been carried out yet."""
     return conn.execute(
@@ -378,6 +418,7 @@ def approved_undone(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+@locked
 def mark_executed(conn: sqlite3.Connection, approval_id: int, error: str | None = None) -> None:
     """Record that an approved action ran, or failed trying. Either way it is not retried blindly."""
     if error:
@@ -393,11 +434,13 @@ def mark_executed(conn: sqlite3.Connection, approval_id: int, error: str | None 
 
 # ----------------------------------------------------- meta (watermarks)
 
+@locked
 def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
     row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
     return row["value"] if row else None
 
 
+@locked
 def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute(
         "INSERT INTO meta (key, value, updated_at) VALUES (?,?,?) "
@@ -635,9 +678,44 @@ def _selftest() -> int:
             "老库升级后旧事件领不到了"
         c.close()
 
+    # #26 review S4: LOCK is load-bearing, so the self-check has to notice its
+    # absence. Nothing else here writes from two threads at once (the heartbeat
+    # thread is deliberately kept off the main thread's write windows), so
+    # deleting every @locked used to leave --checks all green -- a lock asserted
+    # only in a comment. Small on purpose: it must red, not reproduce the
+    # reviewer's 3x9x300.
+    cc = connect(":memory:")
+    THREADS, ROUNDS = 3, 60
+    faults: list[BaseException] = []
+    ids: list[int] = []
+
+    def hammer(tag: str) -> None:
+        try:
+            for i in range(ROUNDS):
+                ids.append(add_delivery(cc, None, f"{tag}-{i}"))
+                set_meta(cc, f"k:{tag}:{i}", str(i))
+        except BaseException as exc:  # noqa: BLE001 - the point is to record it
+            faults.append(exc)
+
+    crew = [threading.Thread(target=hammer, args=(f"w{n}",)) for n in range(THREADS)]
+    for th in crew:
+        th.start()
+    for th in crew:
+        th.join()
+    assert not faults, f"并发写抛异常（{len(faults)} 次，首个）: {faults[0]!r}"
+    want = THREADS * ROUNDS
+    got = cc.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"]
+    assert got == want, f"并发写丢了投递：{got} 行，应为 {want}"
+    got_meta = cc.execute("SELECT COUNT(*) c FROM meta").fetchone()["c"]
+    assert got_meta == want, f"并发写丢了 meta：{got_meta} 行，应为 {want}"
+    # lastrowid is read off the connection too: without the lock one insert can
+    # report another thread's id, which would make callers target the wrong row.
+    assert len(set(ids)) == want, f"并发写拿到重复 id：{len(set(ids))}/{want}"
+    cc.close()
+
     conn.close()
     print("db.py selftest OK: 去重 / 原子领取 / 租约心跳 / 状态流转 / 崩溃恢复 / 写路径 fence / "
-          "审批去重 / 定时器 due_at / 迁移幂等")
+          "审批去重 / 定时器 due_at / 迁移幂等 / 并发写零丢行零异常（LOCK 在位）")
     return 0
 
 

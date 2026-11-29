@@ -27,6 +27,8 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
+import db  # for the shared connection lock: see db.LOCK (#26)
+
 log = logging.getLogger("wick.outbox")
 
 # 20 a day by default: a busy day must not turn the channel into a firehose.
@@ -138,6 +140,7 @@ def send(body: str, channel: str = "feishu", cmd: str | None = None) -> str:
     return (p.stdout or "").strip()
 
 
+@db.locked
 def transition(conn: sqlite3.Connection, delivery_id: int, to_status: str, *,
                attempts: int | None = None, next_attempt_at: str | None = None,
                sent_at: str | None = None) -> None:
@@ -164,6 +167,7 @@ def transition(conn: sqlite3.Connection, delivery_id: int, to_status: str, *,
                          f"{row['status']} → {to_status} 未生效")
 
 
+@db.locked
 def claim(conn: sqlite3.Connection, delivery_id: int, now: datetime,
           lease: int = CLAIM_LEASE) -> sqlite3.Row | None:
     """Reserve one due delivery for this drain; None if another drain got it.
@@ -205,10 +209,13 @@ def drain(conn: sqlite3.Connection, *, limit: int | None = None,
     now = now_dt or datetime.now(timezone.utc)
     now_s = _iso(now)
 
-    # Yesterday's throttled rows become candidates again at their due time.
-    conn.execute("UPDATE deliveries SET status='queued' "
-                 "WHERE status='throttled' AND next_attempt_at <= ?", (now_s,))
-    conn.commit()
+    # Yesterday's throttled rows become candidates again at their due time. The
+    # lock covers the write only: send_fn below can take minutes (SEND_TIMEOUT),
+    # and holding the shared connection that long would freeze every handler.
+    with db.LOCK:
+        conn.execute("UPDATE deliveries SET status='queued' "
+                     "WHERE status='throttled' AND next_attempt_at <= ?", (now_s,))
+        conn.commit()
 
     stats = {"sent": 0, "throttled": 0, "failed": 0, "retrying": 0}
     due = conn.execute(
