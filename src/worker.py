@@ -1,8 +1,18 @@
-"""wick worker: single-process, serial consumer of the events table.
+"""wick worker: single-process consumer of the events table.
 
-One active worker per inbox (upstream advice). Serial is not conservatism: two
-concurrent runs would touch the same files. Real parallelism means sharding by
-source_type, not adding threads here.
+One active worker per inbox (upstream advice). Handlers run on their own threads
+(#26) so a hung subprocess cannot freeze the queue behind it, but a drain is
+capped at MAX_HANDLERS: this is not a parallel executor, it is "one stuck event
+must not block the next one". Two runs cannot touch the same files because every
+attempt gets its own worktree (sandbox.create). Real parallelism still means
+sharding by source_type, not more threads here.
+
+The main thread keeps the two things only it can do: claim the next event, and
+give up on an attempt that outlived the slowest run that could still be
+legitimate. It does NOT kill that attempt's child: agent.run_prompt owns its
+Popen inside subprocess.run, so the worker never has a pid to hand taskkill.
+What it can do is stop renewing the lease and put the event back -- the child
+still ends on agent's own DEFAULT_TIMEOUT/FIX_TIMEOUT.
 
 Usage:
     python worker.py --once                        # drain the queue, then exit
@@ -36,6 +46,14 @@ POLL_INTERVAL = 5        # seconds between queue checks
 GITHUB_INTERVAL = 300    # seconds between GitHub polls
 HEARTBEAT_INTERVAL = 30  # seconds between lease renewals; must stay well under db.LEASE_SECONDS
 FIX_MODE = os.environ.get("WICK_MODE", "fix")  # "fix" edits code, "analyze" only reports
+
+# #26 step 1: an attempt runs on its own thread. These numbers are the leash on
+# that -- see the module docstring for why the cap is not a pool.
+MAX_HANDLERS = 3         # slots: one attempt = a worktree + a hermes process + up to 12 checks
+MAX_ATTEMPTS = 2         # a timeout is retried once, then it becomes terminal
+HANDLER_SETTLE = 0.5     # longest the drain waits for a handler before the next claim
+WATCHDOG_SLACK = 60      # grace on top of the slowest run that could still be legitimate
+HANDLER_BUDGET: float | None = None  # None: derived from agent's constants, see _handler_budget
 
 # Who holds a claimed event. Recorded in events.worker_id so a second worker can
 # tell a live claim from an abandoned one (issue #1).
@@ -168,8 +186,224 @@ def pause_exclusions(conn) -> tuple[str, ...] | None:
     return ("manual",) if db.get_meta(conn, "manual_paused") == "1" else None
 
 
-def run_once(conn) -> int:
+def _handler_budget() -> float:
+    """How long an attempt may hold a handler slot before the watchdog steps in.
+
+    There is no phase signal yet (#26 step 2), so the only honest bound is the
+    slowest a legitimate run can possibly be: one fix run (agent.FIX_TIMEOUT)
+    plus the project's self-check suite, where each command may burn a full
+    agent.CHECK_TIMEOUT. Anything still running after that is not slow, it is
+    stuck -- nothing about a real run can explain it.
+
+    Derived from agent's own constants rather than a copy of the number, so the
+    two cannot drift. Imported here, not at module scope, and overridable: the
+    self-check sets HANDLER_BUDGET to a few hundred milliseconds to exercise the
+    watchdog without waiting out a real budget.
+    """
+    global HANDLER_BUDGET
+    if HANDLER_BUDGET is None:
+        import agent  # local import: --selftest overrides the budget and never pays for this
+        HANDLER_BUDGET = float(agent.FIX_TIMEOUT + len(agent.CHECKS) * agent.CHECK_TIMEOUT
+                               + WATCHDOG_SLACK)
+    return float(HANDLER_BUDGET)
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    """True when a failure is a run that outlived its subprocess budget.
+
+    A timeout is an environment problem (network, a slow model), not a verdict on
+    the event, so it must not fail the event on the first try. agent.run_prompt
+    raises `RuntimeError(...) from subprocess.TimeoutExpired`; handle_event
+    re-raises that as-is and handle_issue_fix wraps its report around it with
+    `from run_error`, so the original is still on the cause chain. Walking the
+    chain, rather than matching the Chinese message, survives someone rewording
+    it -- and the self-check pins both shapes.
+    """
+    seen: set[int] = set()
+    node: BaseException | None = exc
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if isinstance(node, (TimeoutError, subprocess.TimeoutExpired)):
+            return True
+        node = node.__cause__ or node.__context__
+    return False
+
+
+def _requeue_attempt(conn, ev, note: str) -> bool:
+    """Put a timed-out attempt back to pending, fenced on its claim.
+
+    finish_event() only accepts done/failed, and a timeout is neither: the event
+    needs another go, not a verdict. Same fence as finish_event (worker_id +
+    attempts + still running), so an attempt whose claim already moved on writes
+    nothing. The error is recorded rather than cleared: the next attempt and the
+    panel both need to know why the row came back.
+    """
+    with db.LOCK:   # one shared connection: an execute/commit pair must not be split
+        cur = conn.execute(
+            "UPDATE events SET status='pending', worker_id=NULL, heartbeat_at=NULL, "
+            "updated_at=?, error=? "
+            "WHERE id=? AND worker_id=? AND attempts=? AND status='running'",
+            (db.now(), note, ev["id"], WORKER_ID, ev["attempts"]),
+        )
+        conn.commit()
+    return cur.rowcount == 1
+
+
+def _settle_timeout(conn, ev, note: str) -> None:
+    """Where a timed-out attempt lands: retried once, then given up.
+
+    attempts is the counter claim_next already bumps, so "have we tried this
+    before" needs no new column. The first timeout is retried because it is far
+    more often the environment than the event; the second one stays failed,
+    because requeueing forever would turn one bad event into a loop. Nothing is
+    delivered on the retry -- a requeue is not news, the eventual verdict is.
+    """
+    if ev["attempts"] >= MAX_ATTEMPTS:
+        if db.finish_event(conn, ev["id"], "failed", WORKER_ID, ev["attempts"], note):
+            db.add_delivery(conn, ev["id"],
+                            f"处理失败（超时，已试 {ev['attempts']} 次）："
+                            f"{ev['source_type']}:{ev['source_id']}\n\n{note}")
+            log.warning("事件 %s 第 %s 次处理超时，放弃", ev["id"], ev["attempts"])
+        else:
+            log.warning("事件 %s 已被回收并转交，丢弃本次超时结果", ev["id"])
+        return
+    if _requeue_attempt(conn, ev, note):
+        log.warning("事件 %s 第 %s 次处理超时，已放回 pending（下一轮重试）",
+                    ev["id"], ev["attempts"])
+    else:
+        log.warning("事件 %s 已被回收并转交，丢弃本次超时结果", ev["id"])
+
+
+def _start_handler(conn, ev, inflight: dict[int, dict]) -> None:
+    """Run one attempt on its own thread; the main thread keeps claiming.
+
+    The thread calls handle() and nothing else: it stores its outcome in the
+    entry and every write that changes the event's state happens on the main
+    thread (_collect). One writer, one place that decides an outcome -- a thread
+    that died with an exception can then never look like success.
+
+    The heartbeat moves with the attempt (issue #1, #26): the lease has to be
+    renewed for exactly as long as this thread is alive, or a long run would be
+    reclaimed by its own worker looking abandoned.
+    """
+    stop = threading.Event()
+    beat = threading.Thread(target=_renew_lease, args=(conn, ev["id"], stop), daemon=True)
+    beat.start()
+    entry = {
+        "ev": ev, "stop": stop, "beat": beat,
+        "done": threading.Event(), "text": None, "error": None,
+        "deadline": time.monotonic() + _handler_budget(),
+    }
+
+    def run():
+        try:
+            entry["text"] = handle(conn, ev)
+        # BaseException, not Exception: a stub raising SystemExit would otherwise
+        # leave text=None and error=None, which _collect can only read as success.
+        except BaseException as exc:  # noqa: BLE001 - one bad event must not take the worker down
+            log.exception("事件 %s 处理失败", ev["id"])
+            entry["error"] = exc
+        finally:
+            entry["done"].set()
+
+    inflight[ev["id"]] = entry
+    threading.Thread(target=run, daemon=True, name=f"handler-{ev['id']}").start()
+
+
+def _collect(conn, inflight: dict[int, dict]) -> int:
+    """Settle every finished handler. Returns how many ended `done`.
+
+    Counting keeps run_once's old contract: a failure is not "processed", and
+    only a done event produces a delivery.
+    """
+    processed = 0
+    for eid, entry in list(inflight.items()):
+        if not entry["done"].is_set():
+            continue
+        del inflight[eid]      # free the slot before any write: this tick may claim again
+        entry["stop"].set()    # the lease thread exits at its next wait
+        entry["beat"].join()
+        ev, error = entry["ev"], entry["error"]
+        if error is None:
+            if not db.finish_event(conn, eid, "done", WORKER_ID, ev["attempts"]):
+                log.warning("事件 %s 已被回收并转交（attempts=%s），丢弃本次结果",
+                            eid, ev["attempts"])
+                continue
+            db.add_delivery(conn, eid, entry["text"])
+            processed += 1
+            log.info("done #%s %s:%s", eid, ev["source_type"], ev["source_id"])
+            continue
+        if _is_timeout(error):
+            _settle_timeout(conn, ev, str(error))
+            continue
+        if not db.finish_event(conn, eid, "failed", WORKER_ID, ev["attempts"], repr(error)):
+            log.warning("事件 %s 已被回收并转交，丢弃本次失败结果", eid)
+            continue
+        # str(exc), not repr: a failed D4 run carries the whole review report.
+        db.add_delivery(conn, eid,
+                        f"处理失败：{ev['source_type']}:{ev['source_id']}\n\n{error}")
+    return processed
+
+
+def _watchdog(conn, inflight: dict[int, dict]) -> None:
+    """Give up on an attempt that outlived every legitimate run.
+
+    This is not the kill the ticket pictured, and the difference is deliberate:
+    a tree kill needs the child's pid, and the worker never has one --
+    agent.run_prompt calls subprocess.run, which owns its Popen and only hands
+    back a TimeoutExpired. Getting a pid in would mean rewriting run_prompt onto
+    Popen, which is both outside #26 and would break agent.py's own self-check
+    (it stubs subprocess.run). So the watchdog gives up on the WAIT instead:
+    stop the lease, settle the event per attempts, and let the thread go. Its
+    late writes are fenced; the child still ends on agent's own timeouts.
+
+    Freeing the slot is the point. MAX_HANDLERS slots consumed by zombie attempts
+    is head-of-line blocking one level up: the queue would stall again after
+    three hangs, just later.
+    """
+    now = time.monotonic()
+    for eid, entry in list(inflight.items()):
+        if entry["done"].is_set() or now < entry["deadline"]:
+            continue
+        note = f"单次运行超过 {_handler_budget():g}s 预算，worker 放弃等待"
+        log.error("事件 %s %s（子进程仍会按 agent 自己的超时结束）", eid, note)
+        _settle_timeout(conn, entry["ev"], note)
+        entry["stop"].set()    # no more lease renewal
+        del inflight[eid]      # abandon the wait; the thread stays a daemon
+
+
+def _wait_any(inflight: dict[int, dict], timeout: float) -> None:
+    """Block until any in-flight handler finishes, or `timeout` passes.
+
+    Waiting on the handlers rather than sleeping is what keeps a fast attempt
+    from paying the tick, and it still gives a running attempt the whole window
+    to have its say on the pause switch (#38 F2).
+    """
+    deadline = time.monotonic() + timeout
+    for entry in list(inflight.values()):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        if entry["done"].wait(left):
+            return  # something finished: collect it now instead of idling
+
+
+def run_once(conn, on_tick=None) -> int:
     """Drain the queue, returning how many events were processed.
+
+    Handlers run on their own threads (#26), so one hung subprocess costs a slot
+    rather than the whole queue: this loop keeps claiming, keeps reclaiming stale
+    claims, and keeps watching the attempts that outlived their budget.
+    MAX_HANDLERS is the leash -- a queue flood must not become a flood of hermes
+    processes, each of which owns a worktree and a model run.
+
+    The drain still ends when nothing is claimable and nothing is in flight, so
+    --once and the resident loop both see a settled table instead of threads
+    writing after the connection closed.
+
+    on_tick is what serve() passes so the outbox keeps moving while a slow
+    handler is still running. Without it, deliveries produced by the fast events
+    would wait for the hung one -- the same head-of-line block, one layer up.
 
     Every write after handle() is fenced on the claim. If the lease was reclaimed
     and handed to another worker meanwhile, this attempt's result is superseded:
@@ -177,34 +411,25 @@ def run_once(conn) -> int:
     would deliver the same event twice (issue #1).
     """
     processed = 0
+    inflight: dict[int, dict] = {}
     while True:
-        ev = db.claim_next(conn, WORKER_ID, exclude_sources=pause_exclusions(conn))
+        settled = _collect(conn, inflight)
+        processed += settled
+        _watchdog(conn, inflight)
+        if settled and on_tick is not None:
+            on_tick()
+        if inflight:
+            # A crashed worker's claim becomes visible while we are busy, not
+            # only when the queue goes quiet: recovery needs no restart.
+            db.requeue_stale(conn)
+            _wait_any(inflight, HANDLER_SETTLE)
+        ev = (db.claim_next(conn, WORKER_ID, exclude_sources=pause_exclusions(conn))
+              if len(inflight) < MAX_HANDLERS else None)
         if ev is None:
-            return processed
-        stop = threading.Event()
-        beat = threading.Thread(target=_renew_lease, args=(conn, ev["id"], stop), daemon=True)
-        beat.start()
-        try:
-            text = handle(conn, ev)
-        except Exception as exc:  # one bad event must not take the worker down
-            log.exception("事件 %s 处理失败", ev["id"])
-            if not db.finish_event(conn, ev["id"], "failed", WORKER_ID, ev["attempts"], repr(exc)):
-                log.warning("事件 %s 已被回收并转交，丢弃本次失败结果", ev["id"])
-                continue
-            # str(exc), not repr: a failed D4 run carries the whole review report.
-            db.add_delivery(conn, ev["id"],
-                            f"处理失败：{ev['source_type']}:{ev['source_id']}\n\n{exc}")
+            if not inflight:
+                return processed
             continue
-        finally:
-            stop.set()   # the lease thread exits at its next wait
-            beat.join()
-        if not db.finish_event(conn, ev["id"], "done", WORKER_ID, ev["attempts"]):
-            log.warning("事件 %s 已被回收并转交（attempts=%s），丢弃本次结果",
-                        ev["id"], ev["attempts"])
-            continue
-        db.add_delivery(conn, ev["id"], text)
-        processed += 1
-        log.info("done #%s %s:%s", ev["id"], ev["source_type"], ev["source_id"])
+        _start_handler(conn, ev, inflight)
 
 
 def poll_github(conn, repo: str) -> dict:
@@ -233,6 +458,17 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
 
     log.info("worker 启动 worker=%s，轮询间隔 %ss，库=%s，仓库=%s",
              WORKER_ID, interval, db.DEFAULT_DB, repo or "(不轮询)")
+
+    def _deliver() -> None:
+        """One outbox drain: producing a delivery is not sending it, and a lost
+        claim race or a bad row must cost a tick, not the worker."""
+        try:
+            stats = outbox.drain(conn)
+            if any(stats.values()):
+                log.info("投递: %s", stats)
+        except Exception:
+            log.exception("投递出错，下一轮重试")
+
     next_poll = 0.0
     while not stopping["flag"]:
         if repo and time.time() >= next_poll:
@@ -244,14 +480,8 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
 
         if process_approvals(conn):
             continue  # an approved action just produced deliveries; drain the queue too
-        n = run_once(conn)
-        try:
-            # separate step: producing a delivery is not sending it
-            stats = outbox.drain(conn)
-            if any(stats.values()):
-                log.info("投递: %s", stats)
-        except Exception:  # a lost claim race or a bad row must not kill the worker
-            log.exception("投递出错，下一轮重试")
+        n = run_once(conn, on_tick=_deliver)
+        _deliver()
         if n == 0:
             # Idle is when a dead worker's claim becomes visible: reclaim it and
             # loop again instead of sleeping on it. Recovery needs no restart.
@@ -268,9 +498,11 @@ def _selftest() -> int:
 
     handle() is stubbed for the whole test: the real one would call Hermes.
     """
-    global handle, HEARTBEAT_INTERVAL
+    global handle, HEARTBEAT_INTERVAL, HANDLER_BUDGET, HANDLER_SETTLE
     original = handle
     original_beat = HEARTBEAT_INTERVAL
+    original_budget = HANDLER_BUDGET
+    original_settle = HANDLER_SETTLE
     handle = lambda conn, ev: f"[test] 处理了 {ev['source_id']}"
     try:
         conn = db.connect(":memory:")
@@ -444,8 +676,12 @@ def _selftest() -> int:
 
         def steal(inner_conn, ev):
             """模拟另一台 worker 接手：本 worker 停拍 -> 租约超时 -> 被别人领走。"""
-            inner_conn.execute("UPDATE events SET heartbeat_at=? WHERE id=?", (stale_ts, ev["id"]))
-            inner_conn.commit()
+            # Hand-written SQL needs the connection lock too: the main thread and
+            # every heartbeat thread commit on this same connection.
+            with db.LOCK:
+                inner_conn.execute("UPDATE events SET heartbeat_at=? WHERE id=?",
+                                   (stale_ts, ev["id"]))
+                inner_conn.commit()
             db.requeue_stale(inner_conn)
             thief = db.claim_next(inner_conn, "worker-B")
             assert thief is not None and thief["id"] == ev["id"], dict(thief or {})
@@ -505,6 +741,126 @@ def _selftest() -> int:
         assert conn.execute("SELECT status FROM events WHERE source_id='flaky-1'"
                             ).fetchone()["status"] == "done"
 
+        # #26: one hung handler must not hold the queue. Five events, the first one
+        # blocks; the assertion reads a snapshot taken WHILE it is still running, not
+        # an after-the-fact inference. Put the serial loop back and this cannot pass:
+        # run_once would sit in the latch wait until it expired.
+        HEARTBEAT_INTERVAL = 3600   # this measures the queue, not the lease: no beats, no reclaim
+        HANDLER_SETTLE = 0.05
+        HANDLER_BUDGET = 30         # budget wide open: the watchdog is the next block's job
+        latch = threading.Event()
+        live = {"now": 0, "peak": 0}
+        tally = threading.Lock()
+
+        def hol(inner_conn, ev):
+            with tally:
+                live["now"] += 1
+                live["peak"] = max(live["peak"], live["now"])
+            try:
+                if ev["source_id"] == "hol-1":
+                    latch.wait(60)
+                else:
+                    time.sleep(0.5)
+                return f"[test] 处理了 {ev['source_id']}"
+            finally:
+                with tally:
+                    live["now"] -= 1
+
+        for i in range(1, 6):
+            db.enqueue(conn, "followup", f"hol-{i}", {"title": f"队头阻塞 {i}"})
+        snapshot: dict[str, str] = {}
+
+        def probe(inner_conn):
+            time.sleep(1.0)  # the two 0.5s handlers are long done, hol-1 still blocks
+            with db.LOCK:
+                snapshot.update({r["source_id"]: r["status"] for r in inner_conn.execute(
+                    "SELECT source_id, status FROM events WHERE source_id LIKE 'hol-%'")})
+            latch.set()
+
+        threading.Thread(target=probe, args=(conn,), daemon=True).start()
+        handle = hol
+        assert run_once(conn) == 5, "卡死的那条结束后，其余四条也该完成"
+        assert live["peak"] == MAX_HANDLERS, f"并发峰值 {live['peak']}，上限 {MAX_HANDLERS}"
+        assert snapshot.get("hol-1") == "running", f"卡死那条当时不该结束: {snapshot}"
+        assert snapshot.get("hol-2") == "done" and snapshot.get("hol-3") == "done", \
+            f"卡死那条还在跑时，后两条没完成: {snapshot}"
+
+        # #26 task 2: a subprocess timeout is not a verdict on the event. First timeout
+        # retries (pending), second one fails -- otherwise one network/model hiccup
+        # pins the event as failed and a human has to run `cli.py retry`.
+        HANDLER_SETTLE = 0.02
+        HANDLER_BUDGET = 0.3        # squeeze "over budget" into 300ms so this check runs fast
+        second_attempt = {}
+
+        def timeout_once(inner_conn, ev):
+            if ev["attempts"] == 1:
+                raise subprocess.TimeoutExpired("hermes", 900)
+            second_attempt.update(dict(inner_conn.execute(
+                "SELECT status, attempts, error FROM events WHERE id=?", (ev["id"],)).fetchone()))
+            return "[test] 第二次尝试成功"
+
+        handle = timeout_once
+        db.enqueue(conn, "followup", "timeout-1", {"title": "超时后重试成功"})
+        assert run_once(conn) == 1
+        row = conn.execute("SELECT status, attempts FROM events "
+                           "WHERE source_id='timeout-1'").fetchone()
+        assert (row["status"], row["attempts"]) == ("done", 2), dict(row)
+        # The requeue left a note: the next attempt and the panel need to know why.
+        assert second_attempt.get("status") == "running" and second_attempt.get("error"), \
+            f"回 pending 时没留下原因: {second_attempt}"
+        assert "timed out" in second_attempt["error"] or "超时" in second_attempt["error"], \
+            second_attempt
+
+        def always_timeout(_inner_conn, _ev):
+            raise subprocess.TimeoutExpired("hermes", 900)
+
+        handle = always_timeout
+        db.enqueue(conn, "followup", "timeout-2", {"title": "两次超时后放弃"})
+        sent_before = conn.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"]
+        assert run_once(conn) == 0  # 放弃不是「处理成功」
+        row = conn.execute("SELECT status, attempts FROM events "
+                           "WHERE source_id='timeout-2'").fetchone()
+        assert (row["status"], row["attempts"]) == ("failed", 2), dict(row)
+        # Exactly one delivery: a requeue is not news, the terminal verdict is.
+        delivered = conn.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"]
+        assert delivered == sent_before + 1, f"两次超时后放弃该有 1 条失败投递，实际 {delivered - sent_before}"
+
+        # Watchdog: neither returns nor raises (a grandchild holding the pipes blocks
+        # even subprocess.run's own timeout). It has to give the slot back, or three
+        # zombies reproduce the same stall one level up.
+        never = threading.Event()
+        stuck_seen = {}
+
+        def stuck(inner_conn, ev):
+            if ev["attempts"] == 2:
+                stuck_seen.update(dict(inner_conn.execute(
+                    "SELECT status, error FROM events WHERE id=?", (ev["id"],)).fetchone()))
+            never.wait(30)   # never returns
+            return "[test] 不该走到这里"
+
+        handle = stuck
+        db.enqueue(conn, "followup", "stuck-1", {"title": "永远不返回的那条"})
+        assert run_once(conn) == 0
+        row = conn.execute("SELECT status, attempts, error FROM events "
+                           "WHERE source_id='stuck-1'").fetchone()
+        assert (row["status"], row["attempts"]) == ("failed", 2), dict(row)
+        assert "预算" in (row["error"] or ""), dict(row)
+        assert "预算" in (stuck_seen.get("error") or ""), f"第一次超预算时没回 pending: {stuck_seen}"
+        never.set()   # release both abandoned threads; the connection closes below
+        time.sleep(0.05)
+
+        # Both wrappings agent.py produces must be recognised: handle_event re-raises
+        # as-is, handle_issue_fix wraps its report around it (`from run_error`). Miss
+        # the second and the fix path goes back to failing on the first timeout.
+        cause = subprocess.TimeoutExpired("hermes", 900)
+        direct = RuntimeError("hermes 运行超时（900s）")
+        direct.__cause__ = cause
+        wrapped = RuntimeError("报告……")
+        wrapped.__cause__ = direct
+        assert _is_timeout(direct) and _is_timeout(wrapped), "超时原因链走不到"
+        assert not _is_timeout(RuntimeError("hermes 退出码 1: boom"))
+        assert not _is_timeout(ValueError("随便一个别的错"))
+
         # Issue #1 缺陷5：--once 也要做崩溃恢复（演示和调试都走这个入口）。
         with tempfile.TemporaryDirectory() as td:
             once_db = Path(td) / "once.db"
@@ -561,6 +917,8 @@ def _selftest() -> int:
     finally:
         handle = original
         HEARTBEAT_INTERVAL = original_beat
+        HANDLER_BUDGET = original_budget
+        HANDLER_SETTLE = original_settle
 
 
     # process_approvals 的三道门。缺任何一道，一个失去租约的尝试都能留下一份
@@ -597,8 +955,9 @@ def _selftest() -> int:
     gate.close()
 
     print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / 租约心跳 / "
-          "失败隔离 / 被抢后丢弃结果 / 心跳抖动不断线 / --once 回收且暂停真挡住 / "
-          "审批三道门 / 常驻循环真发出投递")
+          "失败隔离 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
+          "超时首次回 pending、二次 failed / 看门狗让出槽位 / 超时原因链两种包装 / "
+          "--once 回收且暂停真挡住 / 审批三道门 / 常驻循环真发出投递")
 
 
     return 0

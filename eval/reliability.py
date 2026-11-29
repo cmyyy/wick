@@ -324,29 +324,40 @@ def check_crash(tmp: Path) -> dict:
 
 
 def check_zombie(tmp: Path) -> dict:
-    """handler 卡死、进程还活着：3 分钟内有没有把它放回 pending？"""
+    """handler 卡死、进程还活着：3 分钟内有没有把它放回 pending？
+
+    The number that matters is the latency actually observed, from enqueue to the
+    row leaving `running`. Earlier this check only asked "did it become done
+    within 180s", so the "≤120s" claim elsewhere had no measurement behind it
+    (#26). A run that never leaves `running` gets a lower bound instead of a
+    number: that is the honest reading of a window that expired.
+    """
     print("\n=== 2) 假死恢复（--zombie）")
     db_path = tmp / "zombie.db"
     fake, send_py, log = fake_hermes(tmp), *send_recorder(tmp, "zombie")
     sid = "cmyyy/wick#602"
+    t_seed = time.monotonic()
     seed(db_path, "github_issue", sid, {"repo": "cmyyy/wick", "number": 602, "title": "假死恢复"})
 
     proc = start_worker(tmp, db_path, worker_env(tmp, fake, send_py, True, db_path), "zombie")
     print(f"  启动 worker（pid={proc.pid}），handler 卡住；不重启进程，只看它自己")
     running = wait_for(db_path, sid, ("running",), timeout=90)
     assert running and running["status"] == "running", f"事件没进 running：{running}"
-    t0 = time.time()
+    claimed_after = round(time.monotonic() - t_seed, 1)
+    t0 = time.monotonic()
     samples = []
+    left_running_at = None  # seconds from enqueue to the first status that is not `running`
     print(f"  开始计时，观察窗口 {ZOMBIE_WINDOW}s（验收要求「约 3 分钟内」）")
-    while time.time() - t0 < ZOMBIE_WINDOW:
+    while time.monotonic() - t0 < ZOMBIE_WINDOW:
         time.sleep(SAMPLE)
         row = status_of(db_path, sid)
         assert row is not None
-        elapsed = round(time.time() - t0, 1)
+        elapsed = round(time.monotonic() - t0, 1)
         samples.append({"t": elapsed, "status": row["status"], "beat_age": age_seconds(row["heartbeat_at"])})
         print(f"    t={elapsed:>6}s  status={row['status']:<8} 心跳年龄={age_seconds(row['heartbeat_at'])}s"
               f"（LEASE_SECONDS={db.LEASE_SECONDS}）")
         if row["status"] != "running":
+            left_running_at = round(time.monotonic() - t_seed, 1)
             break
 
     alive = proc.poll() is None
@@ -363,19 +374,31 @@ def check_zombie(tmp: Path) -> dict:
              sql(db_path, "SELECT key, value FROM meta WHERE key='stats:stale_requeued'"))
     ok = any(s["status"] == "pending" for s in samples)
     ages = [s["beat_age"] or 0 for s in samples]
-    measured = (f"{ZOMBIE_WINDOW}s 内状态一直是 {final['status']}；心跳年龄在 "
-                f"{min(ages)}–{max(ages)}s 之间反复归零（每 30s 续一次，租约 {db.LEASE_SECONDS}s），"
-                f"从未被回收，事件没回到 pending")
+    if left_running_at is None:
+        # A lower bound, not a sample: the window is the only thing that was
+        # observed. Printing the sampled elapsed here would differ by a second on
+        # every rerun and turn `eval/check-report.py` red for no reason.
+        latency = (f"observed latency ≥{ZOMBIE_WINDOW}s（灌入后 {ZOMBIE_WINDOW}s 窗口用满，"
+                   f"状态一直是 {final['status']}，本窗口没观察到回收/完成）")
+    else:
+        latency = f"observed latency {left_running_at}s（灌入 → {final['status']}）"
+    measured = (f"{latency}；心跳年龄在 "
+                f"{min(ages)}–{max(ages)}s 之间反复归零（每 30s 续一次，租约 {db.LEASE_SECONDS}s）"
+                + ("" if ok else "，从未被回收，事件没回到 pending"))
+    print(f"  claim 用了 {claimed_after}s（灌入 → running，含 worker 启动）")
     print(f"  判定：{'通过' if ok else '不通过'} — {measured}")
     if not ok:
-        print("  为什么不会回收（代码事实，非猜测）：")
-        print("    · src/worker.py:147 `while not stop.wait(HEARTBEAT_INTERVAL)`（30s）——续租没有预算上限，"
-              "只要进程活着就一直续")
-        print("    · 所以 heartbeat_at 永远新鲜，db.requeue_stale（src/db.py:283 要求心跳 < now-90s）永不命中")
-        print("    · 且 requeue_stale 只在 worker 自己的循环里被调用（src/worker.py:216 启动、:244 空闲），"
-              "而此刻那个线程正卡在 handle() 里")
-        print("    · 唯一的兜底是 run_prompt 的子进程超时：analyze 900s / fix 1500s，之后走 finish_event('failed')，"
-              "是 failed 不是 pending——3 分钟口径下这条能力当前不存在")
+        print("  为什么窗口内回不来（代码事实，非猜测）：")
+        print("    · src/worker.py:168 `while not stop.wait(HEARTBEAT_INTERVAL)`（30s）——续租没有预算上限，"
+              "只要 attempt 的线程活着就一直续")
+        print("    · 所以 heartbeat_at 永远新鲜，db.requeue_stale（src/db.py:320 要求心跳 < now-90s）"
+              "对这条卡死的事件永远命中 0 条")
+        print("    · requeue_stale 现在确实有人调了（#26 第一步：主线程在 handler 跑着的时候每个 tick 都调，"
+              "src/worker.py:424）—— 有人收，但这个 attempt 的心跳一直新鲜，收不到它")
+        print("    · 兜底是子进程超时（analyze 900s / fix 1500s + 自检）：#26 之后第一次超时回 pending、"
+              "第二次才 failed（worker._settle_timeout），但那是 15/25 分钟，不是 3 分钟")
+        print("    · 队头阻塞这一半已经解决：卡死的那条只占一个槽位，队列照常消费（见 worker.py --selftest "
+              "的「卡死不再堵队列」）")
     # known_limit: DECISIONS 17 says this is not expected to work yet. Rendered as
     # a warning and kept OUT of the exit code -- a gate that is always red is a gate
     # everyone learns to ignore.
@@ -422,26 +445,32 @@ def write_report(results: list[dict], path: Path) -> None:
         f"2. 回收条件是心跳 **< now-{db.LEASE_SECONDS}s**（`db.requeue_stale`）。"
         f"年龄永远 < 30s，所以 `requeue_stale` 对卡死的事件永远命中 0 条 —— "
         f"实测区间见上表（由 check_zombie 采样算出，不是常量），一次都没逼近 {db.LEASE_SECONDS}s。",
-        f"3. 而且 `requeue_stale` 只在 worker 自己的循环里被调用（`worker.serve` 启动时与每次空闲时），"
-        f"而 handler 卡住时那个线程正阻塞在 `handle()` 里 —— 即使租约过期也没人来收。",
-        f"4. 唯一的兜底是子进程超时：analyze 路径 `DEFAULT_TIMEOUT=900s`，fix 路径 "
-        f"`FIX_TIMEOUT=1500s`（外加最多 11 × `CHECK_TIMEOUT=300s` 的自检）。超时后走的是 "
-        f"`finish_event('failed')`，终点是 **failed**，不是 pending。",
+        f"3. `requeue_stale` 现在确实有人调（#26 第一步：handler 跑在主线程之外的线程上，主线程在等它的时候"
+        f"每个 tick 都调一次，`worker.run_once`）。但没人能收：那个 attempt 的心跳线程跟着它一起活着，"
+        f"心跳一直新鲜，回收条件永远不满足。",
+        f"4. 兜底是子进程超时：analyze 路径 `DEFAULT_TIMEOUT=900s`，fix 路径 "
+        f"`FIX_TIMEOUT=1500s`（外加 12 × `CHECK_TIMEOUT=300s` 的自检）。#26 之后超时的终点按 "
+        f"`attempts` 决定（`worker._settle_timeout`）：第一次回 `pending` 重试，第二次才 `failed`。"
+        f"所以卡死的事件会自己回来 —— 但要 15/25 分钟，不是 3 分钟。",
         "",
         f"结论：**3 分钟回收 = 0 次**。这条口径要成立需要两件事，成本差一个量级：一是**进度信号**"
-        f"（心跳带 phase，才能区分「慢」和「死」）—— 贵；二是**机制**（handler 跑独立线程、主线程按预算 "
-        f"kill 子进程树并继续消费）—— 便宜，且顺带解决队头阻塞。两者都在 #26。原文曾把两者混为一谈并整体否决，"
-        f"这个判断在 review 时被纠正。旧的「只加续租预算」写法（"
-        f"`_renew_lease` 超过 `FIX_TIMEOUT + N×CHECK_TIMEOUT` 就停止续租，让行自然变 stale），"
-        f"那属于改 `src/`，本次按 ticket 要求只报告不改。",
+        f"（心跳带 phase，才能区分「慢」和「死」）—— 贵；二是**机制**（handler 跑独立线程、"
+        f"主线程继续消费、超时按 attempts 决定终点）—— 便宜，且顺带解决队头阻塞。两者都在 #26：**第一步已落地，"
+        f"第二步没有**。所以上表这条仍是已知上限，但它现在只意味着「卡死的那条自己要 15/25 分钟才回来」，"
+        f"不再意味着「整条队列陪它停摆」—— 后者由 `worker.py --selftest` 的「卡死不再堵队列」挡住。",
         "",
         "另外记一笔：编排者 ticket 里写的「预算 = `FIX_TIMEOUT + 4×CHECK_TIMEOUT`」在代码里不存在，"
         "证据：",
         "",
         "```bash",
-        "$ grep -rn \"FIX_TIMEOUT + 4\\|watchdog\\|看门狗\" src/",
+        "$ grep -rn \"FIX_TIMEOUT + 4\" src/",
         "（无输出）",
         "```",
+        "",
+        "#26 第一步之后 `src/worker.py` 里确实有了一个预算，但公式不是那个："
+        "`FIX_TIMEOUT + len(CHECKS)×CHECK_TIMEOUT + 60`（`worker._handler_budget`，12 条自检 = 5160s）。"
+        "它量的是「合法 run 的最坏情况」，用来判断一个 attempt 是不是卡死了，"
+        "**不是** 3 分钟口径的预算 —— 拿它当 3 分钟的依据是另一回事。",
         "",
         "## 口径与计算（供复核）",
         "",
@@ -454,7 +483,9 @@ def write_report(results: list[dict], path: Path) -> None:
         "  注意「deliveries 仍 1 条」有一半是**结构性保证**：`add_delivery` 在 `handle()` 返回之后才调用，"
         "被 kill 的 attempt 根本没机会写投递。fence 本身（旧 attempt 晚到被拒）由 `db.py` 的 selftest 覆盖，"
         "**本演练没有覆盖它** —— 要覆盖需慢 handler + 第二个 worker 抢租约。",
-        "- 假死恢复：见 `--zombie` 输出；当前代码没有「续租预算」，卡死的进程会一直持有租约。",
+        "- 假死恢复：见 `--zombie` 输出；仍然没有「续租预算」，卡死的 attempt 会一直持有租约，"
+        "直到 `worker._handler_budget`（5160s）到期后主线程放弃等待、按 attempts 放回 pending，"
+        "或者子进程自己超时（900s/1500s）。两种情况都远在 3 分钟之外。",
         "- 重复灌入：`events.dedupe_key` 是 `UNIQUE` + `INSERT OR IGNORE`，三次 enqueue 只有第一次落行。",
         "",
         "```sql",

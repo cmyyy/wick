@@ -21,13 +21,38 @@ sharding by source_type, not more workers on one inbox.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+# One connection is shared by the worker's main thread, every handler thread and
+# each attempt's heartbeat thread (#26). pysqlite's transaction state belongs to
+# the CONNECTION, not to the thread: two threads committing at once can commit
+# each other's half-finished `execute(); commit()` pair, and the loser raises
+# `OperationalError: cannot commit - no transaction is active` (or `not an
+# error`) after its write has already been swallowed. Measured: two threads doing
+# 300 add_delivery()/set_meta() calls through this module on one connection raised
+# once and lost nothing only by luck -- the same loop one level down, two threads
+# inserting 200 rows each, landed 47 of 400. So every operation below runs under
+# this lock: it serializes the DB layer, not the work (each call is a statement or
+# two).
+LOCK = threading.RLock()
+
+
+def locked(fn):
+    """Serialise one DB operation on the shared connection. See LOCK."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
 
 DEFAULT_DB = Path(os.environ.get("WICK_DB") or Path.home() / ".wick" / "wick.db")
 
@@ -146,6 +171,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 # ------------------------------------------------------------------ events
 
+@locked
 def enqueue(conn: sqlite3.Connection, source_type: str, source_id: str,
             payload: dict[str, Any] | None = None, *,
             due_at: str | None = None) -> tuple[int | None, bool]:
@@ -212,6 +238,7 @@ def schedule_followup(conn: sqlite3.Connection, when: str,
                    {"title": note, "text": note, "due_at": ts}, due_at=ts)
 
 
+@locked
 def claim_next(conn: sqlite3.Connection, worker_id: str, *,
                exclude_sources: tuple[str, ...] | None = None) -> sqlite3.Row | None:
     """Atomically claim one pending event that is due now.
@@ -245,6 +272,7 @@ def claim_next(conn: sqlite3.Connection, worker_id: str, *,
     return row
 
 
+@locked
 def heartbeat(conn: sqlite3.Connection, event_id: int, worker_id: str) -> bool:
     """Renew the lease on one in-flight event. False when it is no longer ours.
 
@@ -259,6 +287,7 @@ def heartbeat(conn: sqlite3.Connection, event_id: int, worker_id: str) -> bool:
     return cur.rowcount == 1
 
 
+@locked
 def finish_event(conn: sqlite3.Connection, event_id: int, status: str,
                  worker_id: str, attempts: int, error: str | None = None) -> bool:
     """Complete one in-flight event. False when the claim is no longer ours.
@@ -279,6 +308,7 @@ def finish_event(conn: sqlite3.Connection, event_id: int, status: str,
     return cur.rowcount == 1
 
 
+@locked
 def requeue_stale(conn: sqlite3.Connection) -> int:
     """Reclaim events whose worker stopped beating (kill -9, crash, power loss).
 
@@ -307,6 +337,7 @@ def requeue_stale(conn: sqlite3.Connection) -> int:
 
 # -------------------------------------------------------------- deliveries
 
+@locked
 def add_delivery(conn: sqlite3.Connection, event_id: int | None, body: str,
                  channel: str = "feishu") -> int:
     cur = conn.execute(
@@ -319,6 +350,7 @@ def add_delivery(conn: sqlite3.Connection, event_id: int | None, body: str,
 
 # --------------------------------------------------------------- approvals
 
+@locked
 def request_approval(conn: sqlite3.Connection, event_id: int | None, action: str,
                      detail: dict[str, Any] | None = None, *,
                      worker_id: str | None = None,
@@ -360,6 +392,7 @@ def request_approval(conn: sqlite3.Connection, event_id: int | None, action: str
     return aid
 
 
+@locked
 def decide_approval(conn: sqlite3.Connection, approval_id: int, approved: bool) -> None:
     status = "approved" if approved else "rejected"
     cur = conn.execute(
@@ -371,6 +404,7 @@ def decide_approval(conn: sqlite3.Connection, approval_id: int, approved: bool) 
         raise ValueError(f"审批 {approval_id} 不在 waiting 状态，无法决策")
 
 
+@locked
 def approved_undone(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     """Approvals the user said yes to that have not been carried out yet."""
     return conn.execute(
@@ -378,6 +412,7 @@ def approved_undone(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+@locked
 def mark_executed(conn: sqlite3.Connection, approval_id: int, error: str | None = None) -> None:
     """Record that an approved action ran, or failed trying. Either way it is not retried blindly."""
     if error:
@@ -393,11 +428,13 @@ def mark_executed(conn: sqlite3.Connection, approval_id: int, error: str | None 
 
 # ----------------------------------------------------- meta (watermarks)
 
+@locked
 def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
     row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
     return row["value"] if row else None
 
 
+@locked
 def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute(
         "INSERT INTO meta (key, value, updated_at) VALUES (?,?,?) "
