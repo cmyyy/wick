@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -54,6 +55,33 @@ def _fmt_row(r) -> str:
     return line
 
 
+def _fmt_beat_age(seconds: float) -> str:
+    """Human-scale age, unit included: '3.2s 前' while small, minutes after."""
+    if seconds < 60:
+        return f"{seconds:.1f}s 前"
+    return f"{seconds / 60:.1f} 分钟前"
+
+
+def _worker_line(conn) -> str:
+    """One line saying whether a worker is still beating (#49).
+
+    The pulse is the meta row worker.write_heartbeat() writes, and the threshold
+    is worker.HEARTBEAT_STALE: writer and reader share the key and the number,
+    so neither can drift. The age is computed from the stored UTC stamp, not
+    from meta.updated_at, because that column moves on any meta write.
+    """
+    import worker  # local import: only `status` needs the worker's pulse contract
+    beat = worker.read_heartbeat(conn)
+    if beat is None:
+        return f"{'worker':<12} (未知)  没有心跳记录（worker 从未运行，或记录读不懂）"
+    age = max(0.0, (datetime.now(timezone.utc) - beat["at"]).total_seconds())
+    who = f"{beat['worker_id']}, {beat['mode']}"
+    if age <= worker.HEARTBEAT_STALE:
+        return f"{'worker':<12} alive  心跳 {_fmt_beat_age(age)}（{who}）"
+    return (f"{'worker':<12} STALE  心跳 {_fmt_beat_age(age)}（{who}）"
+            f"——超过 {worker.HEARTBEAT_STALE}s 没更新，进程可能已死")
+
+
 def cmd_status(args) -> int:
     conn = connect(args)
     counts = {
@@ -61,7 +89,9 @@ def cmd_status(args) -> int:
         "deliveries": conn.execute("SELECT status, COUNT(*) c FROM deliveries GROUP BY status").fetchall(),
         "approvals": conn.execute("SELECT status, COUNT(*) c FROM approvals GROUP BY status").fetchall(),
     }
-    print(f"库: {args.db or db.DEFAULT_DB}\n")
+    print(f"库: {args.db or db.DEFAULT_DB}")
+    print(_worker_line(conn))
+    print()
     for table, rows in counts.items():
         if not rows:
             print(f"{table:<12} (空)")
@@ -337,6 +367,27 @@ def _selftest() -> int:
         assert rc == 0 and "events" in out and "deliveries" in out, out
         assert "queued=1" in out, out
 
+        # #49: `status` reports the worker pulse's age and freshness. A fresh beat
+        # reads alive; one older than worker.HEARTBEAT_STALE reads STALE with the
+        # dead-process hint. Delete the reader or the freshness branch and this
+        # block goes red -- the counts above would stay green on their own.
+        import worker as worker_mod
+        live_stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        hb = db.connect(path)
+        db.set_meta(hb, worker_mod.HEARTBEAT_KEY, f"DESKTOP-x#123|fix|{live_stamp}")
+        hb.close()
+        rc, out = run(cmd_status)
+        assert rc == 0 and "alive" in out and "DESKTOP-x#123, fix" in out, out
+
+        old_stamp = (datetime.now(timezone.utc)
+                     - timedelta(seconds=worker_mod.HEARTBEAT_STALE + 5)).isoformat(timespec="seconds")
+        hb = db.connect(path)
+        db.set_meta(hb, worker_mod.HEARTBEAT_KEY, f"DESKTOP-x#123|fix|{old_stamp}")
+        hb.close()
+        rc, out = run(cmd_status)
+        assert rc == 0 and "STALE" in out and "进程可能已死" in out, out
+        assert "alive" not in out, out
+
         rc, out = run(cmd_approvals, all=False)
         assert rc == 0 and f"#{aid}" in out and "cmyyy/wick#1" in out, out
 
@@ -375,8 +426,8 @@ def _selftest() -> int:
         rc, out = run(cmd_retry, id=eid + 99)
         assert rc == 1, out
 
-    print("cli.py selftest OK: 状态计数 / 待批准列表 / 批准一次且只一次 / 缺省 --db 回退 / "
-          "retry 把 done 事件放回 pending 且保留 attempts")
+    print("cli.py selftest OK: 状态计数 / worker 心跳 alive 与 STALE 显示 / 待批准列表 / "
+          "批准一次且只一次 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts")
     return 0
 
 
