@@ -29,6 +29,14 @@
 
 ## 谁写代码
 
-wick 仓库的代码改动由 `hermes -p wick-dev` 写。编排者写 ticket、验结果、合 PR。
+改这个仓库的代码走 `cli.py enqueue --allow-code`，由常驻 worker 领、在 sandbox worktree 里改：
+
+```
+python src/cli.py enqueue --allow-code --title "<要做什么>"
+```
+
+不要手打 `hermes -p wick-dev -z`。那条路没有 `attempts` 计数、租约、fence、去重、`requeue_stale` —— `events` 表有，而 `enqueue` 就是往它里面写一行的唯一入口。
+
+编排者的活是：写 ticket、验结果、派 reviewer、合 PR。**开发交给 wick，把关不交。** 今天的教训是具体的：`#26` 那条 PR 声称解决了队头阻塞，实际 `on_tick` 只在 `settled` 时触发，卡死期间 outbox 全程无 drain —— 没有 reviewer 那一环，它就进 main 了。
 
 唯一的例外是**能改变所有 agent 行为的文件**（这份 `AGENTS.md`、`SOUL.md`、profile 配置）—— 那是人的决定，不是 agent 的实现。写这些文件时 Hermes 会要求人工确认，那道护栏不该被绕过。
