@@ -59,6 +59,50 @@ HANDLER_BUDGET: float | None = None  # None: derived from agent's constants, see
 # tell a live claim from an abandoned one (issue #1).
 WORKER_ID = f"{socket.gethostname()}#{os.getpid()}"
 
+# #49: the serve loop leaves one pulse in the existing meta table so `cli.py
+# status` can tell a live worker from a dead one. One key, overwritten every
+# pass -- no history and no new table. Value: '<worker_id>|<mode>|<iso time>'.
+HEARTBEAT_KEY = "worker:heartbeat"
+# Seconds a pulse may age before the CLI calls the worker dead. There is no
+# process check behind this number: a suspended machine and a killed process
+# look the same from here, so the display says "可能已死" rather than "已死".
+HEARTBEAT_STALE = 60
+
+
+def write_heartbeat(conn) -> None:
+    """Stamp this serve loop as alive (#49).
+
+    Called once per resident pass. The timestamp is db.now() (UTC, same layout as
+    every other stored time) so the reader only has to subtract, and the mode is
+    carried here so `status` needs one read rather than a second lookup.
+    """
+    db.set_meta(conn, HEARTBEAT_KEY, f"{WORKER_ID}|{FIX_MODE}|{db.now()}")
+
+
+def read_heartbeat(conn) -> dict | None:
+    """Last serve-loop pulse as {'worker_id','mode','at'}, or None.
+
+    None covers "never beat" and "unreadable value" alike: this is a health
+    readout, so a row written by another build must show up as unknown rather
+    than crash `status`. `at` is tz-aware (naive input is read as UTC) because
+    the age calculation in cli.py subtracts it from an aware now.
+    """
+    raw = db.get_meta(conn, HEARTBEAT_KEY)
+    if not raw:
+        return None
+    parts = raw.split("|", 2)
+    if len(parts) != 3:
+        return None
+    worker_id, mode, stamp = parts
+    try:
+        at = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return {"worker_id": worker_id, "mode": mode, "at": at}
+
+
 
 def handle(conn, event) -> str:
     """Process one event and return the text to deliver.
@@ -484,6 +528,14 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
 
     next_poll = 0.0
     while not stopping["flag"]:
+        # #49: one beat per resident pass, before the work, so a busy worker is
+        # still visibly alive. A failed beat is logged and costs freshness only:
+        # never let a locked DB turn the health readout into a crash loop.
+        try:
+            write_heartbeat(conn)
+        except sqlite3.Error as exc:
+            log.warning("写心跳失败（下一轮重试）：%s", exc)
+
         if repo and time.time() >= next_poll:
             try:
                 poll_github(conn, repo)
@@ -641,6 +693,19 @@ def _selftest() -> int:
                 row = e2e.execute(
                     "SELECT status, attempts FROM deliveries ORDER BY id DESC LIMIT 1").fetchone()
                 assert (row["status"], row["attempts"]) == ("sent", 1), dict(row)
+
+                # #49: the resident loop must leave a pulse, and it must be the
+                # documented '<worker_id>|<mode>|<iso time>' shape. Delete the
+                # write_heartbeat() call from serve() -- or the set_meta inside it
+                # -- and this block is what goes red; nothing else notices.
+                raw = db.get_meta(e2e, HEARTBEAT_KEY)
+                assert raw is not None, "serve() 跑过一轮却没写心跳（meta 里没有 heartbeat key）"
+                assert raw.count("|") == 2, f"心跳格式不是 id|mode|时间: {raw!r}"
+                beat = read_heartbeat(e2e)
+                assert beat is not None, f"心跳写了但读不回来: {raw!r}"
+                assert beat["worker_id"] == WORKER_ID and beat["mode"] == FIX_MODE, beat
+                age = (datetime.now(timezone.utc) - beat["at"]).total_seconds()
+                assert 0 <= age < HEARTBEAT_STALE, f"刚写下的心跳就不新鲜（{age:g}s）: {raw!r}"
             finally:
                 e2e.close()
 
@@ -1018,7 +1083,7 @@ def _selftest() -> int:
           "失败隔离 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
           "卡死期间排队的投递照常发出 / "
           "超时首次回 pending、二次 failed / 看门狗让出槽位 / 超时原因链两种包装 / "
-          "--once 回收且暂停真挡住 / 审批三道门 / 常驻循环真发出投递")
+          "--once 回收且暂停真挡住 / 审批三道门 / 常驻循环真发出投递 / 常驻循环真写心跳")
 
 
     return 0
