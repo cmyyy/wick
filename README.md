@@ -252,6 +252,8 @@ agent 自己也能排：fix / analyze 两个模板的输出槽 `下次跟进：<
 
 **`python src/cli.py pause` 之后 GitHub issue 还在被领走。** `pause` 只挡 manual 派活，不是停机开关：`worker.py:160` 的 `pause_exclusions()` 只把 `manual` 排除在 `claim_next` 之外，而 `serve()` 里的 GitHub 轮询（`worker.py:238-243`）根本不看这个开关，`github_issue` 事件照常入队、照常被领走。要全停得停掉 worker 进程本身（前台 `Ctrl+C`，或 `taskkill /F /PID <pid>`）；只想让它继续消费队列、不轮询 GitHub，就别传 `--repo`。`python src/cli.py status` 里 `github_issue` 还在涨，就是这个原因。
 
+**改了 worker 自己的代码、合进 main 之后，常驻 worker 还是跑旧逻辑。** Python 在进程启动时把模块载入内存，之后不会再回去读 `.py` 文件：merge 只改磁盘上的代码，一直活着的那个 `python src/worker.py` 执行的仍是它启动那一刻的那份。典型症状是 `python src/cli.py status` 看不到新加的字段，或者审批执行走的还是旧分支（例如新加的写回字段没出现），而 main 上的代码确实是对的。做法是重启进程：先 `python src/cli.py status`，看 `worker` 那行心跳括号里的 `worker_id`（格式是 `<hostname>#<pid>`，见 `worker.py:60`），记下 `#` 后面的 pid；`taskkill /F /PID <pid>` 杀掉它；再 `python src/worker.py --interval 5` 重新起（需要投递就带上 `FEISHU_HOME_CHANNEL`，要轮询 GitHub 就带上 `--repo`）。重启后再看 `status`，心跳里的 `worker_id` 变了才说明现在跑的是新进程。
+
 ---
 
 ## 代码约定
