@@ -118,16 +118,17 @@ def render_issue_prompt(payload: dict, progress: tuple[str, str] = ("", "")) -> 
 
 
 def _scope_text(payload: dict) -> str:
-    """What this run is allowed to change (#38 F6, decision §3).
+    """What this run is allowed to change (#38 F6, #55).
 
-    The gray release starts on docs and copy. A run without --allow-code is told
-    to stay out of src/ in the prompt, and handle_issue_fix fails it loudly if it
-    goes in anyway -- the gate is visible, not a classifier.
+    Without --allow-code the rule has no exceptions and is not a list of code
+    extensions: only `*.md` files may change. Anything else (yml, sh, sql, src/)
+    fails the run loudly, and the prompt says so up front -- the gate is visible,
+    not a classifier.
     """
     if payload.get("allow_code"):
-        return "本任务允许改 `src/` 下的代码（派活时给了 --allow-code）。仍然只改必要的地方。"
-    return ("本任务**不允许改 `src/` 下的代码**（派活时没给 --allow-code）：只允许改 `*.md`、"
-            "文档和文案。如果你判断必须改代码，停下来在输出里说明，不要改。")
+        return "本任务允许改任何文件（派活时给了 --allow-code）。仍然只改必要的地方。"
+    return ("本任务**只允许改 `*.md` 文件**（派活时没给 --allow-code）：改其它任何文件都会让本次"
+            "运行失败。如果你判断必须改代码，停下来在输出里说明，不要改。")
 
 
 def render_fix_prompt(payload: dict, worktree: Path, branch: str,
@@ -366,8 +367,8 @@ def handle_issue_fix(conn, event) -> str:
 
     Two exceptions to "always ask" (#38): a run that changed nothing gets a report
     but no approval (a read-only task has nothing to PR -- F4/B), and a run that
-    touched src/ without --allow-code fails loudly instead of quietly widening the
-    gray release (F6).
+    touched a non-.md file without --allow-code fails loudly instead of quietly
+    widening the gray release (#55).
 
     Raises when the run failed or the self-checks did not all pass, so a broken
     run is recorded as failed even if the agent claims otherwise.
@@ -378,11 +379,14 @@ def handle_issue_fix(conn, event) -> str:
 
     payload = json.loads(event["payload"] or "{}")
     number = _issue_number(payload)
+    # #55: the event names the checkout it may change; older events (and every
+    # github_issue) carry no repo_dir and mean this repo. Read once, use below.
+    repo_dir = Path(payload["repo_dir"]) if payload.get("repo_dir") else PROJECT_ROOT
     task = progressmod.task_id(event)
     guard = (event["id"], event["attempts"], event["worker_id"])
     # sandbox.branch_name sanitizes `?` into `manual`; handing it the raw None
     # f-string'd it into `wick/issue-None-run-3-attempt-2` (#40 T3).
-    worktree, branch = sandbox.create(PROJECT_ROOT, event["id"],
+    worktree, branch = sandbox.create(repo_dir, event["id"],
                                       number if number is not None else "?",
                                       attempt=event["attempts"])
 
@@ -400,13 +404,13 @@ def handle_issue_fix(conn, event) -> str:
     _queue_followup(conn, text)
 
     checks = run_checks(worktree)
-    changes = sandbox.diff(PROJECT_ROOT, worktree)
+    changes = sandbox.diff(repo_dir, worktree)
 
-    # F6: without --allow-code the run may only touch docs and copy. This is a
-    # visible gate, not a classifier: the prompt says it, and a src/ change fails
-    # the run below with the paths named.
+    # #55: without --allow-code the run may only touch .md files. This is a
+    # visible gate, not a classifier: the prompt says it, and any other file
+    # fails the run below with the paths named.
     blocked = [] if payload.get("allow_code") else [
-        f for f in changes["files"] if f == "src" or f.startswith("src/")]
+        f for f in changes["files"] if not f.lower().endswith(".md")]
 
     # Write the trace before the raises below: a failed or half-done run is
     # exactly what the next round has to know about. The worktree is thrown
@@ -414,7 +418,7 @@ def handle_issue_fix(conn, event) -> str:
     # from a clean tree -- the note is the only way it can see what was changed.
     leftover = leftover_of(text)
     if blocked:
-        leftover = f"闸门：没加 --allow-code 却改了 src/（{', '.join(blocked[:3])}）；{leftover}"
+        leftover = f"闸门：没加 --allow-code 却改了非 .md 文件（{', '.join(blocked[:3])}）；{leftover}"
     if run_error is not None:
         leftover = f"上次运行失败（{run_error}）；{leftover}"
     progressmod.append(task, verdict=verdict_of(text, "fix") if text else None,
@@ -433,8 +437,8 @@ def handle_issue_fix(conn, event) -> str:
     if blocked:
         raise RuntimeError(
             compose_fix_report(payload, text, None, checks, changes, worktree, branch)
-            + f"\n\n闸门：本任务没有加 --allow-code，只允许改文档/文案，但改动了 "
-              f"{', '.join(blocked)}。改动留在 worktree 里；确认要改代码就重派时加 --allow-code。"
+            + f"\n\n闸门：本任务没有加 --allow-code，只允许改 *.md 文件，但改动了 "
+              f"{', '.join(blocked)}。改动留在 worktree 里；确认要改这些文件就重派时加 --allow-code。"
         )
     if not changes["file_count"]:
         # F4/B (#38): 0 改动不再是「一条注定失败的提 PR 审批」，报告就是产出。
@@ -443,13 +447,13 @@ def handle_issue_fix(conn, event) -> str:
 
     # #54: a hand-queued event may carry no `repo` at all, and writing that None
     # into the approval made `open_pr` fail with a TypeError before it ever ran.
-    # SELF_REPO is the only legal target -- cli.py refuses every other -- so the
-    # default is the checkout this worker pushes from, not a guess.
-    from cli import SELF_REPO
+    # #55: the fallback is the origin of the checkout this run edited, so a task
+    # aimed at another project names that project, not this one.
+    from cli import _repo_slug
     from actions import _short_title
 
     approval_id = dbmod.request_approval(conn, event["id"], _ACTION_LABEL, {
-        "repo": payload.get("repo") or SELF_REPO,
+        "repo": payload.get("repo") or _repo_slug(repo_dir),
         "number": number,
         "branch": branch,
         "base": "main",
@@ -511,9 +515,10 @@ def _selftest() -> int:
     assert str(wt_path) in fix and "wick/issue-7-run-3" in fix
     for must in ("git commit", "git push", "python src/db.py", "判定：<已修复"):
         assert must in fix, must
-    # F6 (#38): without --allow-code the prompt itself must park the run in docs.
-    assert "不允许改 `src/`" in fix, "没加 --allow-code 时 prompt 没限制 src/"
-    assert "允许改 `src/`" in render_fix_prompt({**payload, "allow_code": True},
+    # F6 (#38) / #55: without --allow-code the prompt itself must park the run
+    # outside every non-.md file; with it, any file is fair game.
+    assert "只允许改 `*.md` 文件" in fix, "没加 --allow-code 时 prompt 没限制成只改 .md"
+    assert "允许改任何文件" in render_fix_prompt({**payload, "allow_code": True},
                                                 wt_path, "wick/issue-7-run-3")
 
     # F3 (#38): a hand-queued task has no number -- the prompt says so instead of
@@ -661,9 +666,11 @@ def _selftest() -> int:
         progressmod.PROGRESS_DIR = Path(td) / "progress"
         wt = Path(td) / "wt"
         created: list = []  # what handle_issue_fix handed sandbox.create (#40 T3)
+        created_repos: list = []  # the repo_dir each create was aimed at (#55)
 
         def fake_create(repo, event_id, issue_number, base="HEAD", *, attempt):
             created.append(issue_number)
+            created_repos.append(Path(repo))
             return wt, f"wick/issue-{issue_number}-run-{event_id}-attempt-{attempt}"
 
         def fake_fix_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT):
@@ -707,22 +714,66 @@ def _selftest() -> int:
             assert fconn.execute("SELECT COUNT(*) c FROM approvals").fetchone()["c"] == before, \
                 "0 改动不该写审批"
 
-            # F6 (#38): src/ changes without --allow-code must fail the run loudly
-            # and write no approval -- that is the gray-release gate.
-            dbmod.enqueue(fconn, "github_issue", "cmyyy/wick#13",
-                          {"repo": "cmyyy/wick", "number": 13, "title": "没加 --allow-code"})
-            gate_event = dbmod.claim_next(fconn, "w-gate")
-            assert gate_event is not None
-            sandbox.diff = fake_diff  # src/outbox.py
+            # #55: the event names its repo, and handle_issue_fix must hand THAT
+            # path to sandbox.create and sandbox.diff. Hard-code PROJECT_ROOT
+            # again and this goes red. A zero diff keeps the run off the approval
+            # path, so no git remote lookup is needed for a fake directory.
+            other_repo = Path(td) / "another-project"
+            dbmod.enqueue(fconn, "manual", "manual:other-repo",
+                          {"title": "改另一个项目", "allow_code": True,
+                           "repo_dir": str(other_repo)})
+            other_event = dbmod.claim_next(fconn, "w-other")
+            assert other_event is not None
+            created_repos.clear()
+            report = handle_issue_fix(fconn, other_event)
+            assert created_repos[-1] == other_repo, \
+                f"handle_issue_fix 把 {created_repos[-1]} 当成目标仓，payload 是 {other_repo}"
+            assert "没有改动可以提 PR" in report, report[:300]
+
+            # F6 (#38) / #55: the gate is "only .md", not "only outside src/".
+            # Three cases: a .md change passes without --allow-code, a
+            # docs/notes.txt change is refused, and --allow-code opens any path.
+            def md_diff(repo, worktree, base="HEAD"):
+                return {"file_count": 1, "files": ["docs/guide.md"], "lines_added": 4,
+                        "lines_removed": 0, "patch_lines": 1,
+                        "patch": "diff --git a/docs/guide.md b/docs/guide.md\n+说明\n"}
+
+            def txt_diff(repo, worktree, base="HEAD"):
+                return {"file_count": 1, "files": ["docs/notes.txt"], "lines_added": 1,
+                        "lines_removed": 0, "patch_lines": 1,
+                        "patch": "diff --git a/docs/notes.txt b/docs/notes.txt\n+笔记\n"}
+
+            dbmod.enqueue(fconn, "github_issue", "cmyyy/wick#14",
+                          {"repo": "cmyyy/wick", "number": 14, "title": "只改 md"})
+            md_event = dbmod.claim_next(fconn, "w-md")
+            assert md_event is not None
+            sandbox.diff = md_diff
+            report = handle_issue_fix(fconn, md_event)
+            assert "审批" in report, f"没加 --allow-code 但只改 .md，应该放行：{report[:400]}"
+
+            dbmod.enqueue(fconn, "github_issue", "cmyyy/wick#15",
+                          {"repo": "cmyyy/wick", "number": 15, "title": "改 txt 没给权限"})
+            txt_event = dbmod.claim_next(fconn, "w-txt")
+            assert txt_event is not None
+            sandbox.diff = txt_diff
             try:
-                handle_issue_fix(fconn, gate_event)
+                handle_issue_fix(fconn, txt_event)
             except RuntimeError as exc:
-                assert "闸门" in str(exc) and "--allow-code" in str(exc), str(exc)[:500]
+                assert "闸门" in str(exc) and "docs/notes.txt" in str(exc), str(exc)[:500]
             else:
-                raise AssertionError("没加 --allow-code 却改了 src/，应该失败")
+                raise AssertionError("没加 --allow-code 却改了 docs/notes.txt，应该失败")
             assert fconn.execute("SELECT COUNT(*) c FROM approvals WHERE event_id=?",
-                                 (gate_event["id"],)).fetchone()["c"] == 0, \
+                                 (txt_event["id"],)).fetchone()["c"] == 0, \
                 "闸门命中时不该写审批"
+
+            dbmod.enqueue(fconn, "github_issue", "cmyyy/wick#16",
+                          {"repo": "cmyyy/wick", "number": 16, "title": "给了 --allow-code",
+                           "allow_code": True})
+            any_event = dbmod.claim_next(fconn, "w-any")
+            assert any_event is not None
+            sandbox.diff = txt_diff
+            report = handle_issue_fix(fconn, any_event)
+            assert "审批" in report, f"加了 --allow-code 应该任意改动都放行：{report[:400]}"
 
             # T3 (#40): a hand-queued event has `"number": null`, and
             # payload.get("number") hands that None straight to sandbox.create --
@@ -749,10 +800,12 @@ def _selftest() -> int:
 
             # #54: an event queued without --repo used to write repo=None into the
             # approval, which killed execute_approval with a TypeError before gh
-            # ever ran. The queued detail must name the only legal repo, and must
-            # carry a short `pr_title` while leaving the full task text in `title`
-            # (the prompt renders it). Drive the real handler and read the row.
+            # ever ran. The queued detail must name the repo this run edited (its
+            # origin, #55), and must carry a short `pr_title` while leaving the
+            # full task text in `title` (the prompt renders it). Drive the real
+            # handler and read the row.
             import cli
+            expected_repo = cli._repo_slug(PROJECT_ROOT)
             long_title = "修 #54：" + "很长的任务说明，用来渲染进 prompt。 " * 30
             dbmod.enqueue(nconn, "manual", "manual:long-title-no-repo",
                           {"title": long_title, "allow_code": True})
@@ -763,8 +816,8 @@ def _selftest() -> int:
                                 (long_ev["id"],)).fetchone()
             assert row is not None, "长标题事件没写审批"
             detail54 = json.loads(row["detail"])
-            assert detail54["repo"] == cli.SELF_REPO, \
-                f"没给 --repo 时 detail.repo 应该是 {cli.SELF_REPO}，实际 {detail54['repo']!r}"
+            assert detail54["repo"] == expected_repo, \
+                f"没给 --repo 时 detail.repo 应该是 {expected_repo}，实际 {detail54['repo']!r}"
             assert detail54["title"] == long_title, "payload 标题必须原样保留（prompt 要读全文）"
             pr_title = detail54["pr_title"]
             assert "\n" not in pr_title and len(pr_title) <= 72, \
@@ -891,7 +944,8 @@ def _selftest() -> int:
     print("agent.py selftest OK: 模板渲染 / 判定解析 / 进度两槽且不是权威 / 下次跟进入队与去重 / 自检真能失败 / "
           "分析路径两轮看到上一轮报告 / fix 路径经 handle_issue_fix 注入上一轮文件·自检·遗留·patch / "
           "无编号不渲染 #? / number 为 null 时分支名与 prompt 里都没有 None / "
-          "0 改动不写审批 / 没加 --allow-code 改 src/ 会失败 / "
+          "0 改动不写审批 / 闸门：只准 .md，.md 放行、非 md 拒绝、--allow-code 放行任意 / "
+          "payload 的 repo_dir 真被传给了 sandbox.create / "
           "审批 detail 的 repo 回退与短 pr_title / "
           "run_checks 自己给子进程设 PYTHONIOENCODING=utf-8")
     return 0
