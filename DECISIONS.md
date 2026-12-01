@@ -203,7 +203,7 @@ D9 的验收原本有一条「制造卡死的 handler，看门狗 3 分钟内放
 | 故障 | 表现 | 恢复 |
 |---|---|---|
 | 进程死了（kill / 断电） | 心跳停 | **≤120s 自动回收**（= 最后一拍 + `LEASE_SECONDS` 90s；已验证） |
-| 进程活着，handler 卡死 | 心跳照跳 | 不会自动回 `pending`。15/25 分钟子进程超时后转 `failed`，用 `cli.py retry` 重排。**这段时间整条队列停摆（队头阻塞）** —— 由 #26 解决 |
+| 进程活着，handler 卡死 | 心跳照跳（只证明 liveness，不证明 progress） | **已解决 —— #26 第一步已合并**。机制三条：一，handler 跑独立线程，`MAX_HANDLERS=3` 的槽位里卡死一个只占一个槽，后两条事件仍会被领走（`worker.py:52`、`worker.py:484`），队列不再停摆；二，超时不再直接判 `failed`，`attempts < MAX_ATTEMPTS`（=2）时回到 `pending` 重试一次，第二次超时才 `failed`（`worker.py:296` `_settle_timeout`）；三，`_watchdog` 等到预算后停止续租、按 `attempts` 结账、立刻把槽位还回来（`worker.py:392`），不必干等子进程自己超时。**残留限制**：(a) 三个槽位全卡死时第四条起仍要等 watchdog，队头阻塞只是上移了一层；(b) watchdog 放弃的只是「等待」，子进程照样烧完 agent 自己的 `DEFAULT_TIMEOUT`/`FIX_TIMEOUT`，机器上仍是三个 hermes 进程，只是它的迟到结果会被 fence 丢掉；(c) 所有 handler 共用同一个 profile（`agent.py:149` 的 `-p wick-dev`），并发 attempt 之间只有 worktree 隔离，模型判断力没有隔离；(d) 没有 `phase` 进度信号（#26 第二步），「慢」和「死」仍分不出，watchdog 只能取最慢的合法 run 当上界（`_handler_budget()` = 1500 + 12×300 + 60 = 5160s ≈ 86 分钟，`worker.py:233`） |
 
 **`≤120s` 而不是 `≤90s`**：上界是「最后一拍 + 租约」，而心跳每 30s 一拍，所以从崩溃到被回收最多 120s，且前提是有人把 worker 再起来。
 
