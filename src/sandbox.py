@@ -64,7 +64,9 @@ def create(repo: Path, event_id: int, issue_number: int | str, base: str = "HEAD
            *, attempt: int) -> tuple[Path, str]:
     """Create one worktree on a fresh branch. Returns (worktree_path, branch)."""
     branch = branch_name(event_id, issue_number, attempt)
-    path = WORKTREE_ROOT / branch.replace("/", "-")
+    # #55: the repo gets its own level. Two projects both with issue-7 used to
+    # land on the same flat path and silently delete each other's worktree.
+    path = WORKTREE_ROOT / repo.name / branch.replace("/", "-")
     WORKTREE_ROOT.mkdir(parents=True, exist_ok=True)
 
     # Only this same attempt's leftovers can be here: a different attempt has a
@@ -115,7 +117,9 @@ def prune(repo: Path, keep_pattern: str | None = None) -> list[str]:
             p = Path(path_str).resolve()
         except OSError:
             continue
-        if p.parent != root:  # never touch a human's own worktree
+        if p.parent != root and p.parent.parent != root:
+            # One level is the flat layout older runs left behind, two is
+            # <root>/<repo>/<branch> (#55). Deeper is not wick's own worktree.
             continue
         if keep_pattern and not re.search(keep_pattern, p.name):
             continue
@@ -169,6 +173,10 @@ def _selftest() -> int:
             path, branch = create(repo, event_id=7, issue_number=2, attempt=1)
             assert path.exists() and branch == "wick/issue-2-run-7-attempt-1", (path, branch)
             assert path.name == "wick-issue-2-run-7-attempt-1", path  # attempt 也进路径
+            # #55: <root>/<repo name>/<branch>. Two repos with an issue-7 no
+            # longer collide on one flat path.
+            assert path.parent == WORKTREE_ROOT / repo.name, path
+            assert repo.name in path.parts, path
 
             # The main tree must be untouched by an edit inside the worktree.
             (path / "a.py").write_text("x = 2\ny = 3\n", encoding="utf-8")
@@ -197,15 +205,22 @@ def _selftest() -> int:
 
             # Cleanup must take the branches too, attempt suffix included: a prune
             # that only deletes directories leaves branches behind, silently.
+            # #55: a pre-#55 flat worktree is not migrated, but prune still has to
+            # be able to clean it when a human asks -- so cover both layouts.
+            flat = WORKTREE_ROOT / "wick-issue-legacy-run-1-attempt-1"
+            _git(repo, "worktree", "add", "-b", "wick/issue-legacy-run-1-attempt-1",
+                 str(flat), "HEAD")
             removed = prune(repo)
             assert set(removed) == {"wick-issue-2-run-7-attempt-1",
-                                    "wick-issue-2-run-7-attempt-2"}, removed
-            assert not path2.exists() and not path_b.exists()
+                                    "wick-issue-2-run-7-attempt-2",
+                                    "wick-issue-legacy-run-1-attempt-1"}, removed
+            assert not path2.exists() and not path_b.exists() and not flat.exists()
             assert _git(repo, "branch", "--list", "wick/*")[1].strip() == "", _git(repo, "branch", "--list", "wick/*")[1]
         finally:
             WORKTREE_ROOT = original_root
 
-    print("sandbox.py selftest OK: 建 worktree / 主树隔离 / diff 含未跟踪文件 / attempt 隔离 / 清理连分支")
+    print("sandbox.py selftest OK: 建 worktree / 主树隔离 / diff 含未跟踪文件 / attempt 隔离 / "
+          "worktree 路径含仓库名一层 / 清理连分支（平铺旧布局与新布局都清）")
     return 0
 
 

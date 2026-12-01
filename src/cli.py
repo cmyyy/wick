@@ -10,7 +10,7 @@ Usage:
     python src/cli.py reject <id>
     python src/cli.py retry <event_id>
     python src/cli.py schedule <ISO 时间> <做什么>
-    python src/cli.py enqueue --title "改什么" [--repo owner/name] [--number 12] [--allow-code]
+    python src/cli.py enqueue --title "改什么" [--repo-dir 路径] [--number 12] [--allow-code]
     python src/cli.py pause [--off]
     python src/cli.py panel [--port 9119]
 """
@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import re
+import subprocess
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -27,10 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import db  # noqa: E402
 
-# The only repo this worker can safely change: sandbox.create() and git push both
-# use this checkout's own root, so a --repo pointing elsewhere would edit the
-# wrong repo (#38 F5). Override only if the checkout itself moved.
-SELF_REPO = os.environ.get("WICK_REPO", "cmyyy/wick")
+SELF_ROOT = Path(__file__).resolve().parent.parent
 
 
 def connect(args):
@@ -40,6 +38,50 @@ def connect(args):
     crash on Path(None), which is exactly what happens when the flag is omitted.
     """
     return db.connect(args.db or db.DEFAULT_DB)
+
+
+def _repo_slug(repo_dir: Path) -> str:
+    """owner/name of repo_dir, parsed from its origin remote (#55).
+
+    Four shapes are recognised: `git@github.com:owner/name[.git]` and
+    `https://github.com/owner/name[.git]`. Anything else raises instead of being
+    guessed at: the slug goes into an approval that pushes and opens a PR, so a
+    wrong guess would target the wrong repo.
+    """
+    p = subprocess.run(["git", "remote", "get-url", "origin"], cwd=str(repo_dir),
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if p.returncode != 0:
+        raise RuntimeError(f"{repo_dir} 读不出 origin：{(p.stdout or p.stderr or '').strip()}")
+    url = (p.stdout or "").strip()
+    m = re.match(r"^(?:git@|https://)github\.com[:/]([^/]+)/([^/]+)$", url)
+    if m is None:
+        raise RuntimeError(
+            f"认不出 origin 的地址形态：{url!r}（支持 git@github.com:owner/name[.git] "
+            f"和 https://github.com/owner/name[.git]）")
+    name = m.group(2)[:-4] if m.group(2).endswith(".git") else m.group(2)
+    if not name:
+        raise RuntimeError(f"origin 地址里没有仓库名：{url!r}")
+    return f"{m.group(1)}/{name}"
+
+
+def _repo_dir_reason(repo_dir: Path) -> str | None:
+    """Why repo_dir cannot be a task's target repo, or None when it can (#55).
+
+    Three refusals, all before anything is queued: the directory must exist, it
+    must be a git work tree, and its origin must parse to owner/name. Otherwise
+    the worktree and the push would have no repo to point at.
+    """
+    if not repo_dir.is_dir():
+        return f"--repo-dir 目录不存在：{repo_dir}"
+    p = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=str(repo_dir),
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if p.returncode != 0 or (p.stdout or "").strip() != "true":
+        return f"--repo-dir 不是 git 工作区：{repo_dir}"
+    try:
+        _repo_slug(repo_dir)
+    except RuntimeError as exc:
+        return f"--repo-dir 的 origin 用不了：{exc}"
+    return None
 
 
 def _fmt_row(r) -> str:
@@ -210,21 +252,23 @@ def cmd_enqueue(args) -> int:
     second silently collapsed into one row (#38 F1). Pass --id to deliberately
     re-use an id and hit dedupe.
 
-    --repo is checked, not just recorded: the worktree and the push are pinned to
-    this checkout, so accepting another repo would quietly edit the wrong one
-    (#38 F5). --allow-code is the gray-release gate: without it the run is told
-    to stay in docs/copy, and touching src/ fails the run loudly (#38 F6).
+    --repo-dir names the local checkout the run may change (#55); it defaults to
+    this repo. Three checks gate it before anything is queued: the directory
+    exists, it is a git work tree, and its origin parses to owner/name. The slug
+    is recorded in the payload so the worktree and the PR hit that repo, not a
+    guess. --allow-code is the gray-release gate: without it only .md files may
+    change (#55), and any other file fails the run loudly.
     """
-    if args.repo and args.repo != SELF_REPO:
-        print(f"--repo 只支持本仓库 {SELF_REPO}（worktree 与 push 都指向它）；"
-              f"{args.repo} 会改错仓，已拒绝", file=sys.stderr)
+    repo_dir = Path(args.repo_dir).expanduser() if args.repo_dir else SELF_ROOT
+    reason = _repo_dir_reason(repo_dir)
+    if reason:
+        print(reason, file=sys.stderr)
         return 1
     conn = connect(args)
     try:
         sid = args.id or f"{db.now()}-{uuid.uuid4().hex[:6]}"
-        payload = {"title": args.title}
-        if args.repo:
-            payload["repo"] = args.repo
+        payload = {"title": args.title, "repo_dir": str(repo_dir),
+                   "repo": _repo_slug(repo_dir)}
         if args.number:
             payload["number"] = args.number
         if getattr(args, "allow_code", False):
@@ -232,7 +276,7 @@ def cmd_enqueue(args) -> int:
         eid, created = db.enqueue(conn, "manual", sid, payload)
         conn.commit()
         if created:
-            gate = "" if payload.get("allow_code") else "（未加 --allow-code：只允许改文档/文案）"
+            gate = "" if payload.get("allow_code") else "（未加 --allow-code：只允许改 .md）"
             print(f"已派活 #{eid}（manual:{sid}）：{args.title}{gate}")
         else:
             print(f"已存在 #{eid}（dedupe 命中，未重复入队）：{args.title}")
@@ -297,6 +341,8 @@ def _selftest() -> int:
         def run(fn, **kw) -> tuple[int, str]:
             # stderr goes into the same buffer: a refused command explains itself
             # there, and the assertions below need to see that text too.
+            # repo_dir=None: enqueue's default, same as omitting --repo-dir.
+            kw.setdefault("repo_dir", None)
             buf = io.StringIO()
             with redirect_stdout(buf), redirect_stderr(buf):
                 rc = fn(argparse.Namespace(db=str(path), **kw))
@@ -304,15 +350,19 @@ def _selftest() -> int:
 
         # enqueue (#30): a hand-queued task lands as a manual event the worker can
         # claim, and the same call twice is deduped rather than silently doubled.
-        rc, out = run(cmd_enqueue, title="改一下 CONFIG 注释", repo="cmyyy/wick", number=None, id="固定-id")
+        rc, out = run(cmd_enqueue, title="改一下 CONFIG 注释", number=None, id="固定-id")
         assert rc == 0 and "已派活" in out, out
-        rc2, out2 = run(cmd_enqueue, title="改一下 CONFIG 注释", repo="cmyyy/wick", number=None, id="固定-id")
+        rc2, out2 = run(cmd_enqueue, title="改一下 CONFIG 注释", number=None, id="固定-id")
         assert rc2 == 0 and "dedupe 命中" in out2, out2
         c = db.connect(path)
         row = c.execute("SELECT source_type, source_id, payload FROM events "
                         "WHERE source_id='固定-id'").fetchone()
         assert row["source_type"] == "manual", row["source_type"]
-        assert json.loads(row["payload"])["title"] == "改一下 CONFIG 注释"
+        first_payload = json.loads(row["payload"])
+        assert first_payload["title"] == "改一下 CONFIG 注释"
+        # #55: no --repo-dir means this checkout, recorded by path and by slug.
+        assert first_payload["repo_dir"] == str(SELF_ROOT), first_payload
+        assert first_payload["repo"] == _repo_slug(SELF_ROOT), first_payload
 
         # F1 (#38): db.now() only has second resolution, so two dispatches in one
         # second used to collapse into a single row. Pin the clock and dispatch
@@ -320,9 +370,9 @@ def _selftest() -> int:
         real_now = db.now
         db.now = lambda: "2026-11-25T00:00:00+00:00"
         try:
-            rc, out = run(cmd_enqueue, title="同秒第一条", repo=None, number=None, id=None)
+            rc, out = run(cmd_enqueue, title="同秒第一条", number=None, id=None)
             assert rc == 0 and "已派活" in out, out
-            rc, out = run(cmd_enqueue, title="同秒第二条", repo=None, number=None, id=None)
+            rc, out = run(cmd_enqueue, title="同秒第二条", number=None, id=None)
             assert rc == 0 and "已派活" in out, out
         finally:
             db.now = real_now
@@ -331,24 +381,55 @@ def _selftest() -> int:
             "AND json_extract(payload, '$.title') LIKE '同秒第%'").fetchone()["c"]
         assert same_second == 2, f"同秒派两条只入队了 {same_second} 条"
 
-        # F5 (#38): --repo is not decoration. A foreign repo is refused outright,
-        # because the worktree and the push are pinned to this checkout -- and the
-        # refusal has to be a non-zero exit code, or the caller (a script now, the
-        # worker later) cannot tell "dispatched" from "refused": a printed refusal
-        # plus rc 0 looks like success to every shell.
+        # #55: --repo-dir is the local checkout a run may change, and all three
+        # checks must refuse before anything is queued. The refusal has to be a
+        # non-zero exit code, or the caller cannot tell "dispatched" from
+        # "refused": printed text plus rc 0 looks like success to every shell.
         before = c.execute("SELECT COUNT(*) c FROM events").fetchone()["c"]
-        rc, out = run(cmd_enqueue, title="改别的仓", repo="other/repo", number=None, id=None)
-        assert rc == 1 and "已拒绝" in out, out
+        missing = Path(td) / "没有这个目录"
+        plain = Path(td) / "plain-dir"
+        plain.mkdir()
+        no_origin = Path(td) / "no-origin"
+        no_origin.mkdir()
+        subprocess.run(["git", "init", "-q", str(no_origin)], check=True)
+        for label, bad_dir, must in (
+                ("目录不存在", missing, "目录不存在"),
+                ("不是 git 仓库", plain, "不是 git 工作区"),
+                ("没有 origin", no_origin, "origin")):
+            rc, out = run(cmd_enqueue, title=f"被拒-{label}", repo_dir=str(bad_dir),
+                          number=None, id=None)
+            assert rc == 1 and must in out, (label, out)
         after = c.execute("SELECT COUNT(*) c FROM events").fetchone()["c"]
         assert after == before, f"被拒绝的派活还是写进了 events 表：{before} -> {after} 行"
         assert c.execute("SELECT COUNT(*) c FROM events WHERE "
-                         "json_extract(payload, '$.title')='改别的仓'").fetchone()["c"] == 0
+                         "json_extract(payload, '$.title') LIKE '被拒-%'").fetchone()["c"] == 0
 
-        # F6 (#38): the gray-release gate is recorded in the payload, so the run
-        # itself can refuse src/ changes; enqueue says so out loud.
-        rc, out = run(cmd_enqueue, title="只改文档", repo=None, number=None, id=None, allow_code=False)
+        # #55: _repo_slug recognises the four origin shapes and refuses to guess
+        # at anything else -- the slug decides which repo the approval pushes to.
+        slug_repo = Path(td) / "slug-repo"
+        slug_repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(slug_repo)], check=True)
+        for url in ("git@github.com:cmyyy/wick.git", "git@github.com:cmyyy/wick",
+                    "https://github.com/cmyyy/wick.git", "https://github.com/cmyyy/wick"):
+            subprocess.run(["git", "-C", str(slug_repo), "remote", "remove", "origin"],
+                           capture_output=True)
+            subprocess.run(["git", "-C", str(slug_repo), "remote", "add", "origin", url],
+                           check=True)
+            assert _repo_slug(slug_repo) == "cmyyy/wick", url
+        subprocess.run(["git", "-C", str(slug_repo), "remote", "set-url", "origin",
+                        "https://gitlab.com/a/b"], check=True)
+        try:
+            _repo_slug(slug_repo)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("gitlab 地址应该解析不出来，而不是被猜成一个 slug")
+
+        # F6 (#38, #55): the gray-release gate is recorded in the payload, so the
+        # run itself can refuse non-.md changes; enqueue says so out loud.
+        rc, out = run(cmd_enqueue, title="只改文档", number=None, id=None, allow_code=False)
         assert rc == 0 and "--allow-code" in out, out
-        rc, out = run(cmd_enqueue, title="改代码", repo=None, number=None, id=None, allow_code=True)
+        rc, out = run(cmd_enqueue, title="改代码", number=None, id=None, allow_code=True)
         assert rc == 0 and "未加 --allow-code" not in out, out
         gate_row = c.execute("SELECT payload FROM events WHERE "
                              "json_extract(payload, '$.title')='改代码'").fetchone()
@@ -427,7 +508,8 @@ def _selftest() -> int:
         assert rc == 1, out
 
     print("cli.py selftest OK: 状态计数 / worker 心跳 alive 与 STALE 显示 / 待批准列表 / "
-          "批准一次且只一次 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts")
+          "批准一次且只一次 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
+          "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜")
     return 0
 
 
@@ -457,11 +539,12 @@ def main() -> int:
     p.set_defaults(func=cmd_schedule)
     p = sub.add_parser("enqueue", help="派一条活给 worker（issue #30）")
     p.add_argument("--title", required=True, help="要做什么")
-    p.add_argument("--repo", default=None, help=f"owner/name（只支持本仓库 {SELF_REPO}）")
+    p.add_argument("--repo-dir", default=None,
+                   help="目标仓库的本地 clone 路径（默认本仓库）")
     p.add_argument("--number", type=int, default=None, help="关联的 issue 号（可选）")
     p.add_argument("--id", default=None, help="source_id（默认时间戳+随机后缀；同名重派需显式给）")
     p.add_argument("--allow-code", action="store_true",
-                   help="允许改 src/ 下的代码（默认只允许改文档/文案）")
+                   help="允许改任何文件（默认只允许改 .md）")
     p.set_defaults(func=cmd_enqueue)
     p = sub.add_parser("pause", help="暂停/恢复 manual 派活")
     p.add_argument("--off", action="store_true", help="恢复派活")
