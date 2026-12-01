@@ -419,12 +419,21 @@ def approved_undone(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 
 
 @locked
-def mark_executed(conn: sqlite3.Connection, approval_id: int, error: str | None = None) -> None:
-    """Record that an approved action ran, or failed trying. Either way it is not retried blindly."""
-    if error:
+def mark_executed(conn: sqlite3.Connection, approval_id: int, error: str | None = None,
+                  extra: dict | None = None) -> None:
+    """Record that an approved action ran, or failed trying. Either way it is not retried blindly.
+
+    ``error`` lands in ``detail["execution_error"]`` and ``extra`` is merged into
+    ``detail`` as-is (e.g. the PR url a successful run produced). When both are
+    empty we keep the old behaviour: touch ``executed_at`` only, never rewrite detail.
+    """
+    if error or extra:
         row = conn.execute("SELECT detail FROM approvals WHERE id=?", (approval_id,)).fetchone()
         detail = json.loads(row["detail"] or "{}")
-        detail["execution_error"] = error
+        if error:
+            detail["execution_error"] = error
+        if extra:
+            detail.update(extra)
         conn.execute("UPDATE approvals SET executed_at=?, detail=? WHERE id=?",
                      (now(), json.dumps(detail, ensure_ascii=False), approval_id))
     else:
@@ -574,6 +583,41 @@ def _selftest() -> int:
         pass
     else:
         raise AssertionError("重复决策应该报错")
+
+    # Issue #60: a successful approval run must leave what it produced (the PR
+    # url and commit) in detail. Otherwise the link only lives in the delivery
+    # text and the DB -- which the panel and a human read back -- has no record
+    # that a PR was ever opened.
+    xc = connect(":memory:")
+    x_eid, _ = enqueue(xc, "manual", "executed-extra-1")
+    x_aid = request_approval(xc, x_eid, "提 PR", {"repo": "a/b", "keep": 1})
+    decide_approval(xc, x_aid, True)
+    mark_executed(xc, x_aid, extra={"url": "https://example.invalid/pr/1", "commit": "abc123"})
+    xrow = xc.execute("SELECT detail, executed_at FROM approvals WHERE id=?", (x_aid,)).fetchone()
+    x_detail = json.loads(xrow["detail"])
+    assert x_detail["url"] == "https://example.invalid/pr/1", x_detail
+    assert x_detail["commit"] == "abc123", x_detail
+    assert x_detail["repo"] == "a/b" and x_detail["keep"] == 1, x_detail  # 原有字段没被覆盖
+    assert xrow["executed_at"], "写了 extra 也必须标记 executed_at"
+
+    # 只传 error 时行为和以前完全一致：写 execution_error，其余字段保留。
+    x_aid2 = request_approval(xc, x_eid, "提 PR", {"repo": "a/b"})
+    decide_approval(xc, x_aid2, True)
+    mark_executed(xc, x_aid2, error="boom")
+    x_detail2 = json.loads(xc.execute(
+        "SELECT detail FROM approvals WHERE id=?", (x_aid2,)).fetchone()["detail"])
+    assert x_detail2 == {"repo": "a/b", "execution_error": "boom"}, x_detail2
+
+    # error 和 extra 都不传：detail 一个字节都不变（老路径不许重写 JSON）。
+    x_aid3 = request_approval(xc, x_eid, "提 PR", {"repo": "a/b"})
+    decide_approval(xc, x_aid3, True)
+    before3 = xc.execute("SELECT detail FROM approvals WHERE id=?", (x_aid3,)).fetchone()["detail"]
+    mark_executed(xc, x_aid3)
+    after3 = xc.execute("SELECT detail FROM approvals WHERE id=?", (x_aid3,)).fetchone()["detail"]
+    assert after3 == before3, (before3, after3)
+    assert xc.execute("SELECT executed_at FROM approvals WHERE id=?",
+                      (x_aid3,)).fetchone()["executed_at"], "不传 error/extra 也要写 executed_at"
+    xc.close()
 
     # ------------------------------------------------ timer / due_at (#14)
     # A followup is just an event with a due time; nothing else in the state

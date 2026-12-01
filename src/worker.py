@@ -190,7 +190,8 @@ def process_approvals(conn) -> int:
                             f"批准的动作执行失败（审批 #{row['id']}）：{exc}")
             log.exception("审批 %s 执行失败", row["id"])
             continue
-        db.mark_executed(conn, row["id"])
+        db.mark_executed(conn, row["id"],
+                         extra={"url": result["url"], "commit": result["commit"]})
         db.add_delivery(conn, row["event_id"],
                         f"已{dict(row)['action']}：{result['url']}\n"
                         f"commit {result['commit']}（审批 #{row['id']} 已执行）")
@@ -1079,11 +1080,41 @@ def _selftest() -> int:
         "同一事件第二条审批必须拒绝，否则会开第二个 PR"
     gate.close()
 
+    # Issue #60: 审批执行成功后，PR 地址和 commit 必须回流到 detail。
+    # 之前 process_approvals 只把 url 拼进投递文案，detail 里没有它 —— DB 里
+    # 看不出这条审批开过哪个 PR。替身换掉 execute_approval，验的是 worker 的
+    # 调用点；mark_executed 自己的合并/保持逻辑由 db.py selftest 覆盖。
+    import actions
+    sx = db.connect(":memory:")
+    seid, _ = db.enqueue(sx, "manual", "executed-url-1", {"title": "回流"})
+    assert seid is not None
+    sev = db.claim_next(sx, "w-exec")
+    assert sev is not None
+    db.finish_event(sx, seid, "done", "w-exec", sev["attempts"])
+    said = db.request_approval(sx, seid, "提 PR",
+                               {"repo": "a/b", "attempts": sev["attempts"]})
+    assert said is not None
+    db.decide_approval(sx, said, True)
+    real_exec = actions.execute_approval
+    actions.execute_approval = lambda _detail, _worktree: {
+        "commit": "deadbeef", "url": "https://example.invalid/pr/42"}
+    try:
+        assert process_approvals(sx) == 1, "已批准的审批没被执行"
+    finally:
+        actions.execute_approval = real_exec
+    sdetail = json.loads(sx.execute(
+        "SELECT detail FROM approvals WHERE id=?", (said,)).fetchone()["detail"])
+    assert sdetail.get("url") == "https://example.invalid/pr/42", sdetail
+    assert sdetail.get("commit") == "deadbeef", sdetail
+    assert "execution_error" not in sdetail, sdetail
+    sx.close()
+
     print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / 租约心跳 / "
           "失败隔离 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
           "卡死期间排队的投递照常发出 / "
           "超时首次回 pending、二次 failed / 看门狗让出槽位 / 超时原因链两种包装 / "
-          "--once 回收且暂停真挡住 / 审批三道门 / 常驻循环真发出投递 / 常驻循环真写心跳")
+          "--once 回收且暂停真挡住 / 审批三道门 / 审批成功后 url 与 commit 回流 detail / "
+          "常驻循环真发出投递 / 常驻循环真写心跳")
 
 
     return 0
