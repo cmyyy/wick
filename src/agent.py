@@ -294,6 +294,51 @@ def compose_fix_report(payload: dict, text: str, run_error: Exception | None,
     return "\n".join(head + body)
 
 
+def _first_sentence(text: str) -> str:
+    """One line, one sentence (#69). Used for the chat notice only."""
+    for raw in (text or "").splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        for sep in ("。", "．"):
+            if sep in line:
+                return line.split(sep, 1)[0] + sep
+        return line
+    return ""
+
+
+def compose_fix_notice(text: str, checks: dict, changes: dict, event_id: int,
+                       approval_id: int | None = None,
+                       no_changes: bool = False) -> str:
+    """The short completion notice (#69), at most four lines.
+
+    The full report still goes into the approval detail and the PR body; this
+    string is only what the chat channel gets, because a few hundred lines of
+    transcript is not a notification. Deliberately no length knob: the format
+    is fixed here, not configurable.
+    """
+    from actions import _pr_summary
+
+    if checks.get("skipped"):
+        checked = f"自检 未跑（{checks.get('skipped_reason', '没有可用的自检清单')}）"
+    else:
+        checked = f"自检 {checks['passed']}/{checks['total']}"
+    lines = [
+        f"#{event_id} 完成 · {changes['file_count']} 个文件 "
+        f"+{changes['lines_added']}/-{changes['lines_removed']} · {checked}",
+    ]
+    first = _first_sentence(_pr_summary(text))
+    if first:
+        lines.append(first)
+    if approval_id is not None:
+        # The approve/reject CLI hints belong to `cli.py status` and the PR, not
+        # to a chat message the user reads on a phone.
+        lines.append(f"待批准 #{approval_id}")
+    elif no_changes:
+        lines.append("没有改动可以提 PR")
+    return "\n".join(lines)
+
+
 # `下次跟进：<ISO 时间> <做什么>`. The time may use T or a space and may carry a
 # Z/±hh:mm offset; anything else is handed to db.schedule_followup(), which
 # rejects it with ValueError rather than guessing.
@@ -465,8 +510,8 @@ def handle_issue_fix(conn, event) -> str:
         )
     if not changes["file_count"]:
         # F4/B (#38): 0 改动不再是「一条注定失败的提 PR 审批」，报告就是产出。
-        return compose_fix_report(payload, text, None, checks, changes, worktree, branch,
-                                  no_changes=True)
+        # #69: still a completion, so it gets the same short chat notice.
+        return compose_fix_notice(text, checks, changes, event["id"], no_changes=True)
 
     # #54: a hand-queued event may carry no `repo` at all, and writing that None
     # into the approval made `open_pr` fail with a TypeError before it ever ran.
@@ -510,7 +555,9 @@ def handle_issue_fix(conn, event) -> str:
         # The lease was reclaimed while we worked: some other attempt owns the
         # event now. Queue nothing -- the worker drops the whole result.
         raise RuntimeError("事件已被回收并转交，本次结果作废（不写审批、不投递）")
-    return compose_fix_report(payload, text, None, checks, changes, worktree, branch,
+    # #69: the chat gets four lines; the whole report stays in the approval
+    # detail (summary) and the PR body (_pr_body still renders it in full).
+    return compose_fix_notice(text, checks, changes, event["id"],
                               approval_id=approval_id)
 
 
@@ -734,7 +781,26 @@ def _selftest() -> int:
         sandbox.create, sandbox.diff = fake_create, fake_diff
         try:
             report = handle_issue_fix(fconn, fevent)
-            assert "审批" in report, report[:200]
+            assert "待批准" in report, report[:200]
+            # #69: the delivery is a short notice, not the whole report. The
+            # full text must still be the approval's summary -- this is the
+            # check that a "render short" change did not also drop the record.
+            lines69 = report.splitlines()
+            assert len(lines69) <= 4, report
+            assert f"#{fevent['id']} 完成" in lines69[0], report
+            assert "1 个文件 +12/-3" in lines69[0], report
+            assert "自检 12/12" in lines69[0], report
+            assert "根因：outbox.drain" in report, "第二行应是正文第一句"
+            for banned in ("批准: python", "拒绝: python"):
+                assert banned not in report, f"聊天消息里还留着 CLI 提示：{banned}\n{report}"
+            row69 = fconn.execute(
+                "SELECT detail FROM approvals WHERE event_id=? AND status='waiting'",
+                (fevent["id"],)).fetchone()
+            assert row69 is not None, "正常路径没写审批"
+            summary69 = json.loads(row69["detail"])["summary"]
+            for must in ("判定：部分修复", "根因：outbox.drain", "遗留问题：eval 用例还没补"):
+                assert must in summary69, \
+                    f"approvals.detail.summary 不再是完整报告，缺：{must}\n{summary69[:400]}"
             # #56: the default target IS this repo, so this run must still be
             # gated by the twelve checks -- skipping them everywhere would make
             # the whole skip mechanism a way to dodge verification.
@@ -799,7 +865,7 @@ def _selftest() -> int:
                 raise AssertionError(
                     f"目标不是本仓库时仍然用自检失败挡下了审批：{str(exc)[:400]}") from exc
             assert seen_target_flags == [False], seen_target_flags
-            assert "审批" in report, report[:400]
+            assert "待批准" in report, report[:400]
             assert "未跑" in report and "0/0" not in report, report[:400]
             row56 = fconn.execute("SELECT detail FROM approvals WHERE event_id=?",
                                   (other_diff_event["id"],)).fetchone()
@@ -829,7 +895,7 @@ def _selftest() -> int:
             assert md_event is not None
             sandbox.diff = md_diff
             report = handle_issue_fix(fconn, md_event)
-            assert "审批" in report, f"没加 --allow-code 但只改 .md，应该放行：{report[:400]}"
+            assert "待批准" in report, f"没加 --allow-code 但只改 .md，应该放行：{report[:400]}"
 
             dbmod.enqueue(fconn, "github_issue", "cmyyy/wick#15",
                           {"repo": "cmyyy/wick", "number": 15, "title": "改 txt 没给权限"})
@@ -853,7 +919,7 @@ def _selftest() -> int:
             assert any_event is not None
             sandbox.diff = txt_diff
             report = handle_issue_fix(fconn, any_event)
-            assert "审批" in report, f"加了 --allow-code 应该任意改动都放行：{report[:400]}"
+            assert "待批准" in report, f"加了 --allow-code 应该任意改动都放行：{report[:400]}"
 
             # T3 (#40): a hand-queued event has `"number": null`, and
             # payload.get("number") hands that None straight to sandbox.create --
@@ -1043,6 +1109,7 @@ def _selftest() -> int:
           "0 改动不写审批 / 闸门：只准 .md，.md 放行、非 md 拒绝、--allow-code 放行任意 / "
           "payload 的 repo_dir 真被传给了 sandbox.create / "
           "审批 detail 的 repo 回退与短 pr_title / "
+          "完成通知四行以内且 approval summary 仍是完整报告 / "
           "run_checks 自己给子进程设 PYTHONIOENCODING=utf-8")
     return 0
 
