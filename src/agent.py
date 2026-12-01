@@ -198,8 +198,22 @@ def leftover_of(text: str) -> str:
     return "无"
 
 
-def run_checks(worktree: Path, timeout: int = CHECK_TIMEOUT) -> dict:
-    """Run the project's self-checks inside the worktree. This is the real verdict."""
+def run_checks(worktree: Path, timeout: int = CHECK_TIMEOUT, *,
+               target_is_self: bool = True) -> dict:
+    """Run the project's self-checks inside the worktree. This is the real verdict.
+
+    #56: the check list below belongs to *this* repo. A run aimed at another
+    checkout (payload `repo_dir`) has no such list, so it reports `skipped`
+    instead of running twelve scripts that do not exist there and calling the
+    twelve failures a red result. `all_ok` stays True on purpose: nothing failed
+    and nothing ran -- the honesty lives in `_checks_line`, which must never
+    print "0/0 通过" for this case.
+    """
+    if not target_is_self:
+        return {"passed": 0, "total": 0, "all_ok": True, "results": [],
+                "skipped": True,
+                "skipped_reason": "目标仓库不是本仓库，没有可用的自检清单"}
+
     # Every check prints Chinese ("12/12 通过"), and a Windows console defaults to
     # code page cp1252, which cannot encode it -- all twelve died in
     # UnicodeEncodeError before running an assertion (#42). This loop is the one
@@ -229,6 +243,12 @@ def run_checks(worktree: Path, timeout: int = CHECK_TIMEOUT) -> dict:
 
 
 def _checks_line(checks: dict) -> str:
+    # #56: never "0/0 通过" here. This string lands in the approval detail, the
+    # delivery and the PR body, and those are what a human decides on -- "ran
+    # nothing" must read as "not verified", not as a green tick.
+    if checks.get("skipped"):
+        return (f"未跑（{checks.get('skipped_reason', '没有可用的自检清单')}）"
+                f"—— 本次改动没有经过自动验证")
     if checks["all_ok"]:
         return f"{checks['passed']}/{checks['total']} 通过（本机实跑，非 agent 自报）"
     failed = [r["cmd"] for r in checks["results"] if not r["ok"]]
@@ -403,7 +423,10 @@ def handle_issue_fix(conn, event) -> str:
     # Never raises: a scheduling hiccup must not fail a run that worked.
     _queue_followup(conn, text)
 
-    checks = run_checks(worktree)
+    # #56: the check list is this repo's. A run aimed at another checkout must
+    # not run it -- twelve missing scripts would fail and block the approval for
+    # a reason that says nothing about the change.
+    checks = run_checks(worktree, target_is_self=(repo_dir == PROJECT_ROOT))
     changes = sandbox.diff(repo_dir, worktree)
 
     # #55: without --allow-code the run may only touch .md files. This is a
@@ -476,7 +499,12 @@ def handle_issue_fix(conn, event) -> str:
         # producer here on purpose: review of a change happens after the PR body is
         # generated, so that section is filled in by a human afterwards, not by this.
         "summary": text[:2000],
-        "checks": f"{checks['passed']}/{checks['total']}",
+        # #56: when the target was another checkout no check ran. The detail
+        # must say "未跑" rather than "0/0" -- this string is what the PR body
+        # and the human reading the approval go by.
+        "checks": (_checks_line(checks) if checks.get("skipped")
+                   else f"{checks['passed']}/{checks['total']}"),
+        "checks_skipped": bool(checks.get("skipped")),
     }, worker_id=event["worker_id"], attempts=event["attempts"])
     if approval_id is None:
         # The lease was reclaimed while we worked: some other attempt owns the
@@ -513,8 +541,16 @@ def _selftest() -> int:
     wt_path = Path("/tmp/wt-x")
     fix = render_fix_prompt(payload, wt_path, "wick/issue-7-run-3")
     assert str(wt_path) in fix and "wick/issue-7-run-3" in fix
-    for must in ("git commit", "git push", "python src/db.py", "判定：<已修复"):
+    for must in ("git commit", "git push", "package.json", "判定：<已修复"):
         assert must in fix, must
+    # #56: the prompt no longer hardcodes this repo's four commands, and no
+    # longer tells the agent that 12/12 is what "passed" means -- that gate now
+    # lives in run_checks, which only has a list when the target is this repo.
+    for gone in ("python src/db.py", "python src/agent.py --checks", "12/12"):
+        assert gone not in fix, f"prompt 里还留着写死的验证命令：{gone}"
+    assert "自己找" in fix, "prompt 没说验证方式要自己找"
+    # #57's end-to-end paragraph must survive the rewrite above.
+    assert "只跑 `--selftest` 不算验过" in fix, "端到端那一段被删了"
     # F6 (#38) / #55: without --allow-code the prompt itself must park the run
     # outside every non-.md file; with it, any file is fair game.
     assert "只允许改 `*.md` 文件" in fix, "没加 --allow-code 时 prompt 没限制成只改 .md"
@@ -677,7 +713,15 @@ def _selftest() -> int:
             fix_prompts.append(prompt)
             return fix_text
 
-        def fake_checks(worktree: Path, timeout: int = CHECK_TIMEOUT):
+        seen_target_flags: list = []  # what handle_issue_fix passed as target_is_self (#56)
+
+        def fake_checks(worktree: Path, timeout: int = CHECK_TIMEOUT, *,
+                        target_is_self: bool = True):
+            seen_target_flags.append(target_is_self)
+            if not target_is_self:
+                return {"passed": 0, "total": 0, "all_ok": True, "results": [],
+                        "skipped": True,
+                        "skipped_reason": "目标仓库不是本仓库，没有可用的自检清单"}
             total = len(CHECKS)
             return {"passed": total, "total": total, "all_ok": True, "results": []}
 
@@ -691,6 +735,10 @@ def _selftest() -> int:
         try:
             report = handle_issue_fix(fconn, fevent)
             assert "审批" in report, report[:200]
+            # #56: the default target IS this repo, so this run must still be
+            # gated by the twelve checks -- skipping them everywhere would make
+            # the whole skip mechanism a way to dodge verification.
+            assert seen_target_flags[-1] is True, "目标是本仓库却跳过了自检"
             assert NO_PROGRESS in fix_prompts[0], "第一轮不该有历史"
 
             handle_issue_fix(fconn, fevent)                 # round 2, same task
@@ -729,6 +777,38 @@ def _selftest() -> int:
             assert created_repos[-1] == other_repo, \
                 f"handle_issue_fix 把 {created_repos[-1]} 当成目标仓，payload 是 {other_repo}"
             assert "没有改动可以提 PR" in report, report[:300]
+            assert seen_target_flags[-1] is False, \
+                "目标是别的仓库，handle_issue_fix 却按本仓库去跑自检"
+
+            # #56: with a real diff the same foreign target must reach the
+            # approval instead of dying at `if not checks["all_ok"]: raise`.
+            # Twelve scripts that do not exist in that checkout used to fail
+            # there, so every run against another project was recorded as failed.
+            # Drive the real handler; assert the row and what it says about checks.
+            other_repo2 = Path(td) / "another-project-2"
+            dbmod.enqueue(fconn, "manual", "manual:other-repo-diff",
+                          {"title": "改另一个项目并提 PR", "allow_code": True,
+                           "repo": "someone/other", "repo_dir": str(other_repo2)})
+            other_diff_event = dbmod.claim_next(fconn, "w-other-diff")
+            assert other_diff_event is not None
+            sandbox.diff = fake_diff
+            seen_target_flags.clear()
+            try:
+                report = handle_issue_fix(fconn, other_diff_event)
+            except RuntimeError as exc:
+                raise AssertionError(
+                    f"目标不是本仓库时仍然用自检失败挡下了审批：{str(exc)[:400]}") from exc
+            assert seen_target_flags == [False], seen_target_flags
+            assert "审批" in report, report[:400]
+            assert "未跑" in report and "0/0" not in report, report[:400]
+            row56 = fconn.execute("SELECT detail FROM approvals WHERE event_id=?",
+                                  (other_diff_event["id"],)).fetchone()
+            assert row56 is not None, "目标是别的仓库时没写审批"
+            detail56 = json.loads(row56["detail"])
+            assert "未跑" in detail56["checks"], detail56["checks"]
+            assert "0/0" not in detail56["checks"], detail56["checks"]
+            assert detail56["checks_skipped"] is True, detail56["checks_skipped"]
+            sandbox.diff = zero_diff
 
             # F6 (#38) / #55: the gate is "only .md", not "only outside src/".
             # Three cases: a .md change passes without --allow-code, a
@@ -904,6 +984,22 @@ def _selftest() -> int:
         checks = run_checks(wt)
         assert not checks["all_ok"] and checks["passed"] == total - 1, checks
         assert "src/db.py" in _checks_line(checks)
+
+    # #56: a run aimed at another checkout has no check list here. It must report
+    # `skipped` with all_ok True (nothing failed, nothing ran) and an empty
+    # `results` -- that is the proof no subprocess ran, since every CHECKS entry
+    # would fail with FileNotFoundError inside that nonexistent directory.
+    skipped = run_checks(Path(tempfile.gettempdir()) / "wick-no-such-worktree",
+                         target_is_self=False)
+    assert skipped["skipped"] is True and skipped["all_ok"] is True, skipped
+    assert skipped["passed"] == 0 and skipped["total"] == 0, skipped
+    assert skipped["results"] == [], skipped
+    assert "本仓库" in skipped["skipped_reason"], skipped["skipped_reason"]
+    skipped_line = _checks_line(skipped)
+    assert "未跑" in skipped_line, skipped_line
+    assert "没有经过自动验证" in skipped_line, skipped_line
+    # "0/0 通过" is the one string a human must never see for this case.
+    assert "0/0" not in skipped_line and "通过" not in skipped_line, skipped_line
 
     # #42: run_checks must hand the child PYTHONIOENCODING=utf-8 itself. Stub
     # subprocess instead of trying to fake a cp1252 console (a real one is not

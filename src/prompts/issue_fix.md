@@ -44,17 +44,10 @@
 
 1. **读代码，定位根因。** 不要猜，先看再动手。
 2. **改代码修掉问题。** 只改必要的部分。
-3. **自己跑一遍验证**（改完立刻跑，不要留到最后）：
-
-   ```
-   python src/db.py
-   python src/worker.py --selftest
-   python src/sources/github.py
-   python eval/run.py --selftest
-   ```
-
-   这是**子集**，用来快速判断有没有改坏；全量以 `python src/agent.py --checks` 为准，
-   提交前必须有它 12/12 的记录。上面四个不过就别往下走；修不动就停下来说明。
+3. **自己跑一遍验证**（改完立刻跑，不要留到最后）。这个项目的验证方式**自己找**：
+   看 `package.json` 的 scripts、`Makefile`、`pyproject.toml`、`.github/workflows`
+   之类，找到能跑的就跑，跑不过别往下走。找不到可靠的自动验证，就在报告的验证栏
+   写清楚「没有自动验证」，不要拿别的项目的命令硬套，也不要说自己验过了。
 
    **如果这次改动影响运行行为（worker 循环、cli 子命令、outbox 投递、sandbox），
    只跑 `--selftest` 不算验过。** 必须起临时 DB + 真进程端到端跑一遍，把命令和

@@ -245,6 +245,14 @@ def _pr_body(detail: dict, branch: str, sha: str, number: int | str | None, repo
     files_block = "\n".join(f"- `{f}`" for f in files[:20]) or "- （未记录）"
     summary = _pr_summary(detail.get("summary") or "") or "（见 diff）"
     checks = detail.get("checks") or "?"
+    # #56: `checks` is either "12/12" or the skipped sentence from
+    # agent._checks_line. The second one must not get "项全绿" appended -- the
+    # point of the sentence is that nothing was verified.
+    if detail.get("checks_skipped"):
+        checks_block = f"{checks}。"
+    else:
+        checks_block = (f"wick 在 worktree 里跑了项目的自检，{checks} 项全绿。"
+                        f"自检由 worker 实际执行，不是 agent 自报。")
     # No number means a hand-queued task, not a missing value to paper over:
     # writing `Closes #?` would make the PR body claim a link it does not have
     # (#38 F3). Omit the line instead of printing a placeholder.
@@ -259,8 +267,7 @@ def _pr_body(detail: dict, branch: str, sha: str, number: int | str | None, repo
         f"## 改了什么\n\n{summary}\n\n"
         f"改动文件（{len(files)} 个，{detail.get('diff', '?')}）：\n\n{files_block}\n\n"
         f"## 怎么验证的\n\n"
-        f"wick 在 worktree 里跑了项目的自检，{checks} 项全绿。"
-        f"自检由 worker 实际执行，不是 agent 自报。\n\n"
+        f"{checks_block}\n\n"
         f"{review_block}"
         f"---\n\n"
         f"由 [wick](https://github.com/{repo}) 在人工批准后自动提交。\n"
@@ -456,6 +463,16 @@ def _selftest() -> int:
     assert "根因：actions.py 的兜底文案" in cleaned, "删记账行不能连带删说明"
     assert "`a.py`" in cleaned and "改动文件（1 个，+1/-0）" in cleaned
     assert "自检，12/12 项全绿" in cleaned
+    # #56: a run aimed at another checkout ran nothing. The body must carry the
+    # skipped sentence and must not append "项全绿" to it -- that is the claim
+    # the sentence exists to deny.
+    skipped_body = _pr_body(
+        {"files": ["a.py"], "summary": "改了别的东西", "checks_skipped": True,
+         "checks": "未跑（目标仓库不是本仓库，没有可用的自检清单）—— 本次改动没有经过自动验证"},
+        "b", "sha", 5, "a/b")
+    assert "未跑（目标仓库不是本仓库" in skipped_body, skipped_body[:400]
+    assert "全绿" not in skipped_body and "12/12" not in skipped_body, skipped_body[:400]
+    assert "没有经过自动验证" in skipped_body, skipped_body[:400]
     # A 遗留问题 that carries prose keeps the prose (label dropped), and the
     # word 遗留 in ordinary prose is not a key at all.
     with_leftover = _pr_body(

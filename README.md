@@ -121,7 +121,7 @@ GitHub 上已经有 5 个同赛道项目（都叫 nightshift），它们解决�
 
 > 为什么必须分两段：`handle_issue_fix` 的 docstring 写得很清楚——「A green suite is evidence, not permission: this never commits, pushes or opens a PR」。一次 run 只写 `waiting` 行，PR 是批准后 `process_approvals`（`db.py:366` 只捞 `status='approved' AND executed_at IS NULL`）才开。所以「PR 已开」和「行还 waiting」在同一时刻不可能同时成立——**两段是串联的，不是互斥的选项**，写成三条同时成立会让自动判据恒为 0。
 >
-> a 段为什么不能写 `status='waiting'`：b 段成功之后，那一行已经变成 `approved`。照字面写进 SQL，会把成功的那条判成没过 a 段——**又是一次恒为 0**。判「这一行存在」就够了，因为 `agent.py:355` 的 `if not checks["all_ok"]: raise` 在 `request_approval`（`:360`）之前，所以**行存在 ≡ 自检全绿**，不必去解析 `checks` 里的 "12/12" 字符串。
+> a 段为什么不能写 `status='waiting'`：b 段成功之后，那一行已经变成 `approved`。照字面写进 SQL，会把成功的那条判成没过 a 段——**又是一次恒为 0**。判「这一行存在」就够了，因为 `agent.py` 的 `if not checks["all_ok"]: raise` 在 `request_approval` 之前，所以**行存在 ≡ 自检没红**（本仓库目标的 run 就是 12/12；目标是别的仓库时没有可用的自检清单，`run_checks` 返回 `skipped` 且 `all_ok` 为真、detail 写「未跑」，见 #56），不必去解析 `checks` 里的 "12/12" 字符串。
 >
 > b 段为什么不能只看 `executed_at`：`mark_executed` 在**执行失败时也写它**（`db.py:372-377`，同时把错误塞进 `detail.execution_error`）。所以只看非空会把失败算成成功，必须加 `execution_error` 为空。PR URL 只进 `deliveries` 文本（`worker.py:129-131`），没有列可查，所以第三项要查 `deliveries` 的行。
 
