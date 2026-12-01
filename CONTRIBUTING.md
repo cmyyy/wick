@@ -141,7 +141,7 @@ wick/issue-<n>-run-<event_id>[-attempt-<k>]
 
 这是它的 worktree 隔离键，承载 `issue + event + attempt` 三段信息，硬套 `<type>/<issue>-<slug>` 会丢掉 attempt 或长得离谱，所以不套。人 review 的是 PR，不是这个分支名。
 
-wick 产出的 **commit 前缀**确实跟类型走（`src/actions.py` 的 `_commit_prefix()`：按 issue 的 `labels` 映射 `docs`/`chore`/`refactor`/`feat`/`fix`），**PR body 固定四节**（改了什么 / 怎么验证的 / 审了什么 / 遗留）。工具的产出必须符合本文档，否则规则只约束人等于没有规则。
+wick 产出的 **commit 前缀**确实跟类型走（`src/actions.py` 的 `_commit_prefix()`：按 issue 的 `labels` 映射 `docs`/`chore`/`refactor`/`feat`/`fix`），**PR body 固定两节**（改了什么 / 怎么验证的），`## 审了什么` 只在 approval detail 里有 review 结果时才出现（`src/actions.py` 的 `_pr_body()`：没有 review 就整节不输出，不是留个空占位符）。工具的产出必须符合本文档，否则规则只约束人等于没有规则。
 
 ## Commit 格式
 
@@ -265,7 +265,7 @@ python eval/check-report.py --selftest # 1 秒：只验解析器本身
 | 技术断言要出处 | **约定 + 一条可跑命令** | `git log -S` 输出 / 已合并 commit / 在途 PR 号 |
 | 写「做不到 X」前读兜底路径 | **约定** | review 结论里能指出漏读的 `except` / 超时 / 补救命令 |
 | 「通过」要能点出机制 | **约定** | 「怎么验证的」节里点名机制（唯一索引 / fence / 超时），点不出就是没验 |
-| 编排者的产出也过 reviewer | **约定 + 一个可见的落点**（`wick-reviewer` 自己也是 agent，不构成独立批准） | `_pr_body` 生成的 PR body 里固定有一节 `## 审了什么`，**默认「未填写」，由人在 review 之后手填** —— 它生成于 PR 创建时，而 review 发生在那之后，所以系统不可能自动填对它 |
+| 编排者的产出也过 reviewer | **约定**（`wick-reviewer` 自己也是 agent，不构成独立批准） | 目前仍然只有约定，没有机制兜底。`_pr_body` 曾固定输出一节 `## 审了什么`、默认「未填写」，但每条 PR 都空着，占位符只是噪音，已在 #63 删掉；`detail["review"]` 是留给以后接 review 用的挂点，现在就没人填它，PR 上也不会出现这一节。等真的接上 review 再接 |
 
 六条都没有机制兜底。它们的价值在于**把"我在骗自己"翻译成一句可以当场核对的话**，而不是让人以为已经被强制了。
 
