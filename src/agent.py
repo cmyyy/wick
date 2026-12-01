@@ -441,12 +441,23 @@ def handle_issue_fix(conn, event) -> str:
         return compose_fix_report(payload, text, None, checks, changes, worktree, branch,
                                   no_changes=True)
 
+    # #54: a hand-queued event may carry no `repo` at all, and writing that None
+    # into the approval made `open_pr` fail with a TypeError before it ever ran.
+    # SELF_REPO is the only legal target -- cli.py refuses every other -- so the
+    # default is the checkout this worker pushes from, not a guess.
+    from cli import SELF_REPO
+    from actions import _short_title
+
     approval_id = dbmod.request_approval(conn, event["id"], _ACTION_LABEL, {
-        "repo": payload.get("repo"),
+        "repo": payload.get("repo") or SELF_REPO,
         "number": number,
         "branch": branch,
         "base": "main",
+        # The raw title stays whole: it is the task text the prompt renders, and
+        # the trace for the human. `pr_title` is the derived subject that commit
+        # messages and `gh pr create` get -- GitHub rejects >256 chars (#54).
         "title": payload.get("title"),
+        "pr_title": _short_title(payload.get("title")),
         "labels": payload.get("labels") or [],
         "worktree": str(worktree),
         "files": changes["files"],
@@ -735,6 +746,29 @@ def _selftest() -> int:
                 chk = subprocess.run(["git", "check-ref-format", "--branch", branch],
                                      capture_output=True, text=True)
                 assert chk.returncode == 0, f"{label}: git 不接受的分支名 {branch}"
+
+            # #54: an event queued without --repo used to write repo=None into the
+            # approval, which killed execute_approval with a TypeError before gh
+            # ever ran. The queued detail must name the only legal repo, and must
+            # carry a short `pr_title` while leaving the full task text in `title`
+            # (the prompt renders it). Drive the real handler and read the row.
+            import cli
+            long_title = "修 #54：" + "很长的任务说明，用来渲染进 prompt。 " * 30
+            dbmod.enqueue(nconn, "manual", "manual:long-title-no-repo",
+                          {"title": long_title, "allow_code": True})
+            long_ev = dbmod.claim_next(nconn, "w-long")
+            assert long_ev is not None
+            handle_issue_fix(nconn, long_ev)
+            row = nconn.execute("SELECT detail FROM approvals WHERE event_id=?",
+                                (long_ev["id"],)).fetchone()
+            assert row is not None, "长标题事件没写审批"
+            detail54 = json.loads(row["detail"])
+            assert detail54["repo"] == cli.SELF_REPO, \
+                f"没给 --repo 时 detail.repo 应该是 {cli.SELF_REPO}，实际 {detail54['repo']!r}"
+            assert detail54["title"] == long_title, "payload 标题必须原样保留（prompt 要读全文）"
+            pr_title = detail54["pr_title"]
+            assert "\n" not in pr_title and len(pr_title) <= 72, \
+                f"pr_title 必须单行且不超过 72 字符：{pr_title!r}"
             nconn.close()
         finally:
             (progressmod.PROGRESS_DIR, run_prompt, run_checks,
@@ -858,6 +892,7 @@ def _selftest() -> int:
           "分析路径两轮看到上一轮报告 / fix 路径经 handle_issue_fix 注入上一轮文件·自检·遗留·patch / "
           "无编号不渲染 #? / number 为 null 时分支名与 prompt 里都没有 None / "
           "0 改动不写审批 / 没加 --allow-code 改 src/ 会失败 / "
+          "审批 detail 的 repo 回退与短 pr_title / "
           "run_checks 自己给子进程设 PYTHONIOENCODING=utf-8")
     return 0
 
