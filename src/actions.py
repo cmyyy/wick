@@ -203,16 +203,57 @@ def _short_title(title) -> str:
     return one_line[:71] + "…"
 
 
+# The report lines only `progress.append` consumes (#63): `判定：…`,
+# `遗留问题：无`, `下次跟进：无`. They are the loop's bookkeeping, not something a
+# PR reader came for. Dropping them is keyed, never positional -- see _pr_summary.
+_BOOKKEEPING_KEYS = ("判定", "遗留问题", "下次跟进")
+
+
+def _pr_summary(text: str) -> str:
+    """The agent's report with its bookkeeping lines removed (#63).
+
+    A `判定：已修复` at the top and `遗留问题：无` / `下次跟进：无` at the bottom are
+    parsed by `progress.append`, but rendering them made every PR body look like
+    a template with the answers left blank. Line-start keys only: a
+    `遗留问题：` that actually carries prose keeps the prose (just the label is
+    dropped), and the word 遗留 anywhere else in the report is untouched.
+    """
+    kept = []
+    for raw in (text or "").splitlines():
+        line = raw.strip().lstrip("*-•#> ").strip()
+        key = value = ""
+        for k in _BOOKKEEPING_KEYS:
+            for sep in ("：", ":"):
+                if line.startswith(k + sep):
+                    key, value = k, line[len(k) + 1:].strip().strip("*").strip()
+                    break
+            if key:
+                break
+        if not key:
+            kept.append(raw.rstrip())
+            continue
+        if key == "判定":
+            continue
+        if value.strip("。.，,；;！! ") not in ("", "无", "None"):
+            kept.append(value)
+    return "\n".join(kept).strip()
+
+
 def _pr_body(detail: dict, branch: str, sha: str, number: int | str | None, repo: str) -> str:
     """PR body with the sections CONTRIBUTING requires."""
     files = detail.get("files") or []
     files_block = "\n".join(f"- `{f}`" for f in files[:20]) or "- （未记录）"
-    summary = (detail.get("summary") or "").strip() or "（见 diff）"
+    summary = _pr_summary(detail.get("summary") or "") or "（见 diff）"
     checks = detail.get("checks") or "?"
     # No number means a hand-queued task, not a missing value to paper over:
     # writing `Closes #?` would make the PR body claim a link it does not have
     # (#38 F3). Omit the line instead of printing a placeholder.
     closes = f"Closes #{number}\n\n" if number not in (None, "", "?") else ""
+    # `review` is still the hook for a real review result, but a body that says
+    # "未填写 —— 若这条跳过 reviewer…" on every single PR is a template with a hole
+    # in it (#63). No review means no section, not a placeholder section.
+    review = (detail.get("review") or "").strip()
+    review_block = f"## 审了什么\n\n{review}\n\n" if review else ""
     return (
         f"{closes}"
         f"## 改了什么\n\n{summary}\n\n"
@@ -220,14 +261,7 @@ def _pr_body(detail: dict, branch: str, sha: str, number: int | str | None, repo
         f"## 怎么验证的\n\n"
         f"wick 在 worktree 里跑了项目的自检，{checks} 项全绿。"
         f"自检由 worker 实际执行，不是 agent 自报。\n\n"
-        # A section that always exists, even when nothing was reviewed. CONTRIBUTING
-        # says the orchestrator's prose goes through review too; a rule whose only
-        # landing spot is a sentence in a doc leaves no visible trace when skipped.
-        # This is the trace: skip the review and "未填写" is what ships.
-        f"## 审了什么\n\n"
-        f"{detail.get('review') or '未填写 —— 若这条跳过 reviewer，在这里写理由。'}\n\n"
-        f"## 遗留\n\n"
-        f"无。若 review 中发现，补在评论里。\n\n"
+        f"{review_block}"
         f"---\n\n"
         f"由 [wick](https://github.com/{repo}) 在人工批准后自动提交。\n"
         f"- 分支 `{branch}`\n- commit `{sha}`\n"
@@ -384,26 +418,51 @@ def _selftest() -> int:
          "checks": "9/9"},
         "wick/issue-1-run-1", "abc1234", 1, "cmyyy/wick",
     )
-    for section in ("Closes #1", "## 改了什么", "## 怎么验证的", "## 遗留"):
+    for section in ("Closes #1", "## 改了什么", "## 怎么验证的"):
         assert section in body, f"PR body 缺 {section}"
     assert "改了 a.py 的连接泄漏" in body and "9/9" in body
     assert "`a.py`" in body and "`b.py`" in body
+    assert "+10/-2" in body and "改动文件（2 个" in body, body[:400]
     assert "abc1234" in body and "wick/issue-1-run-1" in body
+    assert "## 遗留" not in body and "无。若 review 中发现" not in body, \
+        "遗留 那一节跟 summary 里的「遗留问题：无」重复且没有信息量"
 
     # Empty detail must still produce a valid, sectioned body.
     bare = _pr_body({}, "b", "sha", 2, "a/b")
     assert "## 改了什么" in bare and "（见 diff）" in bare, bare[:200]
+    assert "## 怎么验证的" in bare and "改动文件（0 个" in bare
+    assert "（未记录）" in bare, "没有文件清单时也要能看出是缺记录，而不是空白"
 
-    # "审了什么" is always present. CONTRIBUTING says the orchestrator's prose goes
-    # through review; the section is the only visible trace when that is skipped, so
-    # it must not be conditional on detail carrying a review field.
-    assert "## 审了什么" in bare, "PR body 少了审了什么这一节"
-    assert "未填写" in bare, "没写 review 时该显式说未填写，而不是安静地省略"
+    # 审了什么 only when there is a review. The old fallback printed
+    # 「未填写 —— 若这条跳过 reviewer…」 on every PR, i.e. a template with a hole;
+    # putting that fallback back must turn this red (#63).
+    assert "## 审了什么" not in bare, "没有 review 时整节都该消失，不只是占位符消失"
+    assert "未填写" not in bare, "未填写兜底不该再出现在 body 里"
     with_review = _pr_body({"review": "reviewer: 2 条严重，已改"}, "b", "sha", 3, "a/b")
-    assert "reviewer: 2 条严重，已改" in with_review
-    assert "未填写" not in with_review, "填了 review 就不该再出现未填写"
-    # And it sits between 怎么验证的 and 遗留, which is where a reviewer of the PR looks.
-    assert bare.index("## 怎么验证的") < bare.index("## 审了什么") < bare.index("## 遗留")
+    assert "## 审了什么" in with_review and "reviewer: 2 条严重，已改" in with_review
+    # And it sits after 怎么验证的, which is where a reviewer of the PR looks.
+    assert with_review.index("## 怎么验证的") < with_review.index("## 审了什么")
+    # Blank/whitespace review is the same as no review, not an empty section.
+    assert "## 审了什么" not in _pr_body({"review": "   "}, "b", "sha", 4, "a/b")
+
+    # The accounting lines 判定 / 遗留问题：无 / 下次跟进：无 go to
+    # progress.append, not to a PR reader. Real prose under the same keys stays.
+    report = ("判定：已修复\n\n根因：actions.py 的兜底文案\n"
+              "遗留问题：无\n下次跟进：无")
+    cleaned = _pr_body({"summary": report, "files": ["a.py"], "diff": "+1/-0",
+                        "checks": "12/12"}, "b", "sha", 5, "a/b")
+    for gone in ("判定：", "遗留问题：无", "下次跟进：无"):
+        assert gone not in cleaned, f"记账行 {gone!r} 漏进了 PR body"
+    assert "根因：actions.py 的兜底文案" in cleaned, "删记账行不能连带删说明"
+    assert "`a.py`" in cleaned and "改动文件（1 个，+1/-0）" in cleaned
+    assert "自检，12/12 项全绿" in cleaned
+    # A 遗留问题 that carries prose keeps the prose (label dropped), and the
+    # word 遗留 in ordinary prose is not a key at all.
+    with_leftover = _pr_body(
+        {"summary": "判定：部分修复\n遗留问题：eval 用例还没补"}, "b", "sha", 6, "a/b")
+    assert "eval 用例还没补" in with_leftover and "遗留问题：" not in with_leftover
+    prose = "这条改动不动那段遗留问题：它已经没人调用了。"
+    assert _pr_summary(prose) == prose, "正文中间的「遗留问题：」不是记账行，不能被截断"
 
     # F3 (#38): a hand-queued task has no issue number. Omitting it must drop the
     # `Closes #?` line and every `(#?)` placeholder, not ship a link to nothing.
@@ -460,6 +519,9 @@ def _selftest() -> int:
                           "checks": "12/12"}   # 老行：没有 pr_title
             assert execute_approval(old_detail, work54)["url"] == "https://example.invalid/pr/1"
             assert seen[0]["repo"] == "cmyyy/wick", seen[0]
+            # The body really is the one _pr_body built, not just a string a
+            # direct call produced: no 未填写 placeholder reaches `gh pr create`.
+            assert "未填写" not in seen[0]["body"], seen[0]["body"][:300]
             assert seen[0]["title"] == f"fix: {_short_title(long_title)}", seen[0]["title"]
             assert len(_short_title(long_title)) <= 72, seen[0]["title"]
 
@@ -535,7 +597,8 @@ def _selftest() -> int:
         os.environ.update(saved_np)
 
     print("actions.py selftest OK: 空提交拒绝 / commit+push 落地 / 未知动作拒绝 / "
-          "commit 前缀按 label / PR body 四节（含无 review 时的未填写） / 无编号时不写 Closes #? / "
+          "commit 前缀按 label / PR body 无 review 时不输出审了什么、记账行不进 body / "
+          "无编号时不写 Closes #? / "
           "半成功后重跑能恢复（干净且真没改动仍拒绝） / 标题短化与老审批无 pr_title 也能执行 / "
           "gh 的 NO_PROXY 含 api.github.com 而 git 不含")
     return 0
