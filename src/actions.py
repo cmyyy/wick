@@ -186,6 +186,23 @@ def _ref_suffix(number) -> str:
     return f" (#{number})" if number not in (None, "", "?") else ""
 
 
+def _short_title(title) -> str:
+    """A one-line subject for a commit message / PR title (#54).
+
+    GitHub rejects a PR title over 256 characters, and a hand-queued task's
+    `title` is the whole ticket text -- it must stay long, because the prompt
+    renders it as the task description. So the short subject is derived here:
+    whitespace collapsed to single spaces, cut at 72 characters including the
+    ellipsis, and a stable default when there is nothing to cut.
+    """
+    one_line = " ".join(str(title).split()) if title else ""
+    if not one_line:
+        return "wick: 自动改动"
+    if len(one_line) <= 72:
+        return one_line
+    return one_line[:71] + "…"
+
+
 def _pr_body(detail: dict, branch: str, sha: str, number: int | str | None, repo: str) -> str:
     """PR body with the sections CONTRIBUTING requires."""
     files = detail.get("files") or []
@@ -225,7 +242,11 @@ def execute_approval(approval: dict, worktree: Path) -> dict:
     base = approval.get("base", "main")
     number = approval.get("number")
     ref = _ref_suffix(number)
-    title = approval.get("title") or (f"issue #{number}" if number else "手派任务")
+    # #54: `pr_title` is the short subject queued with the approval; older rows
+    # predate that key, so they get the same shortening applied to whatever
+    # title they carry instead of the raw ticket text (which GitHub rejects).
+    title = approval.get("pr_title") or _short_title(
+        approval.get("title") or (f"issue #{number}" if number else "手派任务"))
     prefix = _commit_prefix(approval.get("labels") or [])
 
     if action not in ("提 PR", "open_pr"):
@@ -393,6 +414,63 @@ def _selftest() -> int:
     assert _ref_suffix(None) == "" and _ref_suffix("?") == "" and _ref_suffix("") == ""
     assert _ref_suffix(12) == " (#12)"
 
+    # #54: the subject sent to `gh pr create` and to `git commit -m` comes from
+    # `_short_title`, never from the raw ticket text (GitHub rejects >256 chars,
+    # and a hand-queued title is the whole task description).
+    assert _short_title(None) == "wick: 自动改动" and _short_title("") == "wick: 自动改动"
+    assert _short_title("  a\n b\t c ") == "a b c", "空白必须压成单行"
+    length_72 = _short_title("x" * 500)
+    assert len(length_72) == 72 and length_72.endswith("…"), len(length_72)
+    assert _short_title("y" * 72) == "y" * 72, "正好 72 字符不该被截"
+
+    # Old approvals (queued before `pr_title` existed) must still run: the
+    # consumer shortens their raw title instead of handing it to gh verbatim.
+    # New approvals carry `pr_title` and it wins. A local bare origin plus a stub
+    # `open_pr` keeps this off the network while still exercising the real
+    # commit_and_push; the captured argv is what the check reads.
+    global open_pr  # noqa: PLW0603 -- restored in the finally below
+    with tempfile.TemporaryDirectory() as td:
+        tmp54 = Path(td)
+        bare54, work54 = tmp54 / "origin54.git", tmp54 / "work54"
+        _run(["git", "init", "-q", "--bare", str(bare54)], tmp54)
+        _run(["git", "clone", "-q", str(bare54), str(work54)], tmp54)
+        _run(["git", "config", "user.email", "t@t"], work54)
+        _run(["git", "config", "user.name", "t"], work54)
+        (work54 / "a.py").write_text("x = 1\n", encoding="utf-8")
+        _run(["git", "add", "-A"], work54)
+        _run(["git", "commit", "-qm", "init"], work54)
+        _run(["git", "push", "-q", "-u", "origin", "HEAD:refs/heads/main"], work54)
+        _run(["git", "checkout", "-q", "-b", "wick/issue-manual-run-1-attempt-1"], work54)
+        (work54 / "b.py").write_text("y = 2\n", encoding="utf-8")
+
+        long_title = "修 #54：" + "这是一段很长的任务说明，本该整段进 prompt 而不是 PR 标题。" * 12
+        seen: list[dict] = []
+        real_open_pr = open_pr
+
+        def stub_open_pr(worktree, repo, branch, base, title, body):
+            seen.append({"repo": repo, "title": title, "body": body})
+            return "https://example.invalid/pr/1"
+
+        open_pr = stub_open_pr
+        try:
+            old_detail = {"action": "提 PR", "repo": "cmyyy/wick",
+                          "branch": "wick/issue-manual-run-1-attempt-1",
+                          "base": "main", "title": long_title, "labels": [],
+                          "files": ["b.py"], "diff": "+1/-0", "summary": "s",
+                          "checks": "12/12"}   # 老行：没有 pr_title
+            assert execute_approval(old_detail, work54)["url"] == "https://example.invalid/pr/1"
+            assert seen[0]["repo"] == "cmyyy/wick", seen[0]
+            assert seen[0]["title"] == f"fix: {_short_title(long_title)}", seen[0]["title"]
+            assert len(_short_title(long_title)) <= 72, seen[0]["title"]
+
+            seen.clear()
+            new_detail = {**old_detail, "pr_title": "wick: 修 #54 的短标题"}
+            execute_approval(new_detail, work54)
+            assert "wick: 修 #54 的短标题" in seen[0]["title"], seen[0]["title"]
+            assert _short_title(long_title) not in seen[0]["title"], "有 pr_title 时不该再用长标题"
+        finally:
+            open_pr = real_open_pr
+
     # T1 (#40): gh must reach api.github.com directly, git push must keep the
     # proxy. Two stub programs named exactly `gh` and `git` print the env their
     # child actually received -- asserting on _child_env() alone would stay green
@@ -458,7 +536,8 @@ def _selftest() -> int:
 
     print("actions.py selftest OK: 空提交拒绝 / commit+push 落地 / 未知动作拒绝 / "
           "commit 前缀按 label / PR body 四节（含无 review 时的未填写） / 无编号时不写 Closes #? / "
-          "半成功后重跑能恢复（干净且真没改动仍拒绝） / gh 的 NO_PROXY 含 api.github.com 而 git 不含")
+          "半成功后重跑能恢复（干净且真没改动仍拒绝） / 标题短化与老审批无 pr_title 也能执行 / "
+          "gh 的 NO_PROXY 含 api.github.com 而 git 不含")
     return 0
 
 
