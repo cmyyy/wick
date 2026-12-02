@@ -359,12 +359,17 @@ def day_cutoff() -> str:
 
 
 def spend_since(conn: sqlite3.Connection, cutoff: str) -> sqlite3.Row:
-    """priced/cost/calls/tokens for events finished at or after `cutoff` (#51).
+    """runs/priced/cost/calls/tokens for events finished at or after `cutoff` (#51, #73).
 
     Only done/failed rows count: a running attempt's spend is not in the ledger
     yet, and the budget gate must never call an in-flight run "already spent".
+
+    `runs` counts every finished row, `priced` only those with a non-NULL
+    cost_usd. The pair is what lets `status` tell "never ran" (runs=0) from
+    "ran but nothing was priced" (runs>0, priced=0) -- both used to read "0".
     """
-    sql = ("SELECT COUNT(cost_usd) priced, COALESCE(SUM(cost_usd), 0) cost, "
+    sql = ("SELECT COUNT(*) runs, COUNT(cost_usd) priced, "
+           "COALESCE(SUM(cost_usd), 0) cost, "
            "COALESCE(SUM(api_calls), 0) calls, COALESCE(SUM(total_tokens), 0) tokens "
            "FROM events WHERE status IN ('done','failed') AND updated_at >= ?")
     return conn.execute(sql, (cutoff,)).fetchone()
