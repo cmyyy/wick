@@ -28,6 +28,7 @@
 | 16 | **派活走固定 Bot Chat** | 不用 `-z`（无记忆）、不用 `--continue`（接最近会话会错）；issue 是唯一事实源 |
 | 17 | **降级的是「3 分钟」，不是整个机制** | 「3 分钟」区分不了「慢」和「死」（要进度信号），口径降级为已知上限；但「独立线程 + 超时 kill + attempts 上限」很便宜，作为 #26 第一步 |
 | 18 | **闭环 = 两段串联，不是一次 run** | a 段：run 产出 `waiting` approval + 自检绿；b 段：人批准后 `executed_at` 非空 **且 `detail.execution_error` 为空** 且 `deliveries` 有 PR URL 行。两段在同一时刻不可能同时成立（互斥），所以必须串联判，写成一次 run 会恒为 0。无自动重试，人跑 `retry` 或解冲突都算失败 |
+| 19 | **成本计量分两步，第一步只记账不拦** | 出口是 `hermes -z --usage-file` 写的 JSON（失败也写，失败的 run 也花钱）；`cost_usd` / `api_calls` / `total_tokens` 落 `events` 三个新列，`cli.py status` 显示今日与近 7 天；`cost_status=unknown` 存 NULL、不渲染成美元。日预算 + 超限拒收留到有真实分布之后 |
 
 ---
 
@@ -227,6 +228,20 @@ D9 的验收原本有一条「制造卡死的 handler，看门狗 3 分钟内放
 
 - **没有自动重试**。失败是 `failed` 终态，重排要人跑 `cli.py retry`（它自己注释写着 "The only retry the system has"）。所以「允许自动重试一次」是假的，按不人工干预的口径，需要 retry 就算失败。
 - **n=4 不能支撑 ≥90%**。4/4 的 95% 置信区间约 40%–100%（Clopper-Pearson 下界 `exp(log(0.025)/4)` ≈ 0.398）。所以 README 与 ROADMAP 都改成报 n/N。
+
+### 19. 为什么成本计量分两步，第一步不拦
+
+**一，账本由 hermes 写，wick 只读。** `hermes -z` 的 `--usage-file <path>` 在 run 结束时落一个 JSON，字段定义在上游 `hermes_cli/oneshot.py` 的 `_USAGE_KEYS`：`estimated_cost_usd`、`cost_status`、`api_calls`、`total_tokens`，另有按类别拆开的 `total_including_auxiliary`（vision / compression / title 这些辅助调用也计费）。wick 侧是 `agent.py:142` 的 `_read_usage_file`：读不到、读不懂就返回空 dict，**不补零** —— 解析失败不是「花了 0 美元」的证据。`_usage_columns`（`agent.py:156`）优先取 `total_including_auxiliary`，缺了再回落到主循环的键。
+
+**失败也写。** 账本在 `run_prompt` 的 `finally` 里读（`agent.py:245`），退出码非零、超时、输出为空都照读。理由很直白：失败的 run 也发过请求、也烧过 token。「没成功就不算钱」是记账上的谎。
+
+**二，第一步只做计量，不做拦截。** 用量写回 `events` 的三个新列 `cost_usd` / `api_calls` / `total_tokens`（`db.py:94`），入口是 `db.record_usage`（`db.py:329`），和 `finish_event` 用同一把 claim fence（`WHERE worker_id=? AND attempts=? AND status='running'`），过期 attempt 写不进去；老库由 `_migrate` 补列（`db.py:181`），旧行保持 NULL。`cli.py status` 因此多一行 `_spend_line`（`cli.py:148`）：今日与近 7 天，按 `updated_at` 切窗，只统计 `done` / `failed`。
+
+**为什么这步不拦。** 日预算的数值必须先有真实分布再定。现在连「一条 fix run 大概多少钱」都没有样本，这时候拍一个阈值，等于把经验值当架构参数 —— 之后每一次拒收都站在一个没有证据的数字上，而拒收的代价是任务被直接吞掉。先记账，跑出几周分布，再谈拦。
+
+**三，未定价不等于免费。** 模型没有价格表时 hermes 给的是 `cost_status: "unknown"`，此时 `cost_usd` 存 NULL 而不是 0.0（`agent.py:174`）；`status` 在没有任何已定价行时渲染 `0`，不是 `$0.00`（`cli.py:143`）。`$0.00` 是一句「这个窗口花了零元」的断言，而实际只是不知道 —— 把「不知道」画成「$0.00」是谎报。
+
+**四，第二步留到有数据之后。** 日预算 + 超限拒收（入队或领取时按当日 spend 拒）不在这一步。等 `status` 的今日数字能稳定读出来、积累出真实分布，再定阈值和拒绝的位置（拒新任务，还是拒重试）—— 那时才知道该定多少。
 
 ## 被否决的候选（避免重复讨论）
 
