@@ -136,22 +136,33 @@ def _fmt_tokens(n) -> str:
 
 
 def _fmt_spend(row) -> str:
-    """Money for one window. No priced row means "0", never "$0.00" (#51).
+    """Money for one window, in three states, never "$0.00" (#51, #73).
 
-    `priced` counts rows whose cost_usd is non-NULL. An unpriced run (cost_status
-    unknown) is not a free run, so it must not render as a dollar amount.
+    `runs` counts every finished event and `priced` only the ones carrying a
+    cost. Three states, because the old two-state version flattened two of them
+    into "0":
+      runs=0                  -> "0"      (never ran, so never spent)
+      runs>0, priced=0        -> "$?"     (ran, but no run was priced: amount unknown)
+      priced=runs             -> "$0.05"  (fully priced)
+      priced<runs             -> "$0.05+" (a floor: unpriced runs are still missing)
+
+    An unpriced run is not a free run, so it must not render as "0" or "$0.00".
     """
-    if not row["priced"]:
+    if not row["runs"]:
         return "0"
-    return f"${row['cost']:.2f}"
+    if not row["priced"]:
+        return "$?"
+    text = f"${row['cost']:.2f}"
+    return text if row["priced"] == row["runs"] else text + "+"
 
 
 def _spend_line(conn) -> str:
-    """`status`'s spend line: today and the last seven days (#51).
+    """`status`'s spend line: today and the last seven days (#51, #73).
 
     Reads only finished events; an empty DB sums to 0 and renders "0", not an
-    error and not "$0.00". The day boundary comes from db.day_cutoff(), the same
-    one the worker's budget gate uses.
+    error and not "$0.00". A window that ran without any priced row renders "$?"
+    instead of a number (the amount is unknown, not free). The day boundary comes
+    from db.day_cutoff(), the same one the worker's budget gate uses.
     """
     today_cutoff = db.day_cutoff()
     week_cutoff = ((datetime.now(timezone.utc) - timedelta(days=7))
@@ -542,12 +553,14 @@ def _selftest() -> int:
         rc, out = run(cmd_status)
         assert rc == 0 and "events" in out and "deliveries" in out, out
         assert "queued=1" in out, out
-        # #51: the finished event above has no priced cost (cost_usd NULL, as an
-        # unknown-priced model leaves it). That must read "0", never "$0.00" --
-        # unpriced is not free. Check the spend line itself: the always-on budget
-        # line legitimately prints the measured $0.00 spent today.
+        # #51/#73: the finished event above ran but was never priced (cost_usd
+        # NULL, as an unknown-priced model leaves it). That must read "$?", never
+        # "0" and never "$0.00": an unpriced run spent an unknown amount, and the
+        # old two-state version rendered it "0" -- indistinguishable from a window
+        # that never ran. Check the spend line itself: the always-on budget line
+        # legitimately prints the measured $0.00 spent today.
         spend_out = next(ln for ln in out.splitlines() if ln.startswith("spend"))
-        assert "今日 0" in spend_out, out
+        assert "今日 $? ·" in spend_out, out
         assert "$0.00" not in spend_out, out
 
         # #51: a priced run renders the documented one-liner. Drive the real
@@ -566,6 +579,44 @@ def _selftest() -> int:
             assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
         spent = spend_buf.getvalue()
         assert "$0.41 · 37 次调用 · 214k tokens（近 7 天 $0.41）" in spent, spent
+
+        # #73: the remaining spend states. An empty window prints "0" (never ran,
+        # so never spent) and a fully priced window prints a plain amount; adding
+        # an unpriced run to that same window turns it into a floor, "$0.05+".
+        # `runs` comes from the SQL, so this also pins that column existing.
+        def spend_line_for(db_path) -> str:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                assert cmd_status(argparse.Namespace(db=str(db_path))) == 0
+            return next(ln for ln in buf.getvalue().splitlines() if ln.startswith("spend"))
+
+        mix_path = Path(td) / "mix.db"
+        xconn = db.connect(mix_path)
+        db.enqueue(xconn, "manual", "mix-priced", {"title": "有价"})
+        xrow = db.claim_next(xconn, "cli-mix")
+        assert xrow is not None
+        assert db.record_usage(xconn, xrow["id"], "cli-mix", xrow["attempts"],
+                               cost_usd=0.05, api_calls=3, total_tokens=100)
+        assert db.finish_event(xconn, xrow["id"], "done", "cli-mix", xrow["attempts"])
+        window = db.spend_since(xconn, db.day_cutoff())
+        assert window["runs"] == 1 and window["priced"] == 1, dict(window)
+        priced_line = spend_line_for(mix_path)
+        assert "今日 $0.05 ·" in priced_line and "+" not in priced_line, priced_line
+
+        db.enqueue(xconn, "manual", "mix-unpriced", {"title": "没价"})
+        xrow = db.claim_next(xconn, "cli-mix-2")
+        assert xrow is not None
+        assert db.finish_event(xconn, xrow["id"], "done", "cli-mix-2", xrow["attempts"])
+        window = db.spend_since(xconn, db.day_cutoff())
+        assert window["runs"] == 2 and window["priced"] == 1, dict(window)
+        xconn.close()
+        mixed_line = spend_line_for(mix_path)
+        assert "今日 $0.05+ ·" in mixed_line, mixed_line
+
+        empty_path = Path(td) / "empty.db"
+        db.connect(empty_path).close()
+        empty_line = spend_line_for(empty_path)
+        assert "今日 0 ·" in empty_line and "近 7 天 0）" in empty_line, empty_line
 
         # #51 step 2 / #75: the budget line is always shown now, in both the
         # measured USD and (when the cap was written in another currency) its
