@@ -261,21 +261,24 @@ def handle(conn, event) -> str:
 
     A github_issue becomes a real Hermes run. WICK_MODE picks between the two
     modes: "fix" (D4/D5) edits inside a worktree, verifies, then asks for
-    approval; "analyze" (D3) only reports a plan. Other source types take the
-    placeholder path until they have a prompt of their own.
+    approval; "analyze" (D3) only reports a plan. manual and followup carry the
+    same prompt fields, so they take the same path. Anything else raises: a
+    returned placeholder string used to be read as success and delivered (#76).
     """
-    if event["source_type"] in ("github_issue", "manual"):
-        # manual is a task I queued by hand (cli.py enqueue, #30). It carries the
-        # same prompt fields as an issue, so it takes the same path -- otherwise
-        # the whole point of queueing it is lost on a placeholder string.
+    if event["source_type"] in ("github_issue", "manual", "followup"):
+        # manual is a task I queued by hand (cli.py enqueue, #30); followup is
+        # just an event with a due time (#14), its payload title being the task.
+        # Both carry the same prompt fields as an issue, so they take the same
+        # path -- otherwise the whole point of queueing them is lost.
         import agent  # local import: keeps --selftest free of model deps
         if FIX_MODE == "analyze":
             return agent.handle_event(conn, event)
         return agent.handle_issue_fix(conn, event)
 
-    payload = json.loads(event["payload"] or "{}")
-    title = payload.get("title") or payload.get("text") or "(无标题)"
-    return f"[占位] 处理了 {event['source_type']}:{event['source_id']} — {title}"
+    raise RuntimeError(
+        f"未实现的 source_type：{event['source_type']}"
+        f"（source_id={event['source_id']}）"
+    )
 
 
 def _refusal_reason(conn, row, detail: dict) -> str | None:
@@ -1087,6 +1090,68 @@ def _selftest() -> int:
             "SELECT COUNT(*) c FROM deliveries WHERE body LIKE '处理失败%'"
         ).fetchone()["c"] == 1
 
+        # #76: an unimplemented source_type used to return a "[占位]" string.
+        # _collect reads any returned string as success, so the event ended
+        # `done` and the placeholder itself was delivered. It must raise instead;
+        # the failure path then names the type in both the row and the delivery.
+        handle = original
+        fake_bogus = {"id": 9999, "source_type": "bogus", "source_id": "bogus-direct",
+                      "payload": "{}", "attempts": 1, "worker_id": "w"}
+        try:
+            original(conn, fake_bogus)
+        except RuntimeError as exc:
+            assert "bogus" in str(exc) and "bogus-direct" in str(exc), exc
+        else:
+            raise AssertionError("未实现的 source_type 没有抛异常")
+
+        db.enqueue(conn, "bogus", "bogus-1", {"title": "没人实现的任务"})
+        assert run_once(conn) == 0, "未实现的 source_type 不该算处理成功"
+        row = conn.execute("SELECT status, error FROM events "
+                           "WHERE source_id='bogus-1'").fetchone()
+        assert row["status"] == "failed" and "bogus" in (row["error"] or ""), dict(row)
+        fail_body = conn.execute(
+            "SELECT body FROM deliveries WHERE event_id="
+            "(SELECT id FROM events WHERE source_id='bogus-1')").fetchone()
+        assert fail_body is not None and "bogus" in fail_body["body"], fail_body
+
+        # followup is "an event with a due time" (#14), its payload title being
+        # the task itself, so it takes the same agent path as a manual event.
+        # The agent entry points are replaced: dispatch is what is under test.
+        import agent as agentmod
+        real_agent_event, real_agent_fix = agentmod.handle_event, agentmod.handle_issue_fix
+        seen_run: list[str] = []
+
+        def fake_analyze(_conn, ev):
+            seen_run.append(f"analyze:{ev['source_id']}")
+            return "[替身] 分析完成"
+
+        def fake_fix(_conn, ev):
+            seen_run.append(f"fix:{ev['source_id']}")
+            return "[替身] 修改完成"
+
+        agentmod.handle_event, agentmod.handle_issue_fix = fake_analyze, fake_fix
+        try:
+            db.enqueue(conn, "followup", "fu-1",
+                       {"title": "复查 D9 可靠性验收的三条硬指标"})
+            assert run_once(conn) == 1, "followup 应该走 agent 路径并算处理成功"
+        finally:
+            agentmod.handle_event, agentmod.handle_issue_fix = real_agent_event, real_agent_fix
+        row = conn.execute("SELECT status FROM events WHERE source_id='fu-1'").fetchone()
+        assert row["status"] == "done", dict(row)
+        fu_body = conn.execute(
+            "SELECT body FROM deliveries WHERE event_id="
+            "(SELECT id FROM events WHERE source_id='fu-1')").fetchone()
+        assert fu_body is not None and fu_body["body"].startswith("[替身]"), fu_body
+        want_path = f"{'analyze' if FIX_MODE == 'analyze' else 'fix'}:fu-1"
+        assert seen_run == [want_path], f"followup 没走到 agent 的 {want_path} 路径: {seen_run}"
+
+        # Neither branch may leave a placeholder in the outbox: that is the
+        # artifact that made a never-implemented task look delivered.
+        assert conn.execute("SELECT COUNT(*) c FROM deliveries "
+                            "WHERE body LIKE '[占位]%'").fetchone()["c"] == 0, \
+            "占位文本被当成投递内容了"
+        handle = lambda conn, event: f"[test] 处理了 {event['source_id']}"  # noqa: E731
+
         # Issue #1 缺陷1（worker 端）：交付前租约被回收并转交，本次结果必须整体丢弃。
         # 心跳间隔调大，下面的人为回收才不会被心跳线程抢回去。
         HEARTBEAT_INTERVAL = 3600
@@ -1331,18 +1396,36 @@ def _selftest() -> int:
         with tempfile.TemporaryDirectory() as td:
             once_db = Path(td) / "once.db"
             c2 = db.connect(once_db)
-            # followup, not manual: manual now takes the real fix path (#30) and a
-            # selftest must not call a model. This case is about --once recovering a
-            # stale claim, which is source-type agnostic.
+            # followup now takes the real agent path (#76), so a plain --once
+            # subprocess would call a model. Run the child in analyze mode against
+            # a stub hermes and a temp progress dir: this case is about --once
+            # recovering a stale claim, and it must not reach a real model.
             db.enqueue(c2, "followup", "stale-once", {"title": "崩溃遗留的那条"})
             c2.execute("UPDATE events SET status='running', worker_id='dead-worker', "
                        "heartbeat_at=?, attempts=1 WHERE source_id='stale-once'", (stale_ts,))
             c2.commit()
             c2.close()  # the crashed worker's connection is gone; only the row remains
+            stub = Path(td) / ("fake-hermes.cmd" if os.name == "nt" else "fake-hermes")
+            if os.name == "nt":
+                with stub.open("w", encoding="ascii", newline="") as fh:
+                    fh.write("@echo off" + os.linesep)
+                    fh.write("echo fake hermes ok" + os.linesep)
+            else:
+                with stub.open("w", encoding="utf-8", newline="") as fh:
+                    fh.write("#!/bin/sh" + os.linesep)
+                    fh.write("echo 'fake hermes ok'" + os.linesep)
+                stub.chmod(0o755)
+            child_env = {**os.environ, "WICK_MODE": "analyze",
+                         "WICK_HERMES_BIN": str(stub),
+                         "WICK_PROGRESS_DIR": str(Path(td) / "progress"),
+                         # A no-op send: this case is about the claim, and the
+                         # selftest must not put a message on a real channel.
+                         "WICK_SEND_CMD": f'"{sys.executable}" -c "pass"'}
             p = subprocess.run(
                 [sys.executable, str(Path(__file__).parent / "worker.py"),
                  "--once", "--db", str(once_db)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                env=child_env,
             )
             assert p.returncode == 0, (p.stdout, p.stderr)
             assert "处理了 1 条事件" in p.stdout, p.stdout + p.stderr
@@ -1458,7 +1541,8 @@ def _selftest() -> int:
           "预算币种解析与 ≈ 换算、未知币种报错、WICK_FX 覆盖 / "
           "日预算低于照常领、达到即停且仍 pending、在跑的跑完仍记账、0 硬停、日志只一次 / "
           "租约心跳 / "
-          "失败隔离 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
+          "失败隔离 / 未实现 source_type 抛错且 failed 投递点名类型 / followup 走 agent 路径 / "
+          "无占位投递 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
           "卡死期间排队的投递照常发出 / "
           "超时首次回 pending、二次 failed / 看门狗让出槽位 / 超时原因链两种包装 / "
           "--once 回收且暂停真挡住 / 审批三道门 / 审批成功后 url 与 commit 回流 detail / "
