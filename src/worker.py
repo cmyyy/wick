@@ -68,6 +68,52 @@ HEARTBEAT_KEY = "worker:heartbeat"
 # look the same from here, so the display says "可能已死" rather than "已死".
 HEARTBEAT_STALE = 60
 
+# #51 step 2: today's spend cap, in USD. The gate is checked before a claim and
+# never touches a run that already started -- see run_once().
+DEFAULT_DAILY_BUDGET = 2.0
+
+# One warning per (day, cap), not one per pass: a halted worker ticks every few
+# seconds, and the same line forever is noise, not a signal.
+_budget_announced: tuple[str, float] | None = None
+
+
+def daily_budget() -> float:
+    """The cap from WICK_DAILY_BUDGET, in USD; 2.0 when unset or unreadable."""
+    raw = os.environ.get("WICK_DAILY_BUDGET")
+    if raw is None or not raw.strip():
+        return DEFAULT_DAILY_BUDGET
+    try:
+        return float(raw)
+    except ValueError:
+        log.warning("WICK_DAILY_BUDGET=%r 不是数字，按默认 %g 处理", raw, DEFAULT_DAILY_BUDGET)
+        return DEFAULT_DAILY_BUDGET
+
+
+def budget_state(conn) -> dict:
+    """Today's spend against the cap (#51 step 2).
+
+    Both the claim gate and `cli.py status` read this one shape, so the number
+    that stops the worker and the number the human sees cannot be computed two
+    different ways. Day boundary and ledger query live in db.py because
+    `_spend_line` uses the same two.
+    """
+    cutoff = db.day_cutoff()
+    budget = daily_budget()
+    spent = float(db.spend_since(conn, cutoff)["cost"] or 0)
+    return {"cutoff": cutoff, "budget": budget, "spent": spent,
+            "halted": spent >= budget}
+
+
+def _announce_budget_halt(state: dict) -> None:
+    """Log the halt once per day/cap change; repeated ticks stay quiet."""
+    global _budget_announced
+    key = (state["cutoff"], state["budget"])
+    if _budget_announced == key:
+        return
+    _budget_announced = key
+    log.warning("今日已用 $%.2f 达到上限 $%.2f（超支 $%.2f），暂停领活；明天零点自动恢复",
+                state["spent"], state["budget"], state["spent"] - state["budget"])
+
 
 def write_heartbeat(conn) -> None:
     """Stamp this serve loop as alive (#49).
@@ -467,6 +513,14 @@ def run_once(conn, on_tick=None) -> int:
     and handed to another worker meanwhile, this attempt's result is superseded:
     drop it -- no delivery, no status change, no approval. Otherwise one recovery
     would deliver the same event twice (issue #1).
+
+    #51 step 2: the daily cap is read immediately before claim_next(), never
+    during a run. A run that already started has already spent its money;
+    killing it would waste both the spend and the work, and tomorrow's budget
+    would not bring the work back. So the event finishes and books its cost
+    normally -- today's total may therefore exceed the cap, because the ledger
+    records what was spent, not what was allowed. In-flight handlers keep being
+    collected; only new claims stop.
     """
     processed = 0
     inflight: dict[int, dict] = {}
@@ -481,6 +535,12 @@ def run_once(conn, on_tick=None) -> int:
             # only when the queue goes quiet: recovery needs no restart.
             db.requeue_stale(conn)
             _wait_any(inflight, HANDLER_SETTLE)
+        state = budget_state(conn)
+        if state["halted"]:
+            _announce_budget_halt(state)
+            if not inflight:
+                return processed
+            continue
         ev = (db.claim_next(conn, WORKER_ID, exclude_sources=pause_exclusions(conn))
               if len(inflight) < MAX_HANDLERS else None)
         if ev is None:
@@ -564,11 +624,15 @@ def _selftest() -> int:
 
     handle() is stubbed for the whole test: the real one would call Hermes.
     """
-    global handle, HEARTBEAT_INTERVAL, HANDLER_BUDGET, HANDLER_SETTLE
+    global handle, HEARTBEAT_INTERVAL, HANDLER_BUDGET, HANDLER_SETTLE, _budget_announced
     original = handle
     original_beat = HEARTBEAT_INTERVAL
     original_budget = HANDLER_BUDGET
     original_settle = HANDLER_SETTLE
+    original_daily = os.environ.get("WICK_DAILY_BUDGET")
+    original_announced = _budget_announced
+    os.environ["WICK_DAILY_BUDGET"] = "1000"   # budget cases below set their own cap
+    _budget_announced = None
     handle = lambda conn, ev: f"[test] 处理了 {ev['source_id']}"
     try:
         conn = db.connect(":memory:")
@@ -616,6 +680,111 @@ def _selftest() -> int:
         # of the selftest drains; delete it and restore the switch.
         conn.execute("DELETE FROM events WHERE source_id='pause-2'")
         db.set_meta(conn, "manual_paused", "0")  # restore for the rest of the selftest
+        handle = lambda conn, event: f"[test] 处理了 {event['source_id']}"  # noqa: E731
+
+        # #51 step 2: daily budget gate. The cap is read immediately before the
+        # claim, so a queue below the cap drains, a queue at/over it does not
+        # move, and a run that already started is never touched. Move the check
+        # after claim_next() and "budget-blocked" flips to done; make the gate
+        # settle running events and "budget-run" loses its cost.
+        os.environ["WICK_DAILY_BUDGET"] = "0.50"
+        handle = lambda conn, event: f"[test] 处理了 {event['source_id']}"  # noqa: E731
+        db.enqueue(conn, "followup", "budget-under", {"title": "还没到预算"})
+        assert run_once(conn) == 1, "花费低于预算时应该照常领活"
+
+        # Seed today's ledger through the real accounting path: a finished,
+        # priced event is what the gate reads.
+        seed_id, _ = db.enqueue(conn, "followup", "budget-seed", {"title": "先花掉 0.60"})
+        seed = db.claim_next(conn, "budget-seed")
+        assert seed is not None and seed["id"] == seed_id, dict(seed or {})
+        assert db.record_usage(conn, seed["id"], "budget-seed", seed["attempts"], cost_usd=0.60)
+        assert db.finish_event(conn, seed["id"], "done", "budget-seed", seed["attempts"])
+
+        db.enqueue(conn, "followup", "budget-blocked", {"title": "超预算不该被领"})
+        import logging
+        caught: list[logging.LogRecord] = []
+
+        class _Grab(logging.Handler):
+            def emit(self, record):
+                caught.append(record)
+
+        grab = _Grab()
+        log.addHandler(grab)
+        try:
+            for _ in range(3):
+                assert run_once(conn) == 0, "达到预算后不该再领活"
+        finally:
+            log.removeHandler(grab)
+        row = conn.execute("SELECT status, attempts, worker_id FROM events "
+                           "WHERE source_id='budget-blocked'").fetchone()
+        assert (row["status"], row["attempts"], row["worker_id"]) == ("pending", 0, None), \
+            f"被预算挡下的事件必须仍是 pending 且没被领取: {dict(row)}"
+        halts = [r for r in caught if "暂停领活" in r.getMessage()]
+        assert len(halts) == 1, f"预算日志该只打一次，实际打了 {len(halts)} 次"
+        # It is the parked row the test is about; leaving it pending would let
+        # the rest of the selftest drain it once the cap is raised again.
+        conn.execute("DELETE FROM events WHERE source_id='budget-blocked'")
+
+        # A run that was already in flight when the cap was crossed finishes and
+        # books its cost; only the next claim is refused.
+        os.environ["WICK_DAILY_BUDGET"] = "10"
+        rconn = db.connect(":memory:")
+        try:
+            started = threading.Event()
+            release = threading.Event()
+
+            def long_run(conn, event):
+                if event["source_id"] == "budget-run":
+                    started.set()
+                    assert release.wait(10), "测试自己等超时了"
+                    assert db.record_usage(conn, event["id"], event["worker_id"],
+                                           event["attempts"], cost_usd=0.25)
+                    return "[test] 预算触发时已经在跑的那条跑完了"
+                return f"[test] 处理了 {event['source_id']}"
+
+            def spend_mid_run():
+                assert started.wait(10), "那条 run 没开始"
+                # Another finished run pushes today's total over the cap while
+                # this one is still running. Direct INSERT: enqueue+claim would
+                # race the worker for the next pending row.
+                with db.LOCK:
+                    rconn.execute(
+                        "INSERT INTO events (dedupe_key, source_type, source_id, payload, "
+                        "status, attempts, created_at, updated_at, cost_usd) "
+                        "VALUES ('budget-over-key','followup','budget-over','{}','done',1,?,?,15.0)",
+                        (db.now(), db.now()))
+                    rconn.commit()
+                release.set()
+
+            db.enqueue(rconn, "followup", "budget-run", {"title": "已经在跑"})
+            db.enqueue(rconn, "followup", "budget-later", {"title": "触发后不该领"})
+            threading.Thread(target=spend_mid_run, daemon=True).start()
+            handle = long_run
+            assert run_once(rconn) == 1, "已经开始的 run 不该被预算打断"
+            run_row = rconn.execute("SELECT status, cost_usd FROM events "
+                                    "WHERE source_id='budget-run'").fetchone()
+            assert (run_row["status"], run_row["cost_usd"]) == ("done", 0.25), dict(run_row)
+            later = rconn.execute("SELECT status, attempts FROM events "
+                                  "WHERE source_id='budget-later'").fetchone()
+            assert (later["status"], later["attempts"]) == ("pending", 0), dict(later)
+            state = budget_state(rconn)
+            assert state["halted"] and state["spent"] == 15.25, state
+        finally:
+            rconn.close()
+
+        # A cap of 0 is the hard stop: even an empty ledger claims nothing.
+        os.environ["WICK_DAILY_BUDGET"] = "0"
+        zconn = db.connect(":memory:")
+        try:
+            db.enqueue(zconn, "followup", "budget-zero", {"title": "预算 0 硬停"})
+            handle = lambda conn, event: f"[test] 处理了 {event['source_id']}"  # noqa: E731
+            assert run_once(zconn) == 0, "预算 0 也必须一条都不领"
+            zrow = zconn.execute("SELECT status, attempts FROM events "
+                                 "WHERE source_id='budget-zero'").fetchone()
+            assert (zrow["status"], zrow["attempts"]) == ("pending", 0), dict(zrow)
+        finally:
+            zconn.close()
+        os.environ["WICK_DAILY_BUDGET"] = "1000"   # open again for the rest of the selftest
         handle = lambda conn, event: f"[test] 处理了 {event['source_id']}"  # noqa: E731
 
         # Lease (issue #1): while handle() is busy, the heartbeat thread renews the
@@ -1045,6 +1214,11 @@ def _selftest() -> int:
         HEARTBEAT_INTERVAL = original_beat
         HANDLER_BUDGET = original_budget
         HANDLER_SETTLE = original_settle
+        if original_daily is None:
+            os.environ.pop("WICK_DAILY_BUDGET", None)
+        else:
+            os.environ["WICK_DAILY_BUDGET"] = original_daily
+        _budget_announced = original_announced
 
 
     # process_approvals 的三道门。缺任何一道，一个失去租约的尝试都能留下一份
@@ -1109,7 +1283,9 @@ def _selftest() -> int:
     assert "execution_error" not in sdetail, sdetail
     sx.close()
 
-    print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / 租约心跳 / "
+    print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / "
+          "日预算低于照常领、达到即停且仍 pending、在跑的跑完仍记账、0 硬停、日志只一次 / "
+          "租约心跳 / "
           "失败隔离 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
           "卡死期间排队的投递照常发出 / "
           "超时首次回 pending、二次 failed / 看门狗让出槽位 / 超时原因链两种包装 / "

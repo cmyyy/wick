@@ -345,6 +345,31 @@ def record_usage(conn: sqlite3.Connection, event_id: int, worker_id: str,
     return cur.rowcount == 1
 
 
+def day_cutoff() -> str:
+    """Start of the local calendar day, as a UTC stamp comparable to updated_at.
+
+    "Today" means the human's local midnight, but every stored time is UTC, so
+    the boundary has to be converted once. `cli.py status` and the worker's
+    daily budget gate both call this: two copies of the conversion would be two
+    chances to disagree about which day a run belongs to (#51).
+    """
+    local = datetime.now().astimezone()
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def spend_since(conn: sqlite3.Connection, cutoff: str) -> sqlite3.Row:
+    """priced/cost/calls/tokens for events finished at or after `cutoff` (#51).
+
+    Only done/failed rows count: a running attempt's spend is not in the ledger
+    yet, and the budget gate must never call an in-flight run "already spent".
+    """
+    sql = ("SELECT COUNT(cost_usd) priced, COALESCE(SUM(cost_usd), 0) cost, "
+           "COALESCE(SUM(api_calls), 0) calls, COALESCE(SUM(total_tokens), 0) tokens "
+           "FROM events WHERE status IN ('done','failed') AND updated_at >= ?")
+    return conn.execute(sql, (cutoff,)).fetchone()
+
+
 @locked
 def requeue_stale(conn: sqlite3.Connection) -> int:
     """Reclaim events whose worker stopped beating (kill -9, crash, power loss).
