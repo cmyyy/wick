@@ -5,49 +5,65 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>wick 面板</title>
 <style>
-  :root { color-scheme: light dark; }
+  :root { color-scheme: light dark; --muted: #6b7280; --fail: #a02b2b; }
   * { box-sizing: border-box; }
   body {
     margin: 0; padding: 20px; font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
     background: #f6f7f9; color: #1d2129;
   }
   @media (prefers-color-scheme: dark) {
+    :root { --muted: #9aa1ac; --fail: #f08c8c; }
     body { background: #16181d; color: #e6e8eb; }
     .card { background: #1e2127; border-color: #2b2f37; }
-    th { color: #9aa1ac; }
+    .stat { border-color: #2b2f37; }
+    .full { color: #c9ced6; }
     td, th { border-color: #2b2f37; }
-    .empty { color: #7d848f; }
+    .empty { color: var(--muted); }
     button { background: #2b2f37; color: #e6e8eb; border-color: #3a3f49; }
     button.primary { background: #2f6feb; border-color: #2f6feb; color: #fff; }
   }
   header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 16px; }
   h1 { font-size: 18px; margin: 0; }
   h2 { font-size: 13px; margin: 0 0 10px; }
-  h2 .count { color: #8a9099; font-weight: 400; margin-left: 6px; }
+  h2 .count { color: var(--muted); font-weight: 400; margin-left: 6px; }
   #note { color: #d4380d; font-size: 12px; }
   .card { background: #fff; border: 1px solid #e5e6eb; border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
-  .stats { display: flex; flex-wrap: wrap; gap: 28px; }
-  .stat .label { font-size: 11px; color: #8a9099; }
-  .stat .value { font-size: 20px; font-weight: 600; }
-  .stat .hint { font-size: 11px; color: #8a9099; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
+  .stat { border: 1px solid #eef0f3; border-radius: 8px; padding: 10px 12px; }
+  .stat .label { font-size: 12px; color: var(--muted); }
+  .stat .value { font-size: 26px; font-weight: 600; line-height: 1.2; margin-top: 2px; }
+  .stat .hint { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .stat .hint .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #c9cdd4; margin-right: 5px; vertical-align: 1px; }
+  .stat .hint .dot.bad { background: #d4380d; }
+  .stat .hint b { font-weight: 500; }
+  .stat .hint b.bad { color: var(--fail); }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th { text-align: left; font-weight: 500; color: #8a9099; padding: 4px 8px; }
+  table.fixed { table-layout: fixed; }
+  th { text-align: left; font-weight: 500; color: var(--muted); padding: 4px 8px; white-space: nowrap; }
   td { padding: 4px 8px; border-top: 1px solid #eef0f3; vertical-align: top; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
-  .tag { display: inline-block; padding: 0 6px; border-radius: 4px; background: #eef0f3; font-size: 11px; }
+  td .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag { display: inline-block; padding: 0 6px; border-radius: 4px; background: #eef0f3; font-size: 12px; }
   .tag.done, .tag.sent, .tag.approved { background: #d9f2e0; color: #11643a; }
   .tag.failed { background: #ffe0e0; color: #a02b2b; }
   .tag.running, .tag.throttled { background: #fff2d1; color: #8a5a00; }
-  .empty { color: #8a9099; padding: 6px 0; }
-  .live { font-family: ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace; font-size: 12px; }
-  .live .line { padding: 2px 0; overflow-wrap: anywhere; }
-  .live .k { display: inline-block; width: 84px; color: #8a9099; }
+  .empty { color: var(--muted); padding: 6px 0; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .full { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; color: #4e5969; }
+  .live { font-size: 12px; }
+  .live .row { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 8px; padding: 3px 0; align-items: start; }
+  .live .k { color: var(--muted); }
+  .live .v { min-width: 0; overflow-wrap: anywhere; }
   .live .stalled { color: #d4380d; font-weight: 600; }
+  .spend { display: grid; grid-template-columns: repeat(2, minmax(0, 240px)); gap: 2px 24px; }
+  .spend .slabel, .spend .smeta { color: var(--muted); }
+  .spend .svalue { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
   button { font: inherit; font-size: 12px; padding: 2px 10px; border-radius: 4px; border: 1px solid #d5d8de; background: #fff; cursor: pointer; }
   button.primary { background: #2f6feb; border-color: #2f6feb; color: #fff; }
+  button.toggle { margin-top: 8px; }
   button + button { margin-left: 6px; }
   button:disabled { opacity: .5; cursor: default; }
-  footer { color: #8a9099; font-size: 11px; margin-top: 4px; }
+  footer { color: var(--muted); font-size: 12px; margin-top: 4px; }
 </style>
 </head>
 <body>
@@ -89,6 +105,10 @@
 
   var POLL_MS = 5000;
   var EMPTY = "无数据（数据库读不到）";
+  // 首屏只画这么多行；「显示全部」纯前端展开，不动服务端的 LIMIT_DEFAULT。
+  var DEFAULT_EVENTS = 8;
+  var DEFAULT_DELIVERIES = 5;
+  var expanded = { events: false, deliveries: false };
 
   function $(id) { return document.getElementById(id); }
 
@@ -99,7 +119,7 @@
     return node;
   }
 
-  function tag(status) { return el("span", status, "tag " + status); }
+  function tag(status, text) { return el("span", text || status, "tag " + status); }
 
   function short(value, max) {
     var text = typeof value === "string" ? value : JSON.stringify(value);
@@ -121,65 +141,98 @@
     box.textContent = "";
     if (!stats || stats.events_total == null) { box.appendChild(emptyBox()); return; }
     var rate = stats.duplicate_rate;
+    // 失败计数用小号红字加一个红点，不给整段上红：红色只在点和数字上。
+    var failed = el("div", null, "hint");
+    failed.appendChild(el("span", null, "dot" + (stats.events_failed ? " bad" : "")));
+    failed.appendChild(el("span", "失败 "));
+    failed.appendChild(el("b", String(stats.events_failed), stats.events_failed ? "bad" : null));
+    // 内部 meta key 不上页面：说人话。
+    var stale = stats.stale_requeued;
+    var staleHint = stale == null ? "计数器还没上线"
+      : stale === 0 ? "没有租约过期的任务"
+      : "有 " + stale + " 条租约过期的任务被重新放回队列";
     var cells = [
-      ["事件总数", stats.events_total, "失败 " + stats.events_failed],
+      ["事件总数", stats.events_total, failed],
       ["重复处理率", (rate * 100).toFixed(rate === 0 ? 0 : 1) + "%",
         stats.duplicate_events + " / " + stats.events_with_sent_delivery + " 个已通知事件"],
       // 假死回收的计数还没有写者（issue #20）：说「未接入」，不说 0。
-      ["假死回收", stats.stale_requeued == null ? "未接入" : stats.stale_requeued, "stats:stale_requeued"],
+      ["假死回收", stale == null ? "未接入" : stale, staleHint],
       ["今日投递", stats.deliveries_today, "UTC 当日"]
     ];
     cells.forEach(function (c) {
       var cell = el("div", null, "stat");
       cell.appendChild(el("div", c[0], "label"));
       cell.appendChild(el("div", c[1], "value"));
-      cell.appendChild(el("div", c[2], "hint"));
+      if (c[2] && c[2].nodeType) cell.appendChild(c[2]);
+      else cell.appendChild(el("div", c[2], "hint"));
       box.appendChild(cell);
     });
+  }
+
+  function liveRow(host, label, nodes) {
+    var row = el("div", null, "row");
+    row.appendChild(el("span", label, "k"));
+    var value = el("div", null, "v");
+    nodes.forEach(function (n) { value.appendChild(n); });
+    row.appendChild(value);
+    host.appendChild(row);
+  }
+
+  // 两列小网格：左今日、右近七天，每格「金额 / 调用数 / 补充」，扫一眼能分开。
+  function spendCell(label, amount, meta) {
+    var cell = el("div");
+    cell.appendChild(el("div", label, "slabel"));
+    cell.appendChild(el("div", amount, "svalue"));
+    cell.appendChild(el("div", meta, "smeta"));
+    return cell;
   }
 
   function renderLive(stats) {
     var host = $("live");
     host.textContent = "";
     if (!stats || stats.events_total == null) { host.appendChild(emptyBox()); return; }
-    var lines = [];
     // 空闲时不显示 phase：后端已经用「事件还在跑」把没写过 / 读不懂 / 已结束
     // 三种情况都折成 null，这里不再猜。
     var p = stats.phase;
     if (p) {
-      lines.push(["phase",
-        "事件 #" + p.event_id + " · " + p.phase + " · " + p.age,
-        p.stalled ? "  STALLED——超过 " + p.limit_seconds + "s 阈值" : ""]);
+      var phaseNodes = [document.createTextNode("事件 #" + p.event_id + " · " + p.phase + " · " + p.age)];
+      if (p.stalled) phaseNodes.push(el("span", "  STALLED——超过 " + p.limit_seconds + "s 阈值", "stalled"));
+      liveRow(host, "阶段", phaseNodes);
     }
     var s = stats.spend;
     if (s) {
-      lines.push(["spend", "今日 " + s.today + " · " + s.calls + " 次调用 · " +
-        s.tokens_text + " tokens（近 7 天 " + s.week + "）", ""]);
+      var grid = el("div", null, "spend");
+      grid.appendChild(spendCell("今日", s.today, s.calls + " 次调用 · " + s.tokens_text + " tokens"));
+      grid.appendChild(spendCell("近七天", s.week, "7 天累计"));
+      liveRow(host, "花费", [grid]);
     }
     // 一条永远说「未超」的预算行是噪音：后端只在 halted 或配置坏掉时给它。
     var b = stats.budget;
     if (b) {
       if (b.error) {
-        lines.push(["budget", "配置错误：" + b.error, ""]);
+        liveRow(host, "预算", [document.createTextNode("配置错误：" + b.error)]);
       } else {
         var cap = b.cap + " 上限" + (b.approx_usd ? "（≈" + b.approx_usd + "）" : "");
-        lines.push(["budget", "halted —— 今日 $" + b.spent.toFixed(2) + " / " + cap +
-          "，超支 $" + b.over.toFixed(2) + "；明天 00:00 自动恢复", ""]);
+        liveRow(host, "预算", [document.createTextNode("已停摆 —— 今日 $" + b.spent.toFixed(2) + " / " + cap +
+          "，超支 $" + b.over.toFixed(2) + "；明天 00:00 自动恢复")]);
       }
     }
-    lines.forEach(function (l) {
-      var row = el("div", null, "line");
-      row.appendChild(el("span", l[0], "k"));
-      row.appendChild(el("span", l[1]));
-      if (l[2]) row.appendChild(el("span", l[2], "stalled"));
-      host.appendChild(row);
-    });
   }
 
-  function table(headers, rows, build, emptyText) {
+  function table(headers, rows, build, emptyText, opts) {
     if (rows === null || rows === undefined) return emptyBox(EMPTY);  // 读不到
     if (!rows.length) return emptyBox(emptyText);                     // 没有记录
-    var t = el("table");
+    var t = el("table", null, opts && opts.cls ? opts.cls : null);
+    if (opts && opts.cols) {
+      // fixed 布局 + colgroup：长 JSON 只能占剩下的列，ellipsis 才有用。
+      var cg = el("colgroup");
+      opts.cols.forEach(function (w) {
+        var col = el("col");
+        if (w) col.style.width = w;
+        cg.appendChild(col);
+      });
+      t.appendChild(cg);
+    }
     var head = el("thead");
     var htr = el("tr");
     headers.forEach(function (name) { htr.appendChild(el("th", name)); });
@@ -200,14 +253,46 @@
     return node;
   }
 
+  function stamp(row) { return row.created_label || when(row.created_at); }
+
+  function detailText(detail) {
+    if (detail === null || detail === undefined) return "—";
+    try { return JSON.stringify(detail); } catch (e) { return String(detail); }
+  }
+
+  // 默认只画最近 N 行；「显示全部 (N)」纯前端切换，不重新请求、不动 LIMIT_DEFAULT。
+  function listBlock(headers, rows, build, emptyText, stateKey, defaultCount) {
+    if (rows === null || rows === undefined) return emptyBox(EMPTY);  // 读不到
+    if (!rows.length) return emptyBox(emptyText);                     // 没有记录
+    var box = el("div");
+    var open = expanded[stateKey];
+    var shown = open || rows.length <= defaultCount ? rows : rows.slice(0, defaultCount);
+    box.appendChild(table(headers, shown, build));
+    if (rows.length > defaultCount) {
+      var btn = el("button", open ? "收起" : "显示全部 (" + rows.length + ")", "toggle");
+      btn.onclick = function () {
+        expanded[stateKey] = !expanded[stateKey];
+        if (stateKey === "events") renderEvents(rows);
+        else renderDeliveries(rows);
+      };
+      box.appendChild(btn);
+    }
+    return box;
+  }
+
   function renderApprovals(rows, busy) {
     $("approvals-count").textContent = rows && rows.length ? " " + rows.length : "";
     var host = $("approvals");
     host.textContent = "";
     host.appendChild(table(["动作", "目标 / 详情", "创建时间", ""], rows, function (tr, a) {
       tr.appendChild(td(a.action));
-      tr.appendChild(td(short(a.detail, 90)));
-      tr.appendChild(td(when(a.created_at)));
+      // 一行截断 + 省略号，title 里留全文供 hover；不再把 JSON 直接撑开。
+      var detail = detailText(a.detail);
+      var cell = el("td");
+      cell.title = detail;
+      cell.appendChild(el("div", detail, "ellipsis"));
+      tr.appendChild(cell);
+      tr.appendChild(td(stamp(a)));
       var cell = el("td");
       var yes = el("button", busy === a.id ? "…" : "批准", "primary");
       var no = el("button", "拒绝");
@@ -217,7 +302,7 @@
       cell.appendChild(yes);
       cell.appendChild(no);
       tr.appendChild(cell);
-    }, "没有待批准的请求"));
+    }, "没有待批准的请求", { cls: "fixed", cols: ["80px", null, "132px", "132px"] }));
   }
 
   // due_at 在将来 → 「预定 11-23 09:00」。否则「排在未来」和「该跑没人跑」长得一模一样。
@@ -235,7 +320,7 @@
     $("events-count").textContent = rows && rows.length ? " " + rows.length : "";
     var host = $("events");
     host.textContent = "";
-    host.appendChild(table(["ID", "来源", "状态", "尝试", "创建时间"], rows, function (tr, e) {
+    host.appendChild(listBlock(["ID", "来源", "状态", "尝试", "创建时间"], rows, function (tr, e) {
       tr.appendChild(td(e.id, "num"));
       // followup 的 source_id 是 `<due_at>:<sha256>`，对人不构成信息；取 payload.title。
       var isDue = e.source_type === "followup";
@@ -249,23 +334,42 @@
       else st.appendChild(tag(e.status));
       tr.appendChild(st);
       tr.appendChild(td(e.attempts, "num"));
-      tr.appendChild(td(when(e.created_at)));
-    }, "还没有事件"));
+      tr.appendChild(td(stamp(e)));
+    }, "还没有事件", "events", DEFAULT_EVENTS));
   }
 
   function renderDeliveries(rows) {
     $("deliveries-count").textContent = rows && rows.length ? " " + rows.length : "";
     var host = $("deliveries");
     host.textContent = "";
-    host.appendChild(table(["渠道", "状态", "尝试", "创建时间", "内容"], rows, function (tr, d) {
+    host.appendChild(listBlock(["渠道", "状态", "尝试", "创建时间", "内容"], rows, function (tr, d) {
       tr.appendChild(td(d.channel));
       var st = el("td");
-      st.appendChild(tag(d.status));
+      st.appendChild(d.merged ? tag(d.status, d.status + " × " + d.count) : tag(d.status));
+      if (d.merged) {
+        var ids = d.event_ids && d.event_ids.length ? "事件 #" + d.event_ids.join(", #") : "";
+        st.appendChild(el("div", (ids ? ids + " · " : "") + d.note, "note"));
+      }
       tr.appendChild(st);
       tr.appendChild(td(d.attempts, "num"));
-      tr.appendChild(td(when(d.created_at)));
-      tr.appendChild(td(short(d.body, 80)));
-    }, "还没有投递"));
+      tr.appendChild(td(stamp(d)));
+      var cell = el("td");
+      cell.appendChild(el("span", short(d.body, 80)));
+      // 合并行保留最近一条的完整 body，点开才占高度。
+      if (d.merged) {
+        var full = el("div", d.body || "—", "full");
+        full.style.display = "none";
+        var btn = el("button", "展开");
+        btn.onclick = function () {
+          var open = full.style.display === "none";
+          full.style.display = open ? "block" : "none";
+          btn.textContent = open ? "收起" : "展开";
+        };
+        cell.appendChild(btn);
+        cell.appendChild(full);
+      }
+      tr.appendChild(cell);
+    }, "还没有投递", "deliveries", DEFAULT_DELIVERIES));
   }
 
   var busy = null;
