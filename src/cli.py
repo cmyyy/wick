@@ -124,6 +124,47 @@ def _worker_line(conn) -> str:
             f"——超过 {worker.HEARTBEAT_STALE}s 没更新，进程可能已死")
 
 
+def _fmt_tokens(n) -> str:
+    """Compact token count for one status line: 950, 12.3k, 1.4M."""
+    n = int(n or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    if n >= 1_000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    return str(n)
+
+
+def _fmt_spend(row) -> str:
+    """Money for one window. No priced row means "0", never "$0.00" (#51).
+
+    `priced` counts rows whose cost_usd is non-NULL. An unpriced run (cost_status
+    unknown) is not a free run, so it must not render as a dollar amount.
+    """
+    if not row["priced"]:
+        return "0"
+    return f"${row['cost']:.2f}"
+
+
+def _spend_line(conn) -> str:
+    """`status`'s spend line: today and the last seven days (#51).
+
+    Reads only finished events; an empty DB sums to 0 and renders "0", not an
+    error and not "$0.00".
+    """
+    midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0,
+                                                   microsecond=0)
+    today_cutoff = midnight.astimezone(timezone.utc).isoformat(timespec="seconds")
+    week_cutoff = ((datetime.now(timezone.utc) - timedelta(days=7))
+                   .isoformat(timespec="seconds"))
+    sql = ("SELECT COUNT(cost_usd) priced, COALESCE(SUM(cost_usd), 0) cost, "
+           "COALESCE(SUM(api_calls), 0) calls, COALESCE(SUM(total_tokens), 0) tokens "
+           "FROM events WHERE status IN ('done','failed') AND updated_at >= ?")
+    today = conn.execute(sql, (today_cutoff,)).fetchone()
+    week = conn.execute(sql, (week_cutoff,)).fetchone()
+    return (f"{'spend':<12} 今日 {_fmt_spend(today)} · {today['calls']} 次调用 · "
+            f"{_fmt_tokens(today['tokens'])} tokens（近 7 天 {_fmt_spend(week)}）")
+
+
 def cmd_status(args) -> int:
     conn = connect(args)
     counts = {
@@ -140,6 +181,7 @@ def cmd_status(args) -> int:
             continue
         parts = ", ".join(f"{r['status']}={r['c']}" for r in rows)
         print(f"{table:<12} {parts}")
+    print(_spend_line(conn))
     conn.close()
     return 0
 
@@ -447,6 +489,28 @@ def _selftest() -> int:
         rc, out = run(cmd_status)
         assert rc == 0 and "events" in out and "deliveries" in out, out
         assert "queued=1" in out, out
+        # #51: the finished event above has no priced cost (cost_usd NULL, as an
+        # unknown-priced model leaves it). That must read "0", never "$0.00" --
+        # unpriced is not free.
+        assert "spend" in out and "今日 0" in out, out
+        assert "$0.00" not in out, out
+
+        # #51: a priced run renders the documented one-liner. Drive the real
+        # columns through record_usage, then read them back via `status`.
+        spend_path = Path(td) / "spend.db"
+        sconn = db.connect(spend_path)
+        db.enqueue(sconn, "manual", "spend-1", {"title": "花了钱"})
+        sev = db.claim_next(sconn, "cli-spend")
+        assert sev is not None
+        assert db.record_usage(sconn, sev["id"], "cli-spend", sev["attempts"],
+                               cost_usd=0.41, api_calls=37, total_tokens=214_000)
+        assert db.finish_event(sconn, sev["id"], "done", "cli-spend", sev["attempts"])
+        sconn.close()
+        spend_buf = io.StringIO()
+        with redirect_stdout(spend_buf):
+            assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
+        spent = spend_buf.getvalue()
+        assert "$0.41 · 37 次调用 · 214k tokens（近 7 天 $0.41）" in spent, spent
 
         # #49: `status` reports the worker pulse's age and freshness. A fresh beat
         # reads alive; one older than worker.HEARTBEAT_STALE reads STALE with the
@@ -484,10 +548,16 @@ def _selftest() -> int:
         original_default = db.DEFAULT_DB
         db.DEFAULT_DB = Path(td) / "fallback.db"
         try:
-            with redirect_stdout(io.StringIO()):
+            empty_buf = io.StringIO()
+            with redirect_stdout(empty_buf):
                 rc = cmd_status(argparse.Namespace(db=None))
             assert rc == 0, "args.db=None 应该回退到 db.DEFAULT_DB，不是崩"
             assert (Path(td) / "fallback.db").exists(), "回退后的库文件没被创建"
+            # #51: an empty DB must still render spend, and "nothing spent" is
+            # "0", not "$0.00" (no pricing data is not the same as free).
+            empty_out = empty_buf.getvalue()
+            assert "spend" in empty_out and "今日 0" in empty_out, empty_out
+            assert "$0.00" not in empty_out, empty_out
         finally:
             db.DEFAULT_DB = original_default
 
