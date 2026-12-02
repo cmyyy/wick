@@ -14,6 +14,8 @@
   @media (prefers-color-scheme: dark) {
     body { background: #16181d; color: #e6e8eb; }
     .card { background: #1e2127; border-color: #2b2f37; }
+    .stat { border-color: #2b2f37; }
+    .full { color: #c9ced6; }
     th { color: #9aa1ac; }
     td, th { border-color: #2b2f37; }
     .empty { color: #7d848f; }
@@ -26,10 +28,12 @@
   h2 .count { color: #8a9099; font-weight: 400; margin-left: 6px; }
   #note { color: #d4380d; font-size: 12px; }
   .card { background: #fff; border: 1px solid #e5e6eb; border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
-  .stats { display: flex; flex-wrap: wrap; gap: 28px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
+  .stat { border: 1px solid #eef0f3; border-radius: 8px; padding: 10px 12px; }
   .stat .label { font-size: 11px; color: #8a9099; }
-  .stat .value { font-size: 20px; font-weight: 600; }
-  .stat .hint { font-size: 11px; color: #8a9099; }
+  .stat .value { font-size: 26px; font-weight: 600; line-height: 1.2; margin-top: 2px; }
+  .stat .hint { font-size: 11px; color: #8a9099; margin-top: 2px; }
+  .stat .hint.bad { color: #d4380d; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th { text-align: left; font-weight: 500; color: #8a9099; padding: 4px 8px; }
   td { padding: 4px 8px; border-top: 1px solid #eef0f3; vertical-align: top; }
@@ -39,12 +43,15 @@
   .tag.failed { background: #ffe0e0; color: #a02b2b; }
   .tag.running, .tag.throttled { background: #fff2d1; color: #8a5a00; }
   .empty { color: #8a9099; padding: 6px 0; }
+  .note { color: #8a9099; font-size: 11px; margin-top: 2px; }
+  .full { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; color: #4e5969; }
   .live { font-family: ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace; font-size: 12px; }
   .live .line { padding: 2px 0; overflow-wrap: anywhere; }
   .live .k { display: inline-block; width: 84px; color: #8a9099; }
   .live .stalled { color: #d4380d; font-weight: 600; }
   button { font: inherit; font-size: 12px; padding: 2px 10px; border-radius: 4px; border: 1px solid #d5d8de; background: #fff; cursor: pointer; }
   button.primary { background: #2f6feb; border-color: #2f6feb; color: #fff; }
+  button.toggle { margin-top: 8px; }
   button + button { margin-left: 6px; }
   button:disabled { opacity: .5; cursor: default; }
   footer { color: #8a9099; font-size: 11px; margin-top: 4px; }
@@ -89,6 +96,10 @@
 
   var POLL_MS = 5000;
   var EMPTY = "无数据（数据库读不到）";
+  // 首屏只画这么多行；「显示全部」纯前端展开，不动服务端的 LIMIT_DEFAULT。
+  var DEFAULT_EVENTS = 8;
+  var DEFAULT_DELIVERIES = 5;
+  var expanded = { events: false, deliveries: false };
 
   function $(id) { return document.getElementById(id); }
 
@@ -99,7 +110,7 @@
     return node;
   }
 
-  function tag(status) { return el("span", status, "tag " + status); }
+  function tag(status, text) { return el("span", text || status, "tag " + status); }
 
   function short(value, max) {
     var text = typeof value === "string" ? value : JSON.stringify(value);
@@ -122,7 +133,7 @@
     if (!stats || stats.events_total == null) { box.appendChild(emptyBox()); return; }
     var rate = stats.duplicate_rate;
     var cells = [
-      ["事件总数", stats.events_total, "失败 " + stats.events_failed],
+      ["事件总数", stats.events_total, "失败 " + stats.events_failed, true],
       ["重复处理率", (rate * 100).toFixed(rate === 0 ? 0 : 1) + "%",
         stats.duplicate_events + " / " + stats.events_with_sent_delivery + " 个已通知事件"],
       // 假死回收的计数还没有写者（issue #20）：说「未接入」，不说 0。
@@ -133,7 +144,7 @@
       var cell = el("div", null, "stat");
       cell.appendChild(el("div", c[0], "label"));
       cell.appendChild(el("div", c[1], "value"));
-      cell.appendChild(el("div", c[2], "hint"));
+      cell.appendChild(el("div", c[2], c[3] ? "hint bad" : "hint"));
       box.appendChild(cell);
     });
   }
@@ -200,6 +211,28 @@
     return node;
   }
 
+  function stamp(row) { return row.created_label || when(row.created_at); }
+
+  // 默认只画最近 N 行；「显示全部 (N)」纯前端切换，不重新请求、不动 LIMIT_DEFAULT。
+  function listBlock(headers, rows, build, emptyText, stateKey, defaultCount) {
+    if (rows === null || rows === undefined) return emptyBox(EMPTY);  // 读不到
+    if (!rows.length) return emptyBox(emptyText);                     // 没有记录
+    var box = el("div");
+    var open = expanded[stateKey];
+    var shown = open || rows.length <= defaultCount ? rows : rows.slice(0, defaultCount);
+    box.appendChild(table(headers, shown, build));
+    if (rows.length > defaultCount) {
+      var btn = el("button", open ? "收起" : "显示全部 (" + rows.length + ")", "toggle");
+      btn.onclick = function () {
+        expanded[stateKey] = !expanded[stateKey];
+        if (stateKey === "events") renderEvents(rows);
+        else renderDeliveries(rows);
+      };
+      box.appendChild(btn);
+    }
+    return box;
+  }
+
   function renderApprovals(rows, busy) {
     $("approvals-count").textContent = rows && rows.length ? " " + rows.length : "";
     var host = $("approvals");
@@ -207,7 +240,7 @@
     host.appendChild(table(["动作", "目标 / 详情", "创建时间", ""], rows, function (tr, a) {
       tr.appendChild(td(a.action));
       tr.appendChild(td(short(a.detail, 90)));
-      tr.appendChild(td(when(a.created_at)));
+      tr.appendChild(td(stamp(a)));
       var cell = el("td");
       var yes = el("button", busy === a.id ? "…" : "批准", "primary");
       var no = el("button", "拒绝");
@@ -235,7 +268,7 @@
     $("events-count").textContent = rows && rows.length ? " " + rows.length : "";
     var host = $("events");
     host.textContent = "";
-    host.appendChild(table(["ID", "来源", "状态", "尝试", "创建时间"], rows, function (tr, e) {
+    host.appendChild(listBlock(["ID", "来源", "状态", "尝试", "创建时间"], rows, function (tr, e) {
       tr.appendChild(td(e.id, "num"));
       // followup 的 source_id 是 `<due_at>:<sha256>`，对人不构成信息；取 payload.title。
       var isDue = e.source_type === "followup";
@@ -249,23 +282,42 @@
       else st.appendChild(tag(e.status));
       tr.appendChild(st);
       tr.appendChild(td(e.attempts, "num"));
-      tr.appendChild(td(when(e.created_at)));
-    }, "还没有事件"));
+      tr.appendChild(td(stamp(e)));
+    }, "还没有事件", "events", DEFAULT_EVENTS));
   }
 
   function renderDeliveries(rows) {
     $("deliveries-count").textContent = rows && rows.length ? " " + rows.length : "";
     var host = $("deliveries");
     host.textContent = "";
-    host.appendChild(table(["渠道", "状态", "尝试", "创建时间", "内容"], rows, function (tr, d) {
+    host.appendChild(listBlock(["渠道", "状态", "尝试", "创建时间", "内容"], rows, function (tr, d) {
       tr.appendChild(td(d.channel));
       var st = el("td");
-      st.appendChild(tag(d.status));
+      st.appendChild(d.merged ? tag(d.status, d.status + " × " + d.count) : tag(d.status));
+      if (d.merged) {
+        var ids = d.event_ids && d.event_ids.length ? "事件 #" + d.event_ids.join(", #") : "";
+        st.appendChild(el("div", (ids ? ids + " · " : "") + d.note, "note"));
+      }
       tr.appendChild(st);
       tr.appendChild(td(d.attempts, "num"));
-      tr.appendChild(td(when(d.created_at)));
-      tr.appendChild(td(short(d.body, 80)));
-    }, "还没有投递"));
+      tr.appendChild(td(stamp(d)));
+      var cell = el("td");
+      cell.appendChild(el("span", short(d.body, 80)));
+      // 合并行保留最近一条的完整 body，点开才占高度。
+      if (d.merged) {
+        var full = el("div", d.body || "—", "full");
+        full.style.display = "none";
+        var btn = el("button", "展开");
+        btn.onclick = function () {
+          var open = full.style.display === "none";
+          full.style.display = open ? "block" : "none";
+          btn.textContent = open ? "收起" : "展开";
+        };
+        cell.appendChild(btn);
+        cell.appendChild(full);
+      }
+      tr.appendChild(cell);
+    }, "还没有投递", "deliveries", DEFAULT_DELIVERIES));
   }
 
   var busy = null;
