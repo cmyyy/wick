@@ -72,6 +72,170 @@ GitHub 上已经有 5 个同赛道项目（都叫 nightshift），它们解决�
 
 ---
 
+## 快速开始
+
+这一节只做一件事：从空环境走到「一条事件跑完、审批出现过」。前提是你已经把仓库 clone 到本地并 `cd` 到仓库根目录；命令在 Git Bash / macOS / Linux 下可直接复制，PowerShell 里把 `export X=Y` 换成 `$env:X="Y"`。每段命令后面写了预期输出——对不上，就是卡在这一步。
+
+### 1. 前置依赖
+
+```bash
+python --version
+# Python 3.10.x 及以上
+python -c "import sqlite3; print(sqlite3.sqlite_version)"
+# 3.35.0 及以上
+git --version
+# git version 2.x
+gh --version
+# gh version 2.x
+gh auth status
+# github.com
+#   ✓ Logged in to github.com account <你>
+hermes --version
+# Hermes Agent v...
+```
+
+- 没有 `pip install`：wick 只用标准库，装上 Python 就够。
+- Python 3.10 是语法底线（代码用了 `str | None`）；SQLite 3.35 是 `UPDATE ... RETURNING` 的底线（`db.py:285`、`outbox.py:181`）。CI 只在 3.12 上验证，见 `.github/workflows/checks.yml`。
+- `gh` 不在 PATH 上时，wick 会再找 `~/AppData/Local/gh-cli/bin/gh.exe`（`actions.py:17-21`）；装在别处就设 `WICK_GH_BIN`。Windows 上没进 PATH 的话，可以直接用这个路径检查：
+  ```bash
+  "$HOME/AppData/Local/gh-cli/bin/gh.exe" auth status
+  ```
+- `gh auth status` 不是 `✓ Logged in` 的话，最后一步「批准 → 提 PR」一定失败。
+- `hermes` 也必须在 PATH 上；worker 默认用 `wick-dev` profile（`agent.py:37`），可用 `WICK_HERMES_PROFILE` 换。
+
+装完先跑一次全量自检（12 项，约 30 秒，无网络）：
+
+```bash
+python src/agent.py --checks
+# OK   src/db.py
+# ...
+# 12/12 通过
+```
+
+### 2. 配投递目标
+
+```bash
+export FEISHU_HOME_CHANNEL=oc_xxxxxxxxxxxxxxxx   # 你的飞书 chat_id
+# 或者给完整目标（优先级更高）：
+export WICK_SEND_TARGET=feishu:oc_xxxxxxxxxxxxxxxx
+```
+
+不配会怎样：run 照常完成、审批照常出现，但结果发不出去——`deliveries` 行停在 `queued`，按 60/120/240 秒退避重试，4 次后变 `failed`。`python src/cli.py status` 的 `deliveries` 行会显示 `queued=N`。
+
+手动发一轮排队的投递，顺便验证目标配没配对：
+
+```bash
+python src/outbox.py --drain
+# 投递: {'sent': 0, 'throttled': 0, 'failed': 0, 'retrying': 0}
+# 目标没配时，行会留在队列里，并打印：
+# INFO 投递 1 第 1 次失败，60s 后重试：投递目标不完整：'feishu' 缺 chat_id...
+```
+
+`--drain` 读写 `WICK_DB` 或 `~/.wick/wick.db`（`outbox.py` 没有 `--db` 参数；要换库用 `WICK_DB=<path> python src/outbox.py --drain`）。
+
+### 3. 起常驻 worker
+
+前台（能看见每条日志，Ctrl+C 停）：
+
+```bash
+python src/worker.py --interval 5
+# 22:27:22 INFO wick.worker worker 启动 worker=<hostname>#<pid>，轮询间隔 5s，库=...，仓库=(不轮询)
+```
+
+后台（关掉终端也继续跑）：
+
+```powershell
+Start-Process python -ArgumentList "src/worker.py","--interval","5" -WindowStyle Hidden
+```
+
+或在 Git Bash 里：
+
+```bash
+nohup python src/worker.py --interval 5 > ~/.wick/worker.log 2>&1 &
+```
+
+起来之后另开一个终端确认（`<pid>` 就是 worker 进程号，后面重启要用）：
+
+```bash
+python src/cli.py status
+# worker       alive  心跳 3.3s 前（<hostname>#<pid>, fix）
+```
+
+`--repo owner/name` 才会轮询 GitHub issue；只派手动任务时不用带。
+
+两种模式由 `WICK_MODE` 决定，**worker 启动时读一次**：
+
+| 值 | 行为 |
+|---|---|
+| `fix`（默认） | 在一次性 worktree 里改文件、跑 12 项自检，有改动就问「提 PR」 |
+| `analyze` | 只读分析，不建 worktree、不改文件、不产生审批，只投递报告 |
+
+```bash
+WICK_MODE=analyze python src/worker.py --interval 5   # status 心跳里的 mode 会显示 analyze
+```
+
+### 4. 派第一条任务
+
+```bash
+python src/cli.py enqueue --title "数一下 README.md 里有多少个二级标题（以 ## 开头的行），把结果追加到 README.md 最后一行"
+# 已派活 #1（manual:2026-12-02T14:27:18+00:00-40a50b）：数一下 ...（未加 --allow-code：只允许改 .md）
+```
+
+`enqueue` 默认只允许改 `*.md`；任务确实要改代码时才加 `--allow-code`（见坑 2）。重复派同一条要显式给 `--id`，否则每次都是新事件。
+
+### 5. 等它跑完
+
+```bash
+python src/cli.py status
+# events       pending=1        ← 刚派完
+# events       running=1        ← worker 领走了；phase 行会写 prompt / checks / approval
+# events       done=1           ← 跑完了
+# approvals    waiting=1        ← 有一个「提 PR」等你点头
+# deliveries   queued=1         ← 结果已进投递队列
+```
+
+第一次 run 要起一个模型进程再跑 12 项自检，本机实测 85 秒；期间 `phase` 行会变，出现 `STALLED` 才说明卡住。失败会是 `events failed=1`，用 `python src/cli.py retry <id>` 重排——系统没有自动重试。
+
+### 6. 看审批、批准
+
+```bash
+python src/cli.py approvals
+# 待批准（批准后 worker 会执行）：
+#   #1   [waiting ] 提 PR   cmyyy/wick#... 数一下 README.md ...
+#
+# 批准: python src/cli.py approve <id>   |   拒绝: python src/cli.py reject <id>
+
+python src/cli.py approve 1
+# 已批准 #1：提 PR
+# worker 下一轮会执行它（若 worker 没在跑，启动 `python src/worker.py --repo cmyyy/wick`）
+```
+
+批准只把行改成 `approved`；真正 commit / push / 开 PR 的是 worker 的下一轮（`worker.process_approvals`，`worker.py:428`），前提是 `gh auth` 和投递目标都已配好。执行完再跑 `python src/cli.py approvals --all`，会看到 `(已执行 <时间>)`。
+
+### 7. 看面板
+
+```bash
+python src/cli.py panel
+# wick 面板: http://127.0.0.1:9119   库: C:\Users\<你>\.wick\wick.db
+# Ctrl+C 退出
+```
+
+浏览器打开这个地址：事件流、运行中任务与 phase、待批准项、投递记录、重复处理率、今日花费都在一页里。换端口用 `--port 9200`，随机端口用 `--port 0`。**`--db` 要写在 `panel` 后面**：`panel` 子命令自己定义了 `--db`，写在它前面会被子命令的默认值覆盖，静默打开默认库。
+
+### 三个最容易踩的坑
+
+1. **改了 worker 的代码并合进 main，常驻 worker 还在跑旧逻辑。** Python 启动时把模块读进内存，merge 只改磁盘文件。症状：`status` 里看不到新字段、审批走的还是旧分支。修法是重启进程：从 `status` 的 `worker ... (<hostname>#<pid>, fix)` 拿到 pid，`taskkill /F /PID <pid>`（macOS/Linux 用 `kill <pid>`），再按第 3 步起回来；`status` 里的 pid 变了才算真的换了进程。
+
+2. **没加 `--allow-code` 时只允许改 `*.md`。** 这是硬闸门，不是提示：run 结束时 `agent.py` 会检查 diff，出现任何非 `.md` 文件（`.py`、`.yml`、`.sh`、`sql` 都算）就让这次 run 失败，报告里点名改了哪些文件，改动留在 worktree 里不投递。要改代码就在派活时加：
+
+   ```bash
+   python src/cli.py enqueue --allow-code --title "..."
+   ```
+
+3. **`FEISHU_HOME_CHANNEL` 改了，已经在跑的进程读不到。** 环境变量在进程启动时读入；`setx FEISHU_HOME_CHANNEL oc_xxx` 只影响之后新开的终端，当前终端和已经启动的 worker 都看不见。所以：`setx` 之后新开一个终端，或者在当前终端 `export FEISHU_HOME_CHANNEL=oc_xxx`，然后**重启 worker**。只 export 不重启，旧 worker 仍会报「投递目标不完整」。
+
+---
+
 ## 架构
 
 ```
