@@ -810,6 +810,23 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
         except Exception:
             log.exception("投递出错，下一轮重试")
 
+    # #83: the resident loop's own beat below is only reached between passes.
+    # run_once does not return while a handler is in flight (a model run takes
+    # minutes), so a long attempt would stop the pulse for its whole duration
+    # and `status` would call a healthy worker STALE. _tick rides on_tick, which
+    # fires on every drain pass, and rewrites the pulse at most once per half
+    # interval so a fast pass costs a clock read rather than a DB write.
+    last_beat = {"at": time.monotonic()}
+
+    def _tick() -> None:
+        if time.monotonic() - last_beat["at"] >= HEARTBEAT_INTERVAL / 2:
+            try:
+                write_heartbeat(conn)
+                last_beat["at"] = time.monotonic()
+            except sqlite3.Error as exc:
+                log.warning("写心跳失败（下一轮重试）：%s", exc)
+        _deliver()
+
     next_poll = 0.0
     while not stopping["flag"]:
         # #49: one beat per resident pass, before the work, so a busy worker is
@@ -817,6 +834,7 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
         # never let a locked DB turn the health readout into a crash loop.
         try:
             write_heartbeat(conn)
+            last_beat["at"] = time.monotonic()
         except sqlite3.Error as exc:
             log.warning("写心跳失败（下一轮重试）：%s", exc)
 
@@ -836,7 +854,7 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
 
         if process_approvals(conn):
             continue  # an approved action just produced deliveries; drain the queue too
-        n = run_once(conn, on_tick=_deliver)
+        n = run_once(conn, on_tick=_tick)
         _deliver()
         if n == 0:
             # Idle is when a dead worker's claim becomes visible: reclaim it and
@@ -854,9 +872,12 @@ def _selftest() -> int:
 
     handle() is stubbed for the whole test: the real one would call Hermes.
     """
-    global handle, HEARTBEAT_INTERVAL, HANDLER_BUDGET, HANDLER_SETTLE, _budget_announced
+    global handle, HEARTBEAT_INTERVAL, HEARTBEAT_STALE, HANDLER_BUDGET, HANDLER_SETTLE
+    global write_heartbeat, _budget_announced
     original = handle
     original_beat = HEARTBEAT_INTERVAL
+    original_stale = HEARTBEAT_STALE
+    original_heartbeat = write_heartbeat
     original_budget = HANDLER_BUDGET
     original_settle = HANDLER_SETTLE
     original_daily = os.environ.get("WICK_DAILY_BUDGET")
@@ -1194,6 +1215,78 @@ def _selftest() -> int:
             outbox.drain = real_drain
             time.sleep = saved_sleep
         assert stats_calls["n"] >= 1, "serve() 没有调用 outbox.drain"
+
+        # #83: 长任务跑着的时候心跳不能停。run_once 在 handler 结束前不返回，
+        # serve() 循环体开头那一拍撑不过一次长跑（一次模型运行要几分钟），
+        # 所以 _tick 挂在 on_tick 上，趁 drain 的每一轮补拍。两个心跳常量压到
+        # 毫秒级、替身 handler 睡 0.15s（约 3 个周期），这个用例只花 0.15s，
+        # 不真睡一分钟。on_tick 每轮 drain 才触发一次，而 HANDLER_SETTLE 默认
+        # 0.5s：不压小它，0.15s 的 handler 跑着时一轮都轮不到，补拍无从谈起。
+        beat_before = HANDLER_SETTLE
+        HEARTBEAT_INTERVAL, HEARTBEAT_STALE = 0.05, 0.15
+        HANDLER_SETTLE = 0.01
+        real_sleep = time.sleep
+        beat_times: list[float] = []
+        drain_times: list[float] = []
+        window: list[tuple[float, float | None]] = []
+        drain_orig = outbox.drain
+
+        def counting_drain(inner_conn, **kw):
+            drain_times.append(time.monotonic())
+            return drain_orig(inner_conn, **kw)
+
+        def counting_beat(conn):
+            original_heartbeat(conn)
+            beat_times.append(time.monotonic())
+
+        def napping(conn, event):
+            window.append((time.monotonic(), None))
+            real_sleep(0.15)
+            window[-1] = (window[-1][0], time.monotonic())
+            return f"[test] 处理了 {event['source_id']}"
+
+        class _Idle(Exception):
+            pass
+
+        def _stop_on_idle(_seconds):
+            raise _Idle  # only the resident loop falls through to time.sleep()
+
+        hb = db.connect(":memory:")
+        write_heartbeat = counting_beat
+        outbox.drain = counting_drain
+        handle = napping
+        time.sleep = _stop_on_idle
+        try:
+            db.enqueue(hb, "manual", "beat-1", {"title": "长跑期间心跳"})
+            try:
+                serve(hb, interval=0)
+            except _Idle:
+                pass
+        finally:
+            time.sleep = real_sleep
+            write_heartbeat = original_heartbeat
+            outbox.drain = drain_orig
+            HANDLER_SETTLE = beat_before
+            HEARTBEAT_STALE = original_stale
+
+        assert len(beat_times) >= 2, f"心跳只写了 {len(beat_times)} 次（至少要有 2 次）: {beat_times}"
+        beat_row = read_heartbeat(hb)
+        assert beat_row is not None and beat_row["worker_id"] == WORKER_ID, beat_row
+        assert window, "替身 handler 没跑起来"
+        start, end = window[0]
+        stop = end if end is not None else start
+        during = [t for t in beat_times if start < t < stop]
+        passes = [t for t in drain_times if start < t < stop]
+        assert len(during) >= 2, (
+            f"handler 跑着的时候没补拍：整段心跳 {len(beat_times)} 次，长跑窗口内 {len(during)} 次")
+        assert len(passes) >= 3, f"长跑窗口内 drain 只跑了 {len(passes)} 轮，测不出节流"
+        assert len(during) <= len(passes) - 2, (
+            f"节流失效：{len(passes)} 轮 drain 写了 {len(during)} 次心跳，等于每轮都写")
+        gaps = [b - a for a, b in zip(during, during[1:])]
+        assert min(gaps) >= HEARTBEAT_INTERVAL / 2 * 0.8, (
+            f"节流没生效：窗口内心跳最小间隔 {min(gaps):.3f}s，应不小于半周期 "
+            f"{HEARTBEAT_INTERVAL / 2:.3f}s")
+        hb.close()
 
 
         # Failure isolation: a raising handle() marks the event failed, still emits a
@@ -1587,6 +1680,8 @@ def _selftest() -> int:
     finally:
         handle = original
         HEARTBEAT_INTERVAL = original_beat
+        HEARTBEAT_STALE = original_stale
+        write_heartbeat = original_heartbeat
         HANDLER_BUDGET = original_budget
         HANDLER_SETTLE = original_settle
         if original_daily is None:
@@ -1737,7 +1832,7 @@ def _selftest() -> int:
           "卡死期间排队的投递照常发出 / "
           "超时首次回 pending、二次 failed / 看门狗让出槽位 / 超时原因链两种包装 / "
           "--once 回收且暂停真挡住 / 审批三道门 / 审批成功后 url 与 commit 回流 detail / "
-          "常驻循环真发出投递 / 常驻循环真写心跳")
+          "常驻循环真发出投递 / 常驻循环真写心跳 / 长跑期间心跳不停（0.15s 内 ≥2 次且受节流）")
 
 
     return 0
