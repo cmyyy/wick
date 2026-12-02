@@ -125,6 +125,32 @@ def _worker_line(conn) -> str:
             f"——超过 {worker.HEARTBEAT_STALE}s 没更新，进程可能已死")
 
 
+def _phase_line(conn) -> str | None:
+    """`status`'s phase line, only while an event is actually running (#52).
+
+    The heartbeat says the process is alive; this says what it is doing. None
+    means "print nothing": no phase has been written, the value is unreadable,
+    or the event it names is no longer running. The last case is what keeps an
+    idle worker from showing a stale phase forever -- the meta key is not
+    cleared on finish, so the running check is the real gate.
+    """
+    import worker  # local import: only `status` needs this contract
+    phase = worker.read_phase(conn)
+    if phase is None:
+        return None
+    row = conn.execute("SELECT status FROM events WHERE id=?",
+                       (phase["event_id"],)).fetchone()
+    if row is None or row["status"] != "running":
+        return None
+    age = max(0.0, (datetime.now(timezone.utc) - phase["since"]).total_seconds())
+    limit = worker.phase_timeout(phase["phase"])
+    line = (f"{'phase':<12} 事件 #{phase['event_id']} · {phase['phase']} · "
+            f"{_fmt_beat_age(age)}")
+    if age > limit:
+        return line + f"  STALLED——超过 {limit:g}s 阈值"
+    return line
+
+
 def _fmt_tokens(n) -> str:
     """Compact token count for one status line: 950, 12.3k, 1.4M."""
     n = int(n or 0)
@@ -233,6 +259,9 @@ def cmd_status(args) -> int:
     }
     print(f"库: {args.db or db.DEFAULT_DB}")
     print(_worker_line(conn))
+    phase = _phase_line(conn)
+    if phase:
+        print(phase)
     print()
     for table, rows in counts.items():
         if not rows:
@@ -693,6 +722,56 @@ def _selftest() -> int:
         rc, out = run(cmd_status)
         assert rc == 0 and "STALE" in out and "进程可能已死" in out, out
         assert "alive" not in out, out
+
+        # #52: the phase line. It appears only while an event is running, names
+        # the phase and its age, and marks STALLED past that phase's own
+        # threshold. The 400s prompt case is the mutation guard: it is fresh for
+        # prompt (750s) but would be STALLED under a single small global number;
+        # the 301s checks case is STALLED, so a single large global number fails
+        # there too.
+        import worker as worker_mod
+        pconn = db.connect(path)
+        peid, _ = db.enqueue(pconn, "manual", "phase-selftest", {"title": "阶段显示"})
+        assert peid is not None
+        pconn.execute("UPDATE events SET status='running', worker_id='cli-selftest-phase', "
+                      "attempts=1, heartbeat_at=? WHERE id=?", (db.now(), peid))
+        pconn.commit()
+
+        worker_mod.set_phase(pconn, peid, "prompt")
+        rc, out = run(cmd_status)
+        phase_lines = [ln for ln in out.splitlines() if ln.startswith("phase")]
+        assert len(phase_lines) == 1, out
+        assert f"事件 #{peid}" in phase_lines[0] and "prompt" in phase_lines[0], out
+        assert "STALLED" not in phase_lines[0], out
+
+        def phase_at(phase: str, seconds_ago: float) -> None:
+            stamp = (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)) \
+                .isoformat(timespec="seconds")
+            db.set_meta(pconn, worker_mod.PHASE_KEY,
+                        json.dumps({"event_id": peid, "phase": phase, "since": stamp}))
+
+        phase_at("prompt", 400)
+        rc, out = run(cmd_status)
+        assert "prompt" in out and "STALLED" not in out, out
+
+        phase_at("checks", 301)
+        rc, out = run(cmd_status)
+        assert "STALLED" in out and "300s" in out, out
+        assert f"事件 #{peid}" in out and "checks" in out, out
+
+        phase_at("prompt", 751)
+        rc, out = run(cmd_status)
+        assert "STALLED" in out and "750s" in out, out
+
+        # Idle: the event finished, so the phase row stays behind but the line
+        # must not. This is what keeps a stale meta value from looking like work.
+        prow = pconn.execute("SELECT attempts FROM events WHERE id=?", (peid,)).fetchone()
+        assert prow is not None
+        db.finish_event(pconn, peid, "done", "cli-selftest-phase", prow["attempts"])
+        rc, out = run(cmd_status)
+        assert not [ln for ln in out.splitlines() if ln.startswith("phase")], out
+        assert "STALLED" not in out, out
+        pconn.close()
 
         rc, out = run(cmd_approvals, all=False)
         assert rc == 0 and f"#{aid}" in out and "cmyyy/wick#1" in out, out

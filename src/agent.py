@@ -475,12 +475,36 @@ def _queue_followup(conn, text: str) -> None:
     log.info("下次跟进 %s #%s（%s）：%s", "已排" if created else "已存在", eid, when, note)
 
 
+def _set_phase(conn, event, phase: str) -> None:
+    """Record this run's phase for `status` (#52). Never raises.
+
+    The phase is a health readout, not part of the work: a meta write that fails
+    (locked DB, another build's schema) costs one warning line, never a failed
+    event. Same asymmetry as _queue_followup below.
+    """
+    try:
+        import worker
+        worker.set_phase(conn, event["id"], phase)
+    except Exception as exc:
+        log.warning("阶段没写成（%s, 事件 #%s）：%s", phase, event["id"], exc)
+
+
 def handle_event(conn, event) -> str:
     """D3 path: read-only analysis, no worktree, no file changes.
 
     The claim is threaded through to the progress write: an attempt that lost
-    its lease must not append its verdict after the winner's.
+    its lease must not append its verdict after the winner's. Phase trail is
+    claim -> prompt -> done: this path runs no checks, and a phase that never
+    happens must not look like a phase that is stuck (#52).
     """
+    _set_phase(conn, event, "claim")
+    try:
+        return _handle_event(conn, event)
+    finally:
+        _set_phase(conn, event, "done")
+
+
+def _handle_event(conn, event) -> str:
     import progress as progressmod
 
     payload = json.loads(event["payload"] or "{}")
@@ -489,6 +513,7 @@ def handle_event(conn, event) -> str:
     learned = progressmod.load(task)
     usage: dict = {}
     try:
+        _set_phase(conn, event, "prompt")
         text = run_prompt(render_issue_prompt(payload, learned), usage=usage)
     except Exception as exc:
         # Same asymmetry as the fix path: a failed round is exactly what the
@@ -522,7 +547,18 @@ def handle_issue_fix(conn, event) -> str:
 
     Raises when the run failed or the self-checks did not all pass, so a broken
     run is recorded as failed even if the agent claims otherwise.
+
+    Phase trail (#52): claim -> prompt -> checks -> approval -> done, with done
+    written in a finally so a raise still marks the run as ended.
     """
+    _set_phase(conn, event, "claim")
+    try:
+        return _handle_issue_fix(conn, event)
+    finally:
+        _set_phase(conn, event, "done")
+
+
+def _handle_issue_fix(conn, event) -> str:
     import db as dbmod
     import progress as progressmod
     import sandbox
@@ -544,6 +580,7 @@ def handle_issue_fix(conn, event) -> str:
     text = ""
     usage: dict = {}
     try:
+        _set_phase(conn, event, "prompt")
         text = run_prompt(render_fix_prompt(payload, worktree, branch,
                                             progressmod.load(task)),
                           cwd=worktree, timeout=FIX_TIMEOUT, usage=usage)
@@ -560,6 +597,7 @@ def handle_issue_fix(conn, event) -> str:
     # #56: the check list is this repo's. A run aimed at another checkout must
     # not run it -- twelve missing scripts would fail and block the approval for
     # a reason that says nothing about the change.
+    _set_phase(conn, event, "checks")
     checks = run_checks(worktree, target_is_self=(repo_dir == PROJECT_ROOT))
     changes = sandbox.diff(repo_dir, worktree)
 
@@ -609,6 +647,7 @@ def handle_issue_fix(conn, event) -> str:
     from cli import _repo_slug
     from actions import _short_title
 
+    _set_phase(conn, event, "approval")
     approval_id = dbmod.request_approval(conn, event["id"], _ACTION_LABEL, {
         "repo": payload.get("repo") or _repo_slug(repo_dir),
         "number": number,
@@ -787,17 +826,40 @@ def _selftest() -> int:
         prompts: list[str] = []
         progressmod.PROGRESS_DIR = Path(td) / "progress"
 
+        # #52: record every phase transition. The analysis path's trail is
+        # claim -> prompt -> done; "checks" must never appear, because analyze
+        # runs no checks and a phase that never happens must not look stuck.
+        import worker as worker_mod
+        trail: list[str] = []
+        real_set_phase = worker_mod.set_phase
+
+        def record_phase(conn_, event_id, phase):
+            trail.append(phase)
+            real_set_phase(conn_, event_id, phase)
+
+        worker_mod.set_phase = record_phase
+
         def fake_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
             prompts.append(prompt)
+            live = worker_mod.read_phase(conn)
+            assert live is not None and live["phase"] == "prompt", live
             return round1
 
         run_prompt = fake_run
         try:
             handle_event(conn, event)                       # round 1
+            assert trail == ["claim", "prompt", "done"], f"分析模式的阶段轨迹错了：{trail}"
+            assert "checks" not in trail, f"analyze 不该报 checks：{trail}"
+            done = worker_mod.read_phase(conn)
+            assert done is not None and done["event_id"] == event["id"] \
+                and done["phase"] == "done", done
             assert NO_PROGRESS in prompts[0], "第一轮不该有历史"
             assert "1. 复现步骤" not in prompts[0]
 
+            trail.clear()
             handle_event(conn, event)                       # round 2, same task
+            assert trail == ["claim", "prompt", "done"], f"第二轮轨迹错了：{trail}"
+            assert "checks" not in trail, f"analyze 不该报 checks：{trail}"
             assert "- 判定：需补充信息" in prompts[1], "第二轮看不到第一轮判定了什么"
             assert "1. 复现步骤" in prompts[1], "第二轮看不到第一轮的报告正文（只剩判定标签）"
             assert "等作者回复后重新判定" in prompts[1], "第二轮看不到遗留"
@@ -809,6 +871,7 @@ def _selftest() -> int:
             assert other == "" and "等作者回复后重新判定" not in idx, "别的任务的历史泄漏了"
         finally:
             run_prompt, progressmod.PROGRESS_DIR = saved_run, saved_dir
+            worker_mod.set_phase = real_set_phase
     conn.close()
 
     # ---- fix path: through handle_issue_fix itself, because that is the default
@@ -840,6 +903,22 @@ def _selftest() -> int:
         created: list = []  # what handle_issue_fix handed sandbox.create (#40 T3)
         created_repos: list = []  # the repo_dir each create was aimed at (#55)
 
+        # #52: the fix path's trail must be claim -> prompt -> checks -> approval
+        # -> done, in that order. Record every transition; deleting one call or
+        # reordering them turns this red. The live reads inside the stubs prove
+        # the phase is written BEFORE the long step it describes, not after it.
+        import worker as worker_mod
+        trail: list[str] = []
+        live_phase: dict = {"phase": None}
+        real_set_phase = worker_mod.set_phase
+
+        def record_phase(conn_, event_id, phase):
+            trail.append(phase)
+            live_phase["phase"] = phase
+            real_set_phase(conn_, event_id, phase)
+
+        worker_mod.set_phase = record_phase
+
         def fake_create(repo, event_id, issue_number, base="HEAD", *, attempt):
             created.append(issue_number)
             created_repos.append(Path(repo))
@@ -847,6 +926,7 @@ def _selftest() -> int:
 
         def fake_fix_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
             fix_prompts.append(prompt)
+            assert live_phase["phase"] == "prompt", live_phase
             return fix_text
 
         seen_target_flags: list = []  # what handle_issue_fix passed as target_is_self (#56)
@@ -854,6 +934,7 @@ def _selftest() -> int:
         def fake_checks(worktree: Path, timeout: int = CHECK_TIMEOUT, *,
                         target_is_self: bool = True):
             seen_target_flags.append(target_is_self)
+            assert live_phase["phase"] == "checks", live_phase
             if not target_is_self:
                 return {"passed": 0, "total": 0, "all_ok": True, "results": [],
                         "skipped": True,
@@ -871,6 +952,11 @@ def _selftest() -> int:
         try:
             report = handle_issue_fix(fconn, fevent)
             assert "待批准" in report, report[:200]
+            assert trail == ["claim", "prompt", "checks", "approval", "done"], \
+                f"fix 路径的阶段轨迹错了：{trail}"
+            final = worker_mod.read_phase(fconn)
+            assert final is not None and final["event_id"] == fevent["id"] \
+                and final["phase"] == "done", final
             # #69: the delivery is a short notice, not the whole report. The
             # full text must still be the approval's summary -- this is the
             # check that a "render short" change did not also drop the record.
@@ -896,7 +982,10 @@ def _selftest() -> int:
             assert seen_target_flags[-1] is True, "目标是本仓库却跳过了自检"
             assert NO_PROGRESS in fix_prompts[0], "第一轮不该有历史"
 
+            trail.clear()
             handle_issue_fix(fconn, fevent)                 # round 2, same task
+            assert trail == ["claim", "prompt", "checks", "approval", "done"], \
+                f"第二轮 fix 轨迹错了：{trail}"
             second = fix_prompts[1]
             for must in ("src/outbox.py", checks_line, "eval 用例还没补",
                          "部分修复", "标记 sent 再提交"):
@@ -912,8 +1001,12 @@ def _selftest() -> int:
 
             sandbox.diff = zero_diff
             before = fconn.execute("SELECT COUNT(*) c FROM approvals").fetchone()["c"]
+            trail.clear()
             report = handle_issue_fix(fconn, fevent)
             assert "没有改动可以提 PR" in report, report[:400]
+            # #52: no approval row means no approval phase; the run still ends.
+            assert trail == ["claim", "prompt", "checks", "done"], \
+                f"0 改动路径不该写 approval：{trail}"
             assert fconn.execute("SELECT COUNT(*) c FROM approvals").fetchone()["c"] == before, \
                 "0 改动不该写审批"
 
@@ -991,12 +1084,16 @@ def _selftest() -> int:
             txt_event = dbmod.claim_next(fconn, "w-txt")
             assert txt_event is not None
             sandbox.diff = txt_diff
+            trail.clear()
             try:
                 handle_issue_fix(fconn, txt_event)
             except RuntimeError as exc:
                 assert "闸门" in str(exc) and "docs/notes.txt" in str(exc), str(exc)[:500]
             else:
                 raise AssertionError("没加 --allow-code 却改了 docs/notes.txt，应该失败")
+            # #52: a raise still ends the run -- done is written in the finally,
+            # and the refused approval never appears.
+            assert trail == ["claim", "prompt", "checks", "done"], trail
             assert fconn.execute("SELECT COUNT(*) c FROM approvals WHERE event_id=?",
                                  (txt_event["id"],)).fetchone()["c"] == 0, \
                 "闸门命中时不该写审批"
@@ -1061,6 +1158,7 @@ def _selftest() -> int:
         finally:
             (progressmod.PROGRESS_DIR, run_prompt, run_checks,
              sandbox.create, sandbox.diff) = saved
+            worker_mod.set_phase = real_set_phase
     fconn.close()
 
     # ---- #51: cost accounting. hermes writes a real ledger; stub the subprocess,
