@@ -91,6 +91,11 @@ CREATE TABLE IF NOT EXISTS events (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     error       TEXT,
+    -- Cost accounting (#51). NULL in cost_usd means "this run had no pricing
+    -- entry", not "it was free": a model without a price must never sum to $0.00.
+    cost_usd     REAL,
+    api_calls    INTEGER,
+    total_tokens INTEGER,
     CHECK (status IN ('pending','running','done','failed'))
 );
 CREATE INDEX IF NOT EXISTS idx_events_status ON events(status);
@@ -171,6 +176,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for col in ("worker_id", "heartbeat_at", "due_at"):
         if col not in ecols:
             conn.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT")
+    # Cost accounting (#51). NULL stays NULL on old rows: an event that ran
+    # before this upgrade was not priced here, and 0 would claim it was free.
+    for col, kind in (("cost_usd", "REAL"), ("api_calls", "INTEGER"),
+                      ("total_tokens", "INTEGER")):
+        if col not in ecols:
+            conn.execute(f"ALTER TABLE events ADD COLUMN {col} {kind}")
 
     conn.commit()
 
@@ -309,6 +320,26 @@ def finish_event(conn: sqlite3.Connection, event_id: int, status: str,
         "UPDATE events SET status=?, error=?, updated_at=? "
         "WHERE id=? AND worker_id=? AND attempts=? AND status='running'",
         (status, error, now(), event_id, worker_id, attempts),
+    )
+    conn.commit()
+    return cur.rowcount == 1
+
+
+@locked
+def record_usage(conn: sqlite3.Connection, event_id: int, worker_id: str,
+                 attempts: int, *, cost_usd: float | None = None,
+                 api_calls: int | None = None,
+                 total_tokens: int | None = None) -> bool:
+    """Persist what one attempt spent. Fenced on the claim like every other write.
+
+    `cost_usd=None` means "not priced" (#51): the column stays NULL so that
+    `status` can tell an unpriced run from a genuinely free one. api_calls and
+    total_tokens are known either way and are written independently.
+    """
+    cur = conn.execute(
+        "UPDATE events SET cost_usd=?, api_calls=?, total_tokens=? "
+        "WHERE id=? AND worker_id=? AND attempts=? AND status='running'",
+        (cost_usd, api_calls, total_tokens, event_id, worker_id, attempts),
     )
     conn.commit()
     return cur.rowcount == 1
@@ -495,6 +526,25 @@ def _selftest() -> int:
     # starting up must leave it running rather than process it a second time.
     assert requeue_stale(conn) == 0, "心跳新鲜的 running 事件被当成残留回收了"
     assert conn.execute("SELECT status FROM events WHERE id=?", (ev2["id"],)).fetchone()["status"] == "running"
+
+    # #51: usage columns, written through the same claim fence as every other
+    # attempt-owned write. A foreign owner must not stamp this row's spend.
+    assert record_usage(conn, ev2["id"], "w2", ev2["attempts"],
+                        cost_usd=0.41, api_calls=2, total_tokens=500) is True
+    row = conn.execute("SELECT cost_usd, api_calls, total_tokens FROM events WHERE id=?",
+                       (ev2["id"],)).fetchone()
+    assert (row["cost_usd"], row["api_calls"], row["total_tokens"]) == (0.41, 2, 500), dict(row)
+    assert record_usage(conn, ev2["id"], "someone-else", ev2["attempts"],
+                        cost_usd=9.9) is False, "非租约持有者不该写进用量"
+    row = conn.execute("SELECT cost_usd FROM events WHERE id=?", (ev2["id"],)).fetchone()
+    assert row["cost_usd"] == 0.41, dict(row)
+    # Unpriced is NULL, not 0.0: the caller passes None for cost and still records
+    # the counters it does know.
+    assert record_usage(conn, ev2["id"], "w2", ev2["attempts"],
+                        cost_usd=None, api_calls=3, total_tokens=600) is True
+    row = conn.execute("SELECT cost_usd, api_calls, total_tokens FROM events WHERE id=?",
+                       (ev2["id"],)).fetchone()
+    assert row["cost_usd"] is None and row["api_calls"] == 3, dict(row)
 
     # A live worker renews its lease, so a long run never ages into "stale".
     stale = (datetime.now(timezone.utc)
@@ -711,10 +761,14 @@ def _selftest() -> int:
         raw.close()
         for _ in range(2):  # the second connect runs _migrate again
             c = connect(old_path)
-            assert "due_at" in {r["name"] for r in c.execute("PRAGMA table_info(events)")}
+            cols_now = {r["name"] for r in c.execute("PRAGMA table_info(events)")}
+            assert "due_at" in cols_now, cols_now
+            assert {"cost_usd", "api_calls", "total_tokens"} <= cols_now, cols_now
             legacy = c.execute("SELECT * FROM events WHERE source_id='legacy-1'").fetchone()
             assert legacy is not None, "迁移后旧事件丢了"
             assert legacy["due_at"] is None and legacy["status"] == "pending", dict(legacy)
+            # An event from before the upgrade was not priced here; NULL, not 0.
+            assert legacy["cost_usd"] is None and legacy["api_calls"] is None, dict(legacy)
             c.close()
         c = connect(old_path)
         claimed = claim_next(c, "legacy-w")

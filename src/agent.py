@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -138,35 +139,116 @@ def render_fix_prompt(payload: dict, worktree: Path, branch: str,
                    branch=branch, scope=_scope_text(payload))
 
 
+def _read_usage_file(path: Path) -> dict:
+    """Parse the `--usage-file` ledger hermes wrote. Any problem means "no data".
+
+    A missing or unreadable file must leave the caller's dict empty rather than
+    contributing zeros: "$0" is a claim about spend, and a parse failure is not
+    evidence of anything (#51).
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _usage_columns(usage: dict) -> dict:
+    """Map one usage ledger onto events' cost columns (#51).
+
+    Prefers `total_including_auxiliary` (vision/compression/title calls are billed
+    too), falling back to the main-loop keys. `cost_status == "unknown"` means the
+    model has no pricing entry: cost_usd stays None, never 0.0.
+    """
+    total = usage.get("total_including_auxiliary")
+    total = total if isinstance(total, dict) else {}
+
+    def num(key):
+        for src in (total, usage):
+            value = src.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return value
+        return None
+
+    cost = num("estimated_cost_usd")
+    if usage.get("cost_status") == "unknown":
+        cost = None
+    calls, tokens = num("api_calls"), num("total_tokens")
+    return {
+        "cost_usd": None if cost is None else float(cost),
+        "api_calls": None if calls is None else int(calls),
+        "total_tokens": None if tokens is None else int(tokens),
+    }
+
+
+def _record_usage(conn, event, usage: dict | None) -> None:
+    """Write this attempt's spend onto its event. Never raises.
+
+    Accounting is a side ledger: a missing file or a DB hiccup costs a warning,
+    not the run's outcome.
+    """
+    if not usage:
+        return
+    try:
+        import db as dbmod
+        dbmod.record_usage(conn, event["id"], event["worker_id"],
+                           event["attempts"], **_usage_columns(usage))
+    except Exception as exc:  # noqa: BLE001 - must not fail a finished run
+        log.warning("事件 %s 的用量没记上：%s", event["id"], exc)
+
+
 def run_prompt(prompt: str, cwd: str | Path | None = None,
-               timeout: int = DEFAULT_TIMEOUT) -> str:
+               timeout: int = DEFAULT_TIMEOUT,
+               usage: dict | None = None) -> str:
     """Run one Hermes prompt via `hermes -z` and return its final text.
 
     Raises RuntimeError on a non-zero exit, a timeout, or empty output: a failed
     run must be recorded as failed, never delivered as an empty success.
-    """
-    try:
-        p = subprocess.run(
-            [HERMES_BIN, "-p", HERMES_PROFILE, "-z", prompt],
-            cwd=str(cwd or PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-    except FileNotFoundError as e:
-        raise RuntimeError(f"找不到 hermes 可执行文件（{HERMES_BIN}）") from e
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"hermes 运行超时（{timeout}s）") from e
 
-    out = (p.stdout or "").strip()
-    if p.returncode != 0:
-        err = (p.stderr or "").strip().splitlines()[-3:]
-        raise RuntimeError(f"hermes 退出码 {p.returncode}: {' | '.join(err)}")
-    if not out:
-        raise RuntimeError("hermes 没有输出任何内容")
-    return out
+    `usage`, when given, is filled from the `--usage-file` ledger hermes writes
+    -- on a failed run too, because a failed run spends money. The file is read
+    in `finally` for exactly that reason; a missing or malformed file leaves the
+    dict untouched (no invented zeros) and never changes the run's outcome.
+    """
+    fd, usage_name = tempfile.mkstemp(prefix="wick-usage-", suffix=".json")
+    os.close(fd)
+    usage_path = Path(usage_name)
+    # Remove the empty probe: "file exists" must mean hermes wrote a ledger, not
+    # that this process created one.
+    usage_path.unlink(missing_ok=True)
+    try:
+        try:
+            p = subprocess.run(
+                # --usage-file must precede -z: the flag takes no positional
+                # argument, and -z's PROMPT is the value after it.
+                [HERMES_BIN, "-p", HERMES_PROFILE, "--usage-file", str(usage_path),
+                 "-z", prompt],
+                cwd=str(cwd or PROJECT_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        except FileNotFoundError as e:
+            raise RuntimeError(f"找不到 hermes 可执行文件（{HERMES_BIN}）") from e
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f"hermes 运行超时（{timeout}s）") from e
+
+        out = (p.stdout or "").strip()
+        if p.returncode != 0:
+            err = (p.stderr or "").strip().splitlines()[-3:]
+            raise RuntimeError(f"hermes 退出码 {p.returncode}: {' | '.join(err)}")
+        if not out:
+            raise RuntimeError("hermes 没有输出任何内容")
+        return out
+    finally:
+        if usage is not None:
+            usage.update(_read_usage_file(usage_path))
+        try:
+            usage_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def verdict_of(text: str, kind: str = "analyze") -> str | None:
@@ -405,14 +487,17 @@ def handle_event(conn, event) -> str:
     task = progressmod.task_id(event)
     guard = (event["id"], event["attempts"], event["worker_id"])
     learned = progressmod.load(task)
+    usage: dict = {}
     try:
-        text = run_prompt(render_issue_prompt(payload, learned))
+        text = run_prompt(render_issue_prompt(payload, learned), usage=usage)
     except Exception as exc:
         # Same asymmetry as the fix path: a failed round is exactly what the
         # next round needs to know about. No report -- there is none.
+        _record_usage(conn, event, usage)   # a failed run spends money too (#51)
         progressmod.append(task, leftover=f"上次运行失败（{exc}）",
                            conn=conn, guard=guard)
         raise
+    _record_usage(conn, event, usage)
     # An analysis leaves no diff but does leave a decision and a report. The
     # report body matters: the next round's input is "what did the last round
     # conclude and ask for", not just the verdict label.
@@ -457,12 +542,16 @@ def handle_issue_fix(conn, event) -> str:
 
     run_error: Exception | None = None
     text = ""
+    usage: dict = {}
     try:
         text = run_prompt(render_fix_prompt(payload, worktree, branch,
                                             progressmod.load(task)),
-                          cwd=worktree, timeout=FIX_TIMEOUT)
+                          cwd=worktree, timeout=FIX_TIMEOUT, usage=usage)
     except Exception as exc:  # still collect the diff before failing
         run_error = exc
+
+    # Both outcomes: a failed run spends money too (#51). Fenced and best-effort.
+    _record_usage(conn, event, usage)
 
     # The run is over, so whatever it wanted to come back to can be queued now.
     # Never raises: a scheduling hiccup must not fail a run that worked.
@@ -698,7 +787,7 @@ def _selftest() -> int:
         prompts: list[str] = []
         progressmod.PROGRESS_DIR = Path(td) / "progress"
 
-        def fake_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT):
+        def fake_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
             prompts.append(prompt)
             return round1
 
@@ -756,7 +845,7 @@ def _selftest() -> int:
             created_repos.append(Path(repo))
             return wt, f"wick/issue-{issue_number}-run-{event_id}-attempt-{attempt}"
 
-        def fake_fix_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT):
+        def fake_fix_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
             fix_prompts.append(prompt)
             return fix_text
 
@@ -973,6 +1062,86 @@ def _selftest() -> int:
             (progressmod.PROGRESS_DIR, run_prompt, run_checks,
              sandbox.create, sandbox.diff) = saved
     fconn.close()
+
+    # ---- #51: cost accounting. hermes writes a real ledger; stub the subprocess,
+    # write one to the `--usage-file` path it was handed, and drive the REAL
+    # run_prompt. Both outcomes must land in events, and a missing ledger must
+    # leave the dict empty instead of inventing zeros.
+    uconn = dbmod.connect(":memory:")
+    real_subproc = subprocess.run
+    ledger = {
+        "estimated_cost_usd": 0.25, "cost_status": "estimated",
+        "api_calls": 4, "total_tokens": 1200,
+        "total_including_auxiliary": {
+            "estimated_cost_usd": 0.27, "api_calls": 5, "total_tokens": 1500},
+    }
+    mode = {"file": True, "fail": False}
+
+    class _HermesProc:
+        def __init__(self, rc: int):
+            self.returncode = rc
+            self.stdout = "判定：可处理\n"
+            self.stderr = "boom" if rc else ""
+
+    def fake_hermes(cmd, **kw):
+        assert "--usage-file" in cmd, cmd
+        path = Path(cmd[list(cmd).index("--usage-file") + 1])
+        if mode["file"]:
+            path.write_text(json.dumps(ledger, ensure_ascii=False), encoding="utf-8")
+        return _HermesProc(1 if mode["fail"] else 0)
+
+    saved_progress = progressmod.PROGRESS_DIR
+    with tempfile.TemporaryDirectory() as utd:
+        progressmod.PROGRESS_DIR = Path(utd) / "progress"
+        subprocess.run = fake_hermes
+        try:
+            direct: dict = {}
+            assert run_prompt("hello", usage=direct) == "判定：可处理"
+            assert direct["estimated_cost_usd"] == 0.25 and direct["api_calls"] == 4, direct
+
+            # No ledger written: empty dict, and the run itself is unaffected.
+            mode["file"] = False
+            missing: dict = {}
+            assert run_prompt("hello", usage=missing) == "判定：可处理"
+            assert missing == {}, missing
+            mode["file"] = True
+
+            # done: the real analysis handler writes the columns (grand total).
+            dbmod.enqueue(uconn, "manual", "usage-done", {"title": "计量 done"})
+            ev_done = dbmod.claim_next(uconn, "w-usage")
+            assert ev_done is not None
+            handle_event(uconn, ev_done)
+            assert dbmod.finish_event(uconn, ev_done["id"], "done",
+                                      "w-usage", ev_done["attempts"])
+            row = uconn.execute("SELECT cost_usd, api_calls, total_tokens FROM events "
+                                "WHERE id=?", (ev_done["id"],)).fetchone()
+            assert (row["cost_usd"], row["api_calls"], row["total_tokens"]) == \
+                (0.27, 5, 1500), dict(row)
+
+            # failed: same columns. This ledger is unpriced (cost_status unknown),
+            # so cost_usd must stay NULL -- 0.0 would claim the run was free.
+            ledger = {"estimated_cost_usd": 0.0, "cost_status": "unknown",
+                      "api_calls": 2, "total_tokens": 800}
+            mode["fail"] = True
+            dbmod.enqueue(uconn, "manual", "usage-failed", {"title": "计量 failed"})
+            ev_fail = dbmod.claim_next(uconn, "w-usage")
+            assert ev_fail is not None
+            try:
+                handle_event(uconn, ev_fail)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("hermes 退出码非零的 run 应该抛 RuntimeError")
+            assert dbmod.finish_event(uconn, ev_fail["id"], "failed",
+                                      "w-usage", ev_fail["attempts"], "boom")
+            row = uconn.execute("SELECT cost_usd, api_calls, total_tokens FROM events "
+                                "WHERE id=?", (ev_fail["id"],)).fetchone()
+            assert row["cost_usd"] is None, f"未定价的 run 被写成了 {row['cost_usd']!r}"
+            assert (row["api_calls"], row["total_tokens"]) == (2, 800), dict(row)
+        finally:
+            subprocess.run = real_subproc
+            progressmod.PROGRESS_DIR = saved_progress
+    uconn.close()
 
     # Timer (#14): both templates carry the self-scheduling slot, and the slot
     # is parsed per the format the templates promise.
