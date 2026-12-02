@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -149,20 +150,34 @@ def _spend_line(conn) -> str:
     """`status`'s spend line: today and the last seven days (#51).
 
     Reads only finished events; an empty DB sums to 0 and renders "0", not an
-    error and not "$0.00".
+    error and not "$0.00". The day boundary comes from db.day_cutoff(), the same
+    one the worker's budget gate uses.
     """
-    midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0,
-                                                   microsecond=0)
-    today_cutoff = midnight.astimezone(timezone.utc).isoformat(timespec="seconds")
+    today_cutoff = db.day_cutoff()
     week_cutoff = ((datetime.now(timezone.utc) - timedelta(days=7))
                    .isoformat(timespec="seconds"))
-    sql = ("SELECT COUNT(cost_usd) priced, COALESCE(SUM(cost_usd), 0) cost, "
-           "COALESCE(SUM(api_calls), 0) calls, COALESCE(SUM(total_tokens), 0) tokens "
-           "FROM events WHERE status IN ('done','failed') AND updated_at >= ?")
-    today = conn.execute(sql, (today_cutoff,)).fetchone()
-    week = conn.execute(sql, (week_cutoff,)).fetchone()
+    today = db.spend_since(conn, today_cutoff)
+    week = db.spend_since(conn, week_cutoff)
     return (f"{'spend':<12} 今日 {_fmt_spend(today)} · {today['calls']} 次调用 · "
             f"{_fmt_tokens(today['tokens'])} tokens（近 7 天 {_fmt_spend(week)}）")
+
+
+def _budget_line(conn) -> str | None:
+    """`status`'s daily-cap line, or None while the cap is not reached (#51).
+
+    A budget line that always says "fine" is noise, so it appears only when a
+    worker would actually stop claiming. There is no resume command: the gate
+    clears itself at local midnight, or when the worker is restarted with a
+    larger WICK_DAILY_BUDGET. Spend and cap come from the same worker.budget_state
+    the gate uses, so the readout cannot disagree with the decision.
+    """
+    import worker
+    state = worker.budget_state(conn)
+    if not state["halted"]:
+        return None
+    return (f"{'budget':<12} halted 今日已用 ${state['spent']:.2f} / "
+            f"上限 ${state['budget']:.2f}，超支 "
+            f"${state['spent'] - state['budget']:.2f}——明天零点自动恢复")
 
 
 def cmd_status(args) -> int:
@@ -182,6 +197,9 @@ def cmd_status(args) -> int:
         parts = ", ".join(f"{r['status']}={r['c']}" for r in rows)
         print(f"{table:<12} {parts}")
     print(_spend_line(conn))
+    budget = _budget_line(conn)
+    if budget:
+        print(budget)
     conn.close()
     return 0
 
@@ -363,6 +381,8 @@ def _selftest() -> int:
     # ignore_cleanup_errors: on Windows the sqlite WAL/SHM files of a just-closed
     # connection can still be held for a moment, which made cleanup raise after
     # every assertion had already passed.
+    original_daily = os.environ.get("WICK_DAILY_BUDGET")
+    os.environ["WICK_DAILY_BUDGET"] = "1000"  # budget cases below set their own cap
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         path = Path(td) / "wick.db"
         conn = db.connect(path)
@@ -512,6 +532,35 @@ def _selftest() -> int:
         spent = spend_buf.getvalue()
         assert "$0.41 · 37 次调用 · 214k tokens（近 7 天 $0.41）" in spent, spent
 
+        # #51 step 2: the budget line shows up only while a worker would halt,
+        # and it carries the overage. At exactly the cap it must still halt
+        # (>=, not >); above the cap the line must be absent -- a budget row
+        # that always says "fine" is noise.
+        try:
+            os.environ["WICK_DAILY_BUDGET"] = "0.40"
+            halted_buf = io.StringIO()
+            with redirect_stdout(halted_buf):
+                assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
+            halted = halted_buf.getvalue()
+            assert "budget" in halted and "halted" in halted, halted
+            assert "今日已用 $0.41" in halted and "上限 $0.40" in halted, halted
+            assert "超支 $0.01" in halted and "明天零点自动恢复" in halted, halted
+
+            os.environ["WICK_DAILY_BUDGET"] = "0.41"  # exactly at the cap
+            cap_buf = io.StringIO()
+            with redirect_stdout(cap_buf):
+                assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
+            assert "halted" in cap_buf.getvalue(), cap_buf.getvalue()
+
+            os.environ["WICK_DAILY_BUDGET"] = "1.00"
+            fine_buf = io.StringIO()
+            with redirect_stdout(fine_buf):
+                assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
+            fine = fine_buf.getvalue()
+            assert "halted" not in fine and "budget" not in fine, fine
+        finally:
+            os.environ["WICK_DAILY_BUDGET"] = "1000"
+
         # #49: `status` reports the worker pulse's age and freshness. A fresh beat
         # reads alive; one older than worker.HEARTBEAT_STALE reads STALE with the
         # dead-process hint. Delete the reader or the freshness branch and this
@@ -577,8 +626,13 @@ def _selftest() -> int:
         rc, out = run(cmd_retry, id=eid + 99)
         assert rc == 1, out
 
+    if original_daily is None:
+        os.environ.pop("WICK_DAILY_BUDGET", None)
+    else:
+        os.environ["WICK_DAILY_BUDGET"] = original_daily
     print("cli.py selftest OK: 状态计数 / worker 心跳 alive 与 STALE 显示 / 待批准列表 / "
           "批准一次且只一次 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
+          "预算达到上限才显示 halted 且带超支 / "
           "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜")
     return 0
 
