@@ -88,6 +88,7 @@ def list_events(db_path, limit: int = LIMIT_DEFAULT) -> list[dict] | None:
             row["payload"] = json.loads(row["payload"] or "{}")
         except (TypeError, ValueError):
             row["payload"] = {}
+        row["created_label"] = _rel_label(row.get("created_at"))
     return rows
 
 
@@ -105,6 +106,7 @@ def list_approvals(db_path) -> list[dict] | None:
             row["detail"] = json.loads(row["detail"] or "{}")
         except (TypeError, ValueError):
             row["detail"] = {}
+        row["created_label"] = _rel_label(row.get("created_at"))
     return rows
 
 
@@ -118,9 +120,76 @@ def list_deliveries(db_path, limit: int = LIMIT_DEFAULT) -> list[dict] | None:
         )
     except Exception:
         return None
+    grouped = group_deliveries(rows)
+    for row in grouped:
+        row["created_label"] = _rel_label(row.get("created_at"))
+    return grouped
+
+
+def _rel_label(value: str | None, now: datetime | None = None) -> str:
+    """Human age for a stored UTC stamp, computed once on the server (#92).
+
+    The page must not do this arithmetic itself: its clock/timezone is a second
+    opinion that drifts from the one this process already applies. Under a
+    minute is 「刚刚」, under a day is minutes/hours, beyond that an absolute
+    local date.
+    """
+    if not value:
+        return "—"
+    text = str(value)
+    try:
+        ts = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text.replace("T", " ")[:19]
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    delta = (now - ts).total_seconds()
+    if 0 <= delta < 60:
+        return "刚刚"
+    if 60 <= delta < 3600:
+        return f"{int(delta // 60)} 分钟前"
+    if 3600 <= delta < 86400:
+        return f"{int(delta // 3600)} 小时前"
+    return ts.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def group_deliveries(rows: list[dict]) -> list[dict]:
+    """Collapse repeated (event_id, status) deliveries into one row (#92).
+
+    The table is a 50-row window, and one throttled event can occupy a dozen of
+    them with the same sentence. Grouping is deliberately dumb -- the key is
+    exactly (event_id, status), no body similarity -- and rows without an
+    event_id are never merged because there is nothing honest to group them by.
+    The newest row of a group (rows arrive id DESC) is kept whole, body
+    included, so the page can expand it.
+    """
+    groups: dict[tuple, dict] = {}
+    out: list[dict] = []
     for row in rows:
-        row["body"] = (row.get("body") or "")[:BODY_SUMMARY_CHARS]
-    return rows
+        event_id = row.get("event_id")
+        key = (event_id, row.get("status")) if event_id is not None else None
+        item = groups.get(key) if key is not None else None
+        if item is not None:
+            item["count"] += 1
+            item["ids"].append(row.get("id"))
+            continue
+        item = dict(row)
+        item["count"] = 1
+        item["merged"] = False
+        item["event_ids"] = [event_id] if event_id is not None else []
+        item["ids"] = [row.get("id")]
+        if key is not None:
+            groups[key] = item
+        out.append(item)
+    for item in out:
+        if item["count"] > 1:
+            item["merged"] = True
+            item["note"] = (f"同事件同状态合并 {item['count']} 条，"
+                            f"最近一条 #{item['ids'][0]}")
+        else:
+            item["body"] = (item.get("body") or "")[:BODY_SUMMARY_CHARS]
+    return out
 
 
 def _phase(conn) -> dict | None:
@@ -505,6 +574,29 @@ def _selftest() -> int:
             # 批准按钮必须带那个非简单头，否则会被自己的 403 挡掉
             assert '"X-Wick-Panel": "1"' in html, "页面的批准请求要带 X-Wick-Panel"
 
+            # ---- #92 页面高度预算：默认 8 + 5 行，展开默认值会让页面重新变 4 屏 ----
+            import re
+            ev_default = re.search(r"var DEFAULT_EVENTS = (\d+);", html)
+            dl_default = re.search(r"var DEFAULT_DELIVERIES = (\d+);", html)
+            assert ev_default and dl_default, "面板缺默认行数常量"
+            ev_default, dl_default = int(ev_default.group(1)), int(dl_default.group(1))
+            assert "显示全部 (" in html, "折叠后必须有「显示全部 (N)」按钮"
+            # 真实高度要浏览器排版；这里按「固定块 + 行数 × 单行高」做预算。
+            # 50 + 50 行的实测基线是 3386px，减去 100 × 26px 得固定块约 786px。
+            PANEL_FIXED_PX, PANEL_ROW_PX = 800, 26
+            height_budget = PANEL_FIXED_PX + PANEL_ROW_PX * (ev_default + dl_default)
+            assert height_budget < 1500, f"默认页面高度预算 {height_budget}px 超过 1500px"
+            assert (ev_default, dl_default) == (8, 5), (ev_default, dl_default)
+
+            # ---- 相对时间：服务端算，超过 24 小时回绝对日期 ----
+            fixed_now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
+            assert _rel_label((fixed_now - timedelta(seconds=20)).isoformat(), fixed_now) == "刚刚"
+            assert _rel_label((fixed_now - timedelta(minutes=3)).isoformat(), fixed_now) == "3 分钟前"
+            assert _rel_label((fixed_now - timedelta(hours=1)).isoformat(), fixed_now) == "1 小时前"
+            old_label = _rel_label((fixed_now - timedelta(hours=25)).isoformat(), fixed_now)
+            assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", old_label), old_label
+            assert _rel_label(None, fixed_now) == "—"
+
             events = get(base, "/events")
             assert [e["source_type"] for e in events] == ["followup", "github_issue", "github_issue"], events
             fu = events[0]
@@ -519,8 +611,46 @@ def _selftest() -> int:
             assert approvals[0]["detail"]["repo"] == "cmyyy/wick", approvals[0]
 
             deliveries = get(base, "/deliveries")
-            assert len(deliveries) == 3 and deliveries[0]["body"] == "第二次", deliveries
+            # ev_dup 的两条 sent 同事件同状态现在并成一行，保留最新一条（「第二次」）
+            assert len(deliveries) == 2, deliveries
+            assert deliveries[0]["body"] == "第二次", deliveries[0]
+            assert deliveries[0]["count"] == 2 and deliveries[0]["merged"] is True, deliveries[0]
+            assert deliveries[0]["event_id"] == ev_dup, deliveries[0]
+            assert deliveries[0]["event_ids"] == [ev_dup], deliveries[0]
+            assert deliveries[0]["ids"] == [3, 2], deliveries[0]
+            assert deliveries[1]["event_id"] == ev_ok and deliveries[1]["count"] == 1, deliveries[1]
+            assert deliveries[1]["merged"] is False, deliveries[1]
             assert {d["status"] for d in deliveries} == {"sent"}, deliveries
+            assert all(d.get("created_label") for d in deliveries), deliveries
+            assert isinstance(events[0].get("created_label"), str) and events[0]["created_label"], events[0]
+
+            # ---- 分组：只按 (event_id, status)，无 event_id 的行不合并 ----
+            many = []
+            for i in range(18):
+                many.append({"id": 100 + (18 - i), "event_id": 7, "channel": "feishu",
+                             "status": "throttled", "attempts": 3,
+                             "body": f"第 {18 - i} 次", "created_at": "2026-12-03T01:00:00+00:00"})
+            many.append({"id": 99, "event_id": 7, "channel": "feishu", "status": "sent",
+                         "attempts": 1, "body": "成功", "created_at": "2026-12-03T00:00:00+00:00"})
+            many.append({"id": 98, "event_id": 8, "channel": "feishu", "status": "throttled",
+                         "attempts": 1, "body": "单条", "created_at": "2026-12-02T23:00:00+00:00"})
+            grouped = group_deliveries(many)
+            assert [g["count"] for g in grouped] == [18, 1, 1], [g["count"] for g in grouped]
+            assert grouped[0]["merged"] is True and grouped[0]["status"] == "throttled", grouped[0]
+            assert grouped[0]["body"] == "第 18 次", grouped[0]        # 最新一条（id 最大）的 body
+            assert len(grouped[0]["ids"]) == 18 and grouped[0]["ids"][0] == 118, grouped[0]
+            assert "18" in grouped[0]["note"], grouped[0]
+            assert grouped[1]["merged"] is False, grouped[1]           # 同事件不同状态不合并
+            assert grouped[2]["count"] == 1 and grouped[2]["event_id"] == 8, grouped[2]
+            # 同状态但 event_id 为空：不合并（没有可依赖的事件身份）
+            orphans = group_deliveries([
+                {"id": 2, "event_id": None, "channel": "feishu", "status": "failed",
+                 "attempts": 1, "body": "a", "created_at": "2026-12-03T01:00:00+00:00"},
+                {"id": 1, "event_id": None, "channel": "feishu", "status": "failed",
+                 "attempts": 1, "body": "b", "created_at": "2026-12-03T00:00:00+00:00"},
+            ])
+            assert [g["count"] for g in orphans] == [1, 1], orphans
+            assert all(g["merged"] is False for g in orphans), orphans
 
             stats = get(base, "/stats")
             assert stats["events_total"] == 3 and stats["events_failed"] == 0, stats
@@ -760,7 +890,8 @@ def _selftest() -> int:
           "executed_at 仍 NULL / 空文件批准不建表不开 WAL / 带 body 的 POST 不打乱 keep-alive / "
           "重复处理率 0 不是 NaN / 假死回收未接入 / 缺库缺表返 null、空库返 [] / 定时器事件带标题与 due_at / "
           "phase 只在运行中显示且超阈值标 STALLED / spend 四态 0 $? $0.05 $0.05+ / "
-          "budget 只在 halted 时出现且保留 ¥15 原文 / 关得掉")
+          "budget 只在 halted 时出现且保留 ¥15 原文 / 默认 8+5 行折叠且高度预算 < 1500px / "
+          "同 event_id 同状态投递合并并保留最新 body / 相对时间超过 24 小时回绝对日期 / 关得掉")
     return 0
 
 
