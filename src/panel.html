@@ -39,6 +39,10 @@
   .tag.failed { background: #ffe0e0; color: #a02b2b; }
   .tag.running, .tag.throttled { background: #fff2d1; color: #8a5a00; }
   .empty { color: #8a9099; padding: 6px 0; }
+  .live { font-family: ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace; font-size: 12px; }
+  .live .line { padding: 2px 0; overflow-wrap: anywhere; }
+  .live .k { display: inline-block; width: 84px; color: #8a9099; }
+  .live .stalled { color: #d4380d; font-weight: 600; }
   button { font: inherit; font-size: 12px; padding: 2px 10px; border-radius: 4px; border: 1px solid #d5d8de; background: #fff; cursor: pointer; }
   button.primary { background: #2f6feb; border-color: #2f6feb; color: #fff; }
   button + button { margin-left: 6px; }
@@ -55,6 +59,11 @@
 <section class="card">
   <h2>健康度</h2>
   <div class="stats" id="health"></div>
+</section>
+
+<section class="card">
+  <h2>运行状态</h2>
+  <div class="live" id="live"></div>
 </section>
 
 <section class="card">
@@ -126,6 +135,44 @@
       cell.appendChild(el("div", c[1], "value"));
       cell.appendChild(el("div", c[2], "hint"));
       box.appendChild(cell);
+    });
+  }
+
+  function renderLive(stats) {
+    var host = $("live");
+    host.textContent = "";
+    if (!stats || stats.events_total == null) { host.appendChild(emptyBox()); return; }
+    var lines = [];
+    // 空闲时不显示 phase：后端已经用「事件还在跑」把没写过 / 读不懂 / 已结束
+    // 三种情况都折成 null，这里不再猜。
+    var p = stats.phase;
+    if (p) {
+      lines.push(["phase",
+        "事件 #" + p.event_id + " · " + p.phase + " · " + p.age,
+        p.stalled ? "  STALLED——超过 " + p.limit_seconds + "s 阈值" : ""]);
+    }
+    var s = stats.spend;
+    if (s) {
+      lines.push(["spend", "今日 " + s.today + " · " + s.calls + " 次调用 · " +
+        s.tokens_text + " tokens（近 7 天 " + s.week + "）", ""]);
+    }
+    // 一条永远说「未超」的预算行是噪音：后端只在 halted 或配置坏掉时给它。
+    var b = stats.budget;
+    if (b) {
+      if (b.error) {
+        lines.push(["budget", "配置错误：" + b.error, ""]);
+      } else {
+        var cap = b.cap + " 上限" + (b.approx_usd ? "（≈" + b.approx_usd + "）" : "");
+        lines.push(["budget", "halted —— 今日 $" + b.spent.toFixed(2) + " / " + cap +
+          "，超支 $" + b.over.toFixed(2) + "；明天 00:00 自动恢复", ""]);
+      }
+    }
+    lines.forEach(function (l) {
+      var row = el("div", null, "line");
+      row.appendChild(el("span", l[0], "k"));
+      row.appendChild(el("span", l[1]));
+      if (l[2]) row.appendChild(el("span", l[2], "stalled"));
+      host.appendChild(row);
     });
   }
 
@@ -240,6 +287,7 @@
         var events = res[0], approvals = res[1];
         var deliveries = res[2], stats = res[3];
         renderHealth(stats);
+        renderLive(stats);
         renderApprovals(approvals, busy);
         renderEvents(events);
         renderDeliveries(deliveries);

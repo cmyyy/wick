@@ -23,15 +23,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).parent))
+import cli  # noqa: E402
 import db  # noqa: E402
+import worker  # noqa: E402
 
 PANEL = Path(__file__).with_name("panel.html")
 DEFAULT_PORT = 9119
@@ -119,6 +123,80 @@ def list_deliveries(db_path, limit: int = LIMIT_DEFAULT) -> list[dict] | None:
     return rows
 
 
+def _phase(conn) -> dict | None:
+    """The running event's current phase, or None when there is nothing to say (#82).
+
+    read_phase() covers "never written" and "unreadable". Its meta row is not
+    cleared when a run ends, so the events lookup is what makes an idle worker
+    silent instead of showing yesterday's phase forever. Thresholds come from
+    worker.phase_timeout(), never a local copy.
+    """
+    phase = worker.read_phase(conn)
+    if phase is None:
+        return None
+    row = conn.execute("SELECT status FROM events WHERE id=?",
+                       (phase["event_id"],)).fetchone()
+    if row is None or row["status"] != "running":
+        return None
+    age = max(0.0, (datetime.now(timezone.utc) - phase["since"]).total_seconds())
+    limit = worker.phase_timeout(phase["phase"])
+    return {
+        "event_id": phase["event_id"],
+        "phase": phase["phase"],
+        "age_seconds": round(age, 1),
+        "age": cli._fmt_beat_age(age),
+        "limit_seconds": limit,
+        "stalled": age > limit,
+    }
+
+
+def _spend(conn) -> dict:
+    """Today and the last seven days, four states included (#82).
+
+    The amount text comes from cli._fmt_spend(), the one place that knows
+    "never ran" (0), "ran unpriced" ($?), "fully priced" ($x.xx) and "partly
+    priced" ($x.xx+) apart. server.py formats none of that itself.
+    """
+    today = db.spend_since(conn, db.day_cutoff())
+    week_cutoff = ((datetime.now(timezone.utc) - timedelta(days=7))
+                   .isoformat(timespec="seconds"))
+    week = db.spend_since(conn, week_cutoff)
+    return {
+        "today": cli._fmt_spend(today),
+        "week": cli._fmt_spend(week),
+        "cost": round(float(today["cost"] or 0), 6),
+        "calls": int(today["calls"] or 0),
+        "tokens": int(today["tokens"] or 0),
+        "tokens_text": cli._fmt_tokens(today["tokens"]),
+    }
+
+
+def _budget(conn) -> dict | None:
+    """The daily cap only once it is actually halted (#82).
+
+    An always-green budget row is noise, so the panel gets nothing until the
+    cap is reached (or the configured currency cannot be parsed). The cap keeps
+    the operator's original currency (cli._fmt_cap), with the dollar
+    translation only as an aside.
+    """
+    try:
+        state = worker.budget_state(conn)
+    except worker.BudgetConfigError as exc:
+        return {"halted": False, "error": str(exc)}
+    if not state["halted"]:
+        return None
+    return {
+        "halted": True,
+        "currency": state["currency"],
+        "amount": state["amount"],
+        "cap": cli._fmt_cap(state["amount"], state["currency"]),
+        "approx_usd": (cli._fmt_approx_usd(state["budget"])
+                       if state["currency"] != "USD" else None),
+        "spent": round(state["spent"], 2),
+        "over": round(state["spent"] - state["budget"], 2),
+    }
+
+
 def health(db_path) -> dict:
     """Health numbers, computed from the tables (no cached counters).
 
@@ -127,6 +205,11 @@ def health(db_path) -> dict:
     and is deliberately not the numerator. stale_requeued is None when
     meta['stats:stale_requeued'] has no writer yet (issue #20), so the page can
     say 「未接入」 instead of showing a fake 0.
+
+    phase/spend/budget (#82) are the three observability readouts that used to
+    live only in `cli.py status`. phase and budget are None when there is
+    nothing worth showing (idle worker / cap not reached); spend is always a
+    four-state amount.
     """
     try:
         conn = _ro(db_path)
@@ -147,6 +230,9 @@ def health(db_path) -> dict:
             (today,),
         ).fetchone()
         stale_raw = db.get_meta(conn, STALE_KEY)
+        phase = _phase(conn)
+        spend = _spend(conn)
+        budget = _budget(conn)
     except Exception:
         return {}
     finally:
@@ -165,6 +251,9 @@ def health(db_path) -> dict:
         "duplicate_rate": round(dup / sent, 4) if sent else 0,
         "stale_requeued": stale,
         "deliveries_today": int(row["deliveries_today"] or 0),
+        "phase": phase,
+        "spend": spend,
+        "budget": budget,
     }
 
 
@@ -332,6 +421,11 @@ def _selftest() -> int:
     import urllib.error
     import urllib.request
 
+    # budget_state reads the environment on every call; pin it so a developer's
+    # real cap cannot make the panel's "no budget line" assertion flaky.
+    original_budget_env = os.environ.get("WICK_DAILY_BUDGET")
+    os.environ["WICK_DAILY_BUDGET"] = "1000"
+
     def get(base: str, path: str) -> Any:
         with urllib.request.urlopen(base + path, timeout=10) as resp:
             assert resp.status == 200, (path, resp.status)
@@ -374,6 +468,7 @@ def _selftest() -> int:
         conn = db.connect(path)
         ev_ok, _ = db.enqueue(conn, "github_issue", "cmyyy/wick#5", {"title": "面板"})
         ev_dup, _ = db.enqueue(conn, "github_issue", "cmyyy/wick#6", {"title": "重复通知"})
+        assert ev_ok is not None and ev_dup is not None
         db.add_delivery(conn, ev_ok, "一件事，通知一次")
         conn.execute("UPDATE deliveries SET status='sent' WHERE event_id=?", (ev_ok,))
         db.add_delivery(conn, ev_dup, "第一次")
@@ -402,7 +497,7 @@ def _selftest() -> int:
         try:
             # 五个 GET
             html = get(base, "/")
-            for block in ("事件流", "待批准", "投递记录", "健康度"):
+            for block in ("事件流", "待批准", "投递记录", "健康度", "运行状态"):
                 assert block in html, f"页面缺「{block}」块"
             # 空态判字段、假死回收说「未接入」——两次踩过的坑就守在这两行文本上。
             assert "events_total == null" in html, "空态要判字段，不能判 {} 真假"
@@ -434,12 +529,45 @@ def _selftest() -> int:
             assert stats["duplicate_rate"] == 0.5, stats            # 1/2，不是 NaN
             assert stats["deliveries_today"] == 3, stats
             assert stats["stale_requeued"] is None, stats           # 没写者 = 未接入，不是 0
+            # 空库/空闲：没有 phase 就不编一行，spend 的金额是四态里的 "0"。
+            assert stats["phase"] is None, stats
+            assert stats["spend"]["today"] == "0", stats
+            assert stats["spend"]["cost"] == 0 and stats["spend"]["calls"] == 0, stats
+            assert stats["spend"]["tokens"] == 0 and stats["spend"]["week"] == "0", stats
+            assert stats["budget"] is None, stats                   # 未超 = 不出现
 
             # 写者上线后（issue #20）就显示真数字
             conn = db.connect(path)
             db.set_meta(conn, STALE_KEY, "3")
             conn.close()
             assert get(base, "/stats")["stale_requeued"] == 3, "meta 有值时应显示数字"
+
+            # ---- phase：运行中的事件才显示，年龄从 since 现算，超阈值标 STALLED ----
+            conn = db.connect(path)
+            worker.set_phase(conn, ev_ok, "checks")
+            conn.close()
+            ph = get(base, "/stats")["phase"]
+            assert ph is not None and ph["event_id"] == ev_ok, ph
+            assert ph["phase"] == "checks" and ph["limit_seconds"] == 300, ph
+            assert 0 <= ph["age_seconds"] < 60 and ph["stalled"] is False, ph
+            # 同一事件放一个超龄的 claim 阶段（阈值 60s）→ STALLED
+            conn = db.connect(path)
+            old = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat(timespec="seconds")
+            db.set_meta(conn, worker.PHASE_KEY, json.dumps(
+                {"event_id": ev_ok, "phase": "claim", "since": old}))
+            conn.close()
+            ph = get(base, "/stats")["phase"]
+            assert ph["phase"] == "claim" and ph["age_seconds"] >= 100, ph
+            assert ph["stalled"] is True and ph["limit_seconds"] == 60, ph
+            # 事件不在跑（pending）或根本不存在：静默，不是显示上一个阶段
+            conn = db.connect(path)
+            worker.set_phase(conn, ev_dup, "prompt")
+            conn.close()
+            assert get(base, "/stats")["phase"] is None, "pending 事件不该显示 phase"
+            conn = db.connect(path)
+            worker.set_phase(conn, 999999, "prompt")
+            conn.close()
+            assert get(base, "/stats")["phase"] is None, "不存在的事件不该显示 phase"
 
             # ---- 批准闸门：跨站来源必须被拒，且库里那行不能动 ----
             # reviewer 的原样复现：带恶意 Origin + cross-site 的 POST
@@ -510,6 +638,73 @@ def _selftest() -> int:
             assert none_sent["duplicate_rate"] == 0, none_sent
             assert "NaN" not in json.dumps(none_sent), none_sent
 
+            # ---- spend：四态全部由 cli._fmt_spend 产出，server 不自己拼金额 ----
+            spend_path = Path(td) / "spend.db"
+            db.connect(spend_path).close()
+            server.db_path = spend_path
+            states = set()
+            plain = get(base, "/stats")
+            states.add(plain["spend"]["today"])
+            assert plain["spend"]["today"] == "0", plain            # 没跑过
+            assert plain["spend"]["cost"] == 0, plain
+            assert plain["phase"] is None and plain["budget"] is None, plain
+
+            conn = db.connect(spend_path)
+            e_unpriced, _ = db.enqueue(conn, "manual", "spend-unpriced", {"title": "未定价"})
+            assert e_unpriced is not None
+            conn.execute("UPDATE events SET status='done', updated_at=?, api_calls=1, "
+                         "total_tokens=100 WHERE id=?", (db.now(), e_unpriced))
+            conn.commit()
+            conn.close()
+            unpriced = get(base, "/stats")["spend"]
+            states.add(unpriced["today"])
+            assert unpriced["today"] == "$?", unpriced             # 跑过但没定价
+            assert unpriced["calls"] == 1 and unpriced["tokens"] == 100, unpriced
+            assert unpriced["tokens_text"] == "100", unpriced
+
+            conn = db.connect(spend_path)
+            conn.execute("UPDATE events SET cost_usd=0.05 WHERE id=?", (e_unpriced,))
+            conn.commit()
+            conn.close()
+            priced = get(base, "/stats")["spend"]
+            states.add(priced["today"])
+            assert priced["today"] == "$0.05", priced              # 全定价
+
+            conn = db.connect(spend_path)
+            e_extra, _ = db.enqueue(conn, "manual", "spend-extra", {"title": "部分定价"})
+            assert e_extra is not None
+            conn.execute("UPDATE events SET status='done', updated_at=?, api_calls=2, "
+                         "total_tokens=500 WHERE id=?", (db.now(), e_extra))
+            conn.commit()
+            conn.close()
+            partial = get(base, "/stats")["spend"]
+            states.add(partial["today"])
+            assert partial["today"] == "$0.05+", partial           # 部分定价
+            assert partial["week"] == "$0.05+", partial
+            assert partial["calls"] == 3 and partial["tokens"] == 600, partial
+            assert partial["tokens_text"] == "600", partial
+            assert states == {"0", "$?", "$0.05", "$0.05+"}, states
+
+            # ---- budget：未 halted 不出现；halted 时保留用户写的币种 ----
+            assert get(base, "/stats")["budget"] is None, "未超时不该有预算行"
+            conn = db.connect(spend_path)
+            conn.execute("UPDATE events SET cost_usd=3.00 WHERE id=?", (e_unpriced,))
+            conn.commit()
+            conn.close()
+            prev_budget = os.environ.get("WICK_DAILY_BUDGET")
+            os.environ["WICK_DAILY_BUDGET"] = "¥15"
+            try:
+                halted = get(base, "/stats")["budget"]
+            finally:
+                if prev_budget is None:
+                    os.environ.pop("WICK_DAILY_BUDGET", None)
+                else:
+                    os.environ["WICK_DAILY_BUDGET"] = prev_budget
+            assert halted is not None and halted["halted"] is True, halted
+            assert halted["cap"] == "¥15", halted                  # 用户原文，不是换算值
+            assert halted["approx_usd"] == "$2.11", halted         # 15 / 7.1 ≈ 2.11
+            assert halted["spent"] == 3.0 and halted["over"] > 0, halted
+
             # 库不存在 / 表缺失：三块列表是 null（读不到），不是 []（队列确实是空的）
             server.db_path = Path(td) / "absent.db"
             assert get(base, "/events") is None, "缺库应是 null，不是 []"
@@ -538,6 +733,11 @@ def _selftest() -> int:
             server.db_path = empty
             assert get(base, "/events") == [] and get(base, "/deliveries") == [], "空库应是 [] 不是 null"
             assert get(base, "/approvals") == [], "没有待批准应是 [] 不是 null"
+            empty_stats = get(base, "/stats")
+            assert empty_stats["phase"] is None, empty_stats
+            assert empty_stats["spend"]["today"] == "0", empty_stats
+            assert empty_stats["spend"]["cost"] == 0, empty_stats
+            assert empty_stats["budget"] is None, empty_stats
 
             # 未知路径
             try:
@@ -551,9 +751,16 @@ def _selftest() -> int:
             thread.join(timeout=10)
             assert not thread.is_alive(), "服务没关掉"
 
+    if original_budget_env is None:
+        os.environ.pop("WICK_DAILY_BUDGET", None)
+    else:
+        os.environ["WICK_DAILY_BUDGET"] = original_budget_env
+
     print("server.py selftest OK: 五个 GET 真库读数 / 跨站 POST 403 且库不变 / 批准只改 status 且 "
           "executed_at 仍 NULL / 空文件批准不建表不开 WAL / 带 body 的 POST 不打乱 keep-alive / "
-          "重复处理率 0 不是 NaN / 假死回收未接入 / 缺库缺表返 null、空库返 [] / 定时器事件带标题与 due_at / 关得掉")
+          "重复处理率 0 不是 NaN / 假死回收未接入 / 缺库缺表返 null、空库返 [] / 定时器事件带标题与 due_at / "
+          "phase 只在运行中显示且超阈值标 STALLED / spend 四态 0 $? $0.05 $0.05+ / "
+          "budget 只在 halted 时出现且保留 ¥15 原文 / 关得掉")
     return 0
 
 
