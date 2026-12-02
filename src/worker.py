@@ -882,6 +882,17 @@ def _selftest() -> int:
     original_settle = HANDLER_SETTLE
     original_daily = os.environ.get("WICK_DAILY_BUDGET")
     original_announced = _budget_announced
+    # #89: every stub handler below returns "[test] ...", and run_once/serve both
+    # turn that into a delivery row. outbox.send is the last step of the selftest's
+    # own path too, so on a dev box with FEISHU_HOME_CHANNEL set every --checks run
+    # posted those test strings to a real Feishu chat. One no-op send command at
+    # this outermost level covers all eight sites that produce deliveries; removing
+    # the platform target as well is a second belt for any path that reads it
+    # directly instead of going through WICK_SEND_CMD.
+    saved_send_cmd = os.environ.get("WICK_SEND_CMD")
+    saved_home_channel = os.environ.get("FEISHU_HOME_CHANNEL")
+    os.environ["WICK_SEND_CMD"] = f'"{sys.executable}" -c "pass"'
+    os.environ.pop("FEISHU_HOME_CHANNEL", None)
     os.environ["WICK_DAILY_BUDGET"] = "1000"   # budget cases below set their own cap
     _budget_announced = None
     handle = lambda conn, ev: f"[test] 处理了 {ev['source_id']}"
@@ -1688,6 +1699,14 @@ def _selftest() -> int:
             os.environ.pop("WICK_DAILY_BUDGET", None)
         else:
             os.environ["WICK_DAILY_BUDGET"] = original_daily
+        if saved_send_cmd is None:
+            os.environ.pop("WICK_SEND_CMD", None)
+        else:
+            os.environ["WICK_SEND_CMD"] = saved_send_cmd
+        if saved_home_channel is None:
+            os.environ.pop("FEISHU_HOME_CHANNEL", None)
+        else:
+            os.environ["FEISHU_HOME_CHANNEL"] = saved_home_channel
         _budget_announced = original_announced
 
 
