@@ -162,22 +162,55 @@ def _spend_line(conn) -> str:
             f"{_fmt_tokens(today['tokens'])} tokens（近 7 天 {_fmt_spend(week)}）")
 
 
-def _budget_line(conn) -> str | None:
-    """`status`'s daily-cap line, or None while the cap is not reached (#51).
+_MONEY_SYMBOL = {"USD": "$", "CNY": "¥", "EUR": "€", "GBP": "£",
+                "JPY": "¥", "HKD": "HK$"}
 
-    A budget line that always says "fine" is noise, so it appears only when a
-    worker would actually stop claiming. There is no resume command: the gate
-    clears itself at local midnight, or when the worker is restarted with a
-    larger WICK_DAILY_BUDGET. Spend and cap come from the same worker.budget_state
-    the gate uses, so the readout cannot disagree with the decision.
+
+def _fmt_cap(amount: float, currency: str) -> str:
+    """The cap as the operator wrote it: $2.00, ¥15, €20, 200 JPY.
+
+    USD keeps two decimals (it is the ledger's unit); other currencies trim the
+    trailing zeros so a written "¥15" reads back as ¥15, not ¥15.00.
+    """
+    if currency == "USD":
+        return f"${amount:.2f}"
+    text = f"{amount:.2f}".rstrip("0").rstrip(".")
+    symbol = _MONEY_SYMBOL.get(currency)
+    return f"{symbol}{text}" if symbol else f"{text} {currency}"
+
+
+def _fmt_approx_usd(usd: float) -> str:
+    """Dollar translation for a foreign cap, marked ≈ by the caller.
+
+    Two decimals match the documented line, but a cap below a cent would read
+    "$0.00"; keep enough digits there so the number still says something.
+    """
+    return f"${usd:.2f}" if usd >= 0.01 else f"${usd:.4f}"
+
+
+def _budget_line(conn) -> str:
+    """`status`'s daily-cap line, always shown (#51 step 2, #75).
+
+    The ledger is USD, so the dollar numbers are the measured values. A cap
+    written in another currency is translated for the reader only: the ≈ marks
+    it as a conversion, never a replacement for the measured spend. A cap in an
+    unknown currency is reported here instead of crashing the status command;
+    the worker itself refuses to start (worker.daily_budget).
     """
     import worker
-    state = worker.budget_state(conn)
-    if not state["halted"]:
-        return None
-    return (f"{'budget':<12} halted 今日已用 ${state['spent']:.2f} / "
-            f"上限 ${state['budget']:.2f}，超支 "
-            f"${state['spent'] - state['budget']:.2f}——明天零点自动恢复")
+    try:
+        state = worker.budget_state(conn)
+    except worker.BudgetConfigError as exc:
+        return f"{'budget':<12} 配置错误：{exc}"
+    cap = _fmt_cap(state["amount"], state["currency"]) + " 上限"
+    if state["currency"] != "USD":
+        cap += f"（≈{_fmt_approx_usd(state['budget'])}）"
+    if state["halted"]:
+        return (f"{'budget':<12} halted —— 今日 ${state['spent']:.2f} / "
+                f"{cap}，超支 ${state['spent'] - state['budget']:.2f}；"
+                f"明天 00:00 自动恢复")
+    return (f"{'budget':<12} 今日 ${state['spent']:.2f} / "
+            f"{cap}· 未超")
 
 
 def cmd_status(args) -> int:
@@ -511,9 +544,11 @@ def _selftest() -> int:
         assert "queued=1" in out, out
         # #51: the finished event above has no priced cost (cost_usd NULL, as an
         # unknown-priced model leaves it). That must read "0", never "$0.00" --
-        # unpriced is not free.
-        assert "spend" in out and "今日 0" in out, out
-        assert "$0.00" not in out, out
+        # unpriced is not free. Check the spend line itself: the always-on budget
+        # line legitimately prints the measured $0.00 spent today.
+        spend_out = next(ln for ln in out.splitlines() if ln.startswith("spend"))
+        assert "今日 0" in spend_out, out
+        assert "$0.00" not in spend_out, out
 
         # #51: a priced run renders the documented one-liner. Drive the real
         # columns through record_usage, then read them back via `status`.
@@ -532,10 +567,12 @@ def _selftest() -> int:
         spent = spend_buf.getvalue()
         assert "$0.41 · 37 次调用 · 214k tokens（近 7 天 $0.41）" in spent, spent
 
-        # #51 step 2: the budget line shows up only while a worker would halt,
-        # and it carries the overage. At exactly the cap it must still halt
-        # (>=, not >); above the cap the line must be absent -- a budget row
-        # that always says "fine" is noise.
+        # #51 step 2 / #75: the budget line is always shown now, in both the
+        # measured USD and (when the cap was written in another currency) its
+        # ≈ conversion. At exactly the cap it must still halt (>=, not >). The
+        # ≈ is mandatory: a conversion is a translation, not the measured spend.
+        saved_fx = os.environ.get("WICK_FX")
+        os.environ.pop("WICK_FX", None)
         try:
             os.environ["WICK_DAILY_BUDGET"] = "0.40"
             halted_buf = io.StringIO()
@@ -543,8 +580,7 @@ def _selftest() -> int:
                 assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
             halted = halted_buf.getvalue()
             assert "budget" in halted and "halted" in halted, halted
-            assert "今日已用 $0.41" in halted and "上限 $0.40" in halted, halted
-            assert "超支 $0.01" in halted and "明天零点自动恢复" in halted, halted
+            assert "今日 $0.41 / $0.40 上限，超支 $0.01；明天 00:00 自动恢复" in halted, halted
 
             os.environ["WICK_DAILY_BUDGET"] = "0.41"  # exactly at the cap
             cap_buf = io.StringIO()
@@ -557,8 +593,33 @@ def _selftest() -> int:
             with redirect_stdout(fine_buf):
                 assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
             fine = fine_buf.getvalue()
-            assert "halted" not in fine and "budget" not in fine, fine
+            assert "budget" in fine and "未超" in fine, fine
+            assert "halted" not in fine, fine
+            assert "≈" not in fine, fine  # USD needs no translation
+
+            # ¥15 at the default rate is ≈$2.11, so $0.41 is under the cap. The
+            # line must keep the written currency prominent and mark the dollar
+            # figure with ≈. Comparing 15 as dollars would make this line read
+            # "未超" with a nonsensical cap and the default-rate case below red.
+            os.environ["WICK_DAILY_BUDGET"] = "¥15"
+            cny_buf = io.StringIO()
+            with redirect_stdout(cny_buf):
+                assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
+            cny = cny_buf.getvalue()
+            assert "¥15 上限（≈$2.11）· 未超" in cny, cny
+
+            # An unknown currency is a config error, not a crash and not $15.
+            os.environ["WICK_DAILY_BUDGET"] = "15 KRW"
+            bad_buf = io.StringIO()
+            with redirect_stdout(bad_buf):
+                assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
+            bad = bad_buf.getvalue()
+            assert "配置错误" in bad and "KRW" in bad, bad
         finally:
+            if saved_fx is None:
+                os.environ.pop("WICK_FX", None)
+            else:
+                os.environ["WICK_FX"] = saved_fx
             os.environ["WICK_DAILY_BUDGET"] = "1000"
 
         # #49: `status` reports the worker pulse's age and freshness. A fresh beat
@@ -603,10 +664,12 @@ def _selftest() -> int:
             assert rc == 0, "args.db=None 应该回退到 db.DEFAULT_DB，不是崩"
             assert (Path(td) / "fallback.db").exists(), "回退后的库文件没被创建"
             # #51: an empty DB must still render spend, and "nothing spent" is
-            # "0", not "$0.00" (no pricing data is not the same as free).
+            # "0", not "$0.00" (no pricing data is not the same as free). The
+            # always-on budget line may legitimately show the measured $0.00.
             empty_out = empty_buf.getvalue()
-            assert "spend" in empty_out and "今日 0" in empty_out, empty_out
-            assert "$0.00" not in empty_out, empty_out
+            empty_spend = next(ln for ln in empty_out.splitlines() if ln.startswith("spend"))
+            assert "今日 0" in empty_spend, empty_out
+            assert "$0.00" not in empty_spend, empty_out
         finally:
             db.DEFAULT_DB = original_default
 
@@ -632,7 +695,7 @@ def _selftest() -> int:
         os.environ["WICK_DAILY_BUDGET"] = original_daily
     print("cli.py selftest OK: 状态计数 / worker 心跳 alive 与 STALE 显示 / 待批准列表 / "
           "批准一次且只一次 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
-          "预算达到上限才显示 halted 且带超支 / "
+          "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / "
           "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜")
     return 0
 

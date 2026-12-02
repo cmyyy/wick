@@ -25,6 +25,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -68,25 +69,121 @@ HEARTBEAT_KEY = "worker:heartbeat"
 # look the same from here, so the display says "可能已死" rather than "已死".
 HEARTBEAT_STALE = 60
 
-# #51 step 2: today's spend cap, in USD. The gate is checked before a claim and
-# never touches a run that already started -- see run_once().
+# #51 step 2 / #75: today's spend cap. The ledger is always USD because Hermes'
+# --usage-file only reports estimated_cost_usd, so a budget written in another
+# currency is translated once, here, with a static table. Never fetch rates at
+# startup: the budget gate has to keep working when the network does not, and a
+# dead network is exactly when an agent tends to loop.
 DEFAULT_DAILY_BUDGET = 2.0
+
+# Units of each currency per 1 USD. These drift: a few percent is fine for a cap
+# whose job is to stop runaway spend, but not for accounting. Override with
+# WICK_FX (CNY:7.25,JPY:150); only reach for a live rate if the budget really
+# needs to be precise to the cent.
+DEFAULT_FX = {
+    "USD": 1.0,
+    "CNY": 7.1,
+    "EUR": 0.92,
+    "JPY": 155.0,
+    "HKD": 7.8,
+    "GBP": 0.79,
+}
+
+# ¥/￥ is shared by CNY and JPY; a bare symbol means CNY here (this project's
+# operator), so write "200 JPY" when yen is meant.
+SYMBOL_CURRENCY = {"$": "USD", "€": "EUR", "£": "GBP", "¥": "CNY", "￥": "CNY"}
+
+_BUDGET_RE = re.compile(r"^\s*(?P<symbol>[$€£¥￥])?\s*(?P<amount>\d+(?:\.\d+)?)\s*"
+                        r"(?P<code>[A-Za-z]{3})?\s*$")
+
+
+class BudgetConfigError(ValueError):
+    """WICK_DAILY_BUDGET / WICK_FX cannot be used; the worker must not start."""
+
 
 # One warning per (day, cap), not one per pass: a halted worker ticks every few
 # seconds, and the same line forever is noise, not a signal.
 _budget_announced: tuple[str, float] | None = None
 
 
-def daily_budget() -> float:
-    """The cap from WICK_DAILY_BUDGET, in USD; 2.0 when unset or unreadable."""
+def fx_rates() -> dict[str, float]:
+    """DEFAULT_FX plus WICK_FX overrides, in units per 1 USD.
+
+    WICK_FX may also introduce a code DEFAULT_FX does not know; that is the only
+    way "15 KRW" becomes valid. Unknown *and* unconfigured is an error, never a
+    silent dollar amount.
+    """
+    rates = dict(DEFAULT_FX)
+    raw = os.environ.get("WICK_FX")
+    if not raw:
+        return rates
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        code, sep, value = entry.partition(":")
+        code = code.strip().upper()
+        if not sep or not re.fullmatch(r"[A-Z]{3}", code):
+            raise BudgetConfigError(f"WICK_FX 条目 {entry!r} 不是 币种:汇率 的形式")
+        try:
+            rate = float(value)
+        except ValueError:
+            raise BudgetConfigError(
+                f"WICK_FX 里 {code} 的汇率 {value.strip()!r} 不是数字") from None
+        if rate <= 0:
+            raise BudgetConfigError(f"WICK_FX 里 {code} 的汇率必须大于 0，实际 {rate:g}")
+        rates[code] = rate
+    return rates
+
+
+def parse_budget(raw: str, rates: dict[str, float] | None = None) -> dict:
+    """Parse WICK_DAILY_BUDGET into {'amount', 'currency', 'rate', 'usd'}.
+
+    Accepted shapes: "2", "2.5 USD", "$3", "¥15", "15 CNY", "200 JPY",
+    "100 HKD", "€20 EUR". A bare number keeps its old meaning: dollars.
+    A currency that is neither in DEFAULT_FX nor configured through WICK_FX
+    raises instead of being read as USD -- treating 15 KRW as $15 would squeeze
+    the day's cap to roughly a thousandth of what was meant.
+    """
+    text = (raw or "").strip()
+    m = _BUDGET_RE.match(text)
+    if m is None:
+        raise BudgetConfigError(
+            f"WICK_DAILY_BUDGET={raw!r} 认不出；写法如 2、2.5 USD、$3、¥15、15 CNY")
+    amount = float(m.group("amount"))
+    code = (m.group("code") or "").upper()
+    symbol = m.group("symbol")
+    symbol_code = SYMBOL_CURRENCY.get(symbol) if symbol else None
+    if symbol_code and code and symbol_code != code:
+        raise BudgetConfigError(
+            f"WICK_DAILY_BUDGET={raw!r} 的符号和币种不一致："
+            f"{symbol} 是 {symbol_code}，却写了 {code}")
+    currency = code or symbol_code or "USD"
+    rates = DEFAULT_FX if rates is None else rates
+    if currency not in rates:
+        raise BudgetConfigError(
+            f"WICK_DAILY_BUDGET={raw!r} 用了不认识的币种 {currency}；"
+            f"支持 {'/'.join(sorted(rates))}，或在 WICK_FX 里配置 {currency} 的汇率")
+    rate = rates[currency]
+    return {"amount": amount, "currency": currency, "rate": rate, "usd": amount / rate}
+
+
+def budget_spec() -> dict:
+    """WICK_DAILY_BUDGET as a parsed spec; the default is 2 USD."""
     raw = os.environ.get("WICK_DAILY_BUDGET")
     if raw is None or not raw.strip():
-        return DEFAULT_DAILY_BUDGET
-    try:
-        return float(raw)
-    except ValueError:
-        log.warning("WICK_DAILY_BUDGET=%r 不是数字，按默认 %g 处理", raw, DEFAULT_DAILY_BUDGET)
-        return DEFAULT_DAILY_BUDGET
+        return {"amount": DEFAULT_DAILY_BUDGET, "currency": "USD",
+                "rate": 1.0, "usd": DEFAULT_DAILY_BUDGET}
+    return parse_budget(raw, fx_rates())
+
+
+def daily_budget() -> float:
+    """The cap from WICK_DAILY_BUDGET, in USD; 2.0 when unset.
+
+    Raises BudgetConfigError when the value names an unknown currency: being
+    off by a factor of 1000 is worse than refusing to start.
+    """
+    return budget_spec()["usd"]
 
 
 def budget_state(conn) -> dict:
@@ -95,13 +192,15 @@ def budget_state(conn) -> dict:
     Both the claim gate and `cli.py status` read this one shape, so the number
     that stops the worker and the number the human sees cannot be computed two
     different ways. Day boundary and ledger query live in db.py because
-    `_spend_line` uses the same two.
+    `_spend_line` uses the same two. `budget` stays in USD (the ledger's only
+    unit); amount/currency are the operator's original words for display.
     """
     cutoff = db.day_cutoff()
-    budget = daily_budget()
+    spec = budget_spec()
     spent = float(db.spend_since(conn, cutoff)["cost"] or 0)
-    return {"cutoff": cutoff, "budget": budget, "spent": spent,
-            "halted": spent >= budget}
+    return {"cutoff": cutoff, "budget": spec["usd"], "spent": spent,
+            "amount": spec["amount"], "currency": spec["currency"],
+            "rate": spec["rate"], "halted": spent >= spec["usd"]}
 
 
 def _announce_budget_halt(state: dict) -> None:
@@ -111,8 +210,15 @@ def _announce_budget_halt(state: dict) -> None:
     if _budget_announced == key:
         return
     _budget_announced = key
-    log.warning("今日已用 $%.2f 达到上限 $%.2f（超支 $%.2f），暂停领活；明天零点自动恢复",
-                state["spent"], state["budget"], state["spent"] - state["budget"])
+    cap = f"${state['budget']:.2f}"
+    if state["currency"] != "USD":
+        # Show the operator's words first; the dollar figure alone can round a
+        # small foreign cap to $0.00.
+        approx = (f"${state['budget']:.2f}" if state["budget"] >= 0.01
+                  else f"${state['budget']:.4f}")
+        cap = f"{state['currency']} {state['amount']:g}（≈{approx}）"
+    log.warning("今日已用 $%.2f 达到上限 %s（超支 $%.2f），暂停领活；明天零点自动恢复",
+                state["spent"], cap, state["spent"] - state["budget"])
 
 
 def write_heartbeat(conn) -> None:
@@ -681,6 +787,71 @@ def _selftest() -> int:
         conn.execute("DELETE FROM events WHERE source_id='pause-2'")
         db.set_meta(conn, "manual_paused", "0")  # restore for the rest of the selftest
         handle = lambda conn, event: f"[test] 处理了 {event['source_id']}"  # noqa: E731
+
+        # #75: WICK_DAILY_BUDGET may name a currency, but the ledger stays USD.
+        # If an unknown code silently falls back to dollars, the KRW case goes
+        # red; if the local number is compared as dollars, ¥15 becomes a $15 cap
+        # instead of $2.11 and both this block and the gate test below go red.
+        saved_fx = os.environ.get("WICK_FX")
+        os.environ.pop("WICK_FX", None)
+        try:
+            for raw, want_usd, want_cur in (
+                ("2", 2.0, "USD"),
+                ("2.5 USD", 2.5, "USD"),
+                ("$3", 3.0, "USD"),
+                ("¥15", 15 / 7.1, "CNY"),
+                ("15 CNY", 15 / 7.1, "CNY"),
+                ("200 JPY", 200 / 155.0, "JPY"),
+                ("100 HKD", 100 / 7.8, "HKD"),
+                ("€20 EUR", 20 / 0.92, "EUR"),
+            ):
+                spec = parse_budget(raw, fx_rates())
+                assert spec["currency"] == want_cur, (raw, spec)
+                assert abs(spec["usd"] - want_usd) < 1e-9, (raw, spec)
+
+            # Default rate: ¥15 is 15/7.1 USD; WICK_FX overrides it per currency.
+            os.environ["WICK_DAILY_BUDGET"] = "¥15"
+            assert abs(daily_budget() - 15 / 7.1) < 1e-9, daily_budget()
+            os.environ["WICK_FX"] = "CNY:10"
+            assert abs(daily_budget() - 15 / 10) < 1e-9, daily_budget()
+            os.environ["WICK_FX"] = "CNY:10,JPY:150"
+            assert abs(parse_budget("200 JPY", fx_rates())["usd"] - 200 / 150) < 1e-9
+            os.environ.pop("WICK_FX", None)
+
+            # Unknown + unconfigured currency is an error that names the code.
+            try:
+                parse_budget("15 KRW", fx_rates())
+            except BudgetConfigError as exc:
+                assert "KRW" in str(exc), exc
+            else:
+                raise AssertionError("未知币种 KRW 被静默当成美元了")
+            # Configuring the rate is what makes an otherwise unknown code usable.
+            os.environ["WICK_FX"] = "KRW:1350"
+            assert abs(parse_budget("15 KRW", fx_rates())["usd"] - 15 / 1350) < 1e-9
+        finally:
+            if saved_fx is None:
+                os.environ.pop("WICK_FX", None)
+            else:
+                os.environ["WICK_FX"] = saved_fx
+            os.environ["WICK_DAILY_BUDGET"] = "1000"
+
+        # A ¥15 cap is $2.11, not $15: $2.50 of spend must already halt.
+        os.environ["WICK_DAILY_BUDGET"] = "¥15"
+        cconn = db.connect(":memory:")
+        try:
+            with db.LOCK:
+                cconn.execute(
+                    "INSERT INTO events (dedupe_key, source_type, source_id, payload, "
+                    "status, attempts, created_at, updated_at, cost_usd) "
+                    "VALUES ('budget-cny-key','followup','budget-cny','{}','done',1,?,?,2.5)",
+                    (db.now(), db.now()))
+                cconn.commit()
+            cstate = budget_state(cconn)
+            assert (cstate["currency"], cstate["amount"]) == ("CNY", 15.0), cstate
+            assert abs(cstate["budget"] - 15 / 7.1) < 1e-9 and cstate["halted"], cstate
+        finally:
+            cconn.close()
+            os.environ["WICK_DAILY_BUDGET"] = "1000"
 
         # #51 step 2: daily budget gate. The cap is read immediately before the
         # claim, so a queue below the cap drains, a queue at/over it does not
@@ -1284,6 +1455,7 @@ def _selftest() -> int:
     sx.close()
 
     print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / "
+          "预算币种解析与 ≈ 换算、未知币种报错、WICK_FX 覆盖 / "
           "日预算低于照常领、达到即停且仍 pending、在跑的跑完仍记账、0 硬停、日志只一次 / "
           "租约心跳 / "
           "失败隔离 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
@@ -1316,6 +1488,15 @@ def main() -> int:
 
     if args.selftest:
         return _selftest()
+
+    # #75: a bad budget is a startup error, not a default. Silently reading
+    # "15 KRW" as $15 would tighten the day's cap by ~1000x; refusing to start
+    # is the only safe failure mode, and the message names the currency.
+    try:
+        daily_budget()
+    except BudgetConfigError as exc:
+        print(f"worker 拒绝启动：{exc}", file=sys.stderr)
+        return 2
 
     conn = db.connect(args.db or db.DEFAULT_DB)
     try:
