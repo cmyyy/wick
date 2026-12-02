@@ -69,6 +69,22 @@ HEARTBEAT_KEY = "worker:heartbeat"
 # look the same from here, so the display says "可能已死" rather than "已死".
 HEARTBEAT_STALE = 60
 
+# #52: which phase the one running event is in. The heartbeat only proves the
+# process is alive; the phase proves it is moving. One meta key, overwritten at
+# every transition -- no events column, because a phase describes only the event
+# that is running right now: a column would write N rows to record one fact and
+# leave N stale values behind. Same table and shape as HEARTBEAT_KEY.
+PHASE_KEY = "worker:phase"
+PHASES = ("claim", "prompt", "checks", "approval", "done")
+# One global number cannot serve a whole run: 60s flags every prompt (minutes
+# long) and 750s never flags a hung check subprocess. prompt's threshold is half
+# of agent.FIX_TIMEOUT (750s) -- one real fix run took 1500s, so half is where
+# "slow" is worth a look. checks is 300s: the twelve self-checks take ~14s, 300
+# is 20x that and still catches a dead child. claim and approval are a few SQL
+# statements each. done is the gap between the last write and the event's
+# terminal state; anything over a minute there is already the watchdog's case.
+PHASE_TIMEOUT = {"claim": 60, "checks": 300, "approval": 60, "done": 60}
+
 # #51 step 2 / #75: today's spend cap. The ledger is always USD because Hermes'
 # --usage-file only reports estimated_cost_usd, so a budget written in another
 # currency is translated once, here, with a static table. Never fetch rates at
@@ -253,6 +269,104 @@ def read_heartbeat(conn) -> dict | None:
     if at.tzinfo is None:
         at = at.replace(tzinfo=timezone.utc)
     return {"worker_id": worker_id, "mode": mode, "at": at}
+
+
+def set_phase(conn, event_id: int, phase: str) -> None:
+    """Record which phase the running event is in (#52).
+
+    One key, overwritten in place: this is a readout of the present, not a log.
+    `since` uses db.now() (UTC, seconds) like every other stored time, so the
+    reader only has to subtract. Rejecting an unknown phase here keeps typos out
+    of the meta row instead of letting them render as an unreadable value.
+    """
+    if phase not in PHASES:
+        raise ValueError(f"未知阶段：{phase}")
+    db.set_meta(conn, PHASE_KEY, json.dumps(
+        {"event_id": int(event_id), "phase": phase, "since": db.now()},
+        ensure_ascii=False))
+
+
+def read_phase(conn) -> dict | None:
+    """Current phase as {'event_id','phase','since'}, or None.
+
+    None covers "never written" and "value not readable" alike -- same contract
+    as read_heartbeat(): `status` must degrade to no line rather than crash on a
+    row from another build. Anything malformed (not JSON, not an object, a
+    non-int event_id, an unknown phase, a bad timestamp) is unreadable.
+    `since` is tz-aware (naive input is read as UTC) so cli.py can subtract.
+    """
+    raw = db.get_meta(conn, PHASE_KEY)
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    event_id, phase, stamp = value.get("event_id"), value.get("phase"), value.get("since")
+    if isinstance(event_id, bool) or not isinstance(event_id, int):
+        return None
+    if phase not in PHASES:
+        return None
+    if not isinstance(stamp, str):
+        return None
+    try:
+        since = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    return {"event_id": event_id, "phase": phase, "since": since}
+
+
+# #52: one warning per (event, phase), not one per pass. A stalled run keeps the
+# same phase for minutes; the same line every two seconds is noise, not signal.
+# The set is process-lifetime on purpose: the phase names the event, and a new
+# attempt/phase gets its own entry, so a real second stall is still reported.
+_stall_announced: set[tuple[int, str]] = set()
+
+
+def warn_if_stalled(conn) -> bool:
+    """Log a stalled phase once per (event, phase). Display only: never kills.
+
+    A stall is a suspicion, not a verdict: #25 spent 22 minutes on one run and
+    was still editing cli.py at minute 21, so a half-automatic judgement would
+    kill real work. The only real termination stays with _handler_budget() and
+    MAX_ATTEMPTS. Returns True only when this call emitted the warning.
+    """
+    phase = read_phase(conn)
+    if phase is None:
+        return False
+    row = conn.execute("SELECT status FROM events WHERE id=?",
+                       (phase["event_id"],)).fetchone()
+    if row is None or row["status"] != "running":
+        return False
+    age = max(0.0, (datetime.now(timezone.utc) - phase["since"]).total_seconds())
+    limit = phase_timeout(phase["phase"])
+    if age <= limit:
+        return False
+    key = (phase["event_id"], phase["phase"])
+    if key in _stall_announced:
+        return False
+    _stall_announced.add(key)
+    log.warning("事件 #%s 的 %s 阶段已经 %ss（超过 %gs 阈值），疑似卡住；只看不杀，"
+                "真正的终止仍交给运行预算与 MAX_ATTEMPTS",
+                phase["event_id"], phase["phase"], int(age), limit)
+    return True
+
+
+def phase_timeout(phase: str) -> float:
+    """Seconds this phase may age before `status` calls it STALLED (#52).
+
+    prompt is derived from agent.FIX_TIMEOUT rather than copied, so changing the
+    run timeout moves the "slow" mark with it. Unknown phases never reach here
+    (read_phase rejects them); the fallback is claim's threshold.
+    """
+    if phase == "prompt":
+        import agent  # local: worker's selftest must stay free of model deps
+        return float(agent.FIX_TIMEOUT) / 2
+    return float(PHASE_TIMEOUT.get(phase, PHASE_TIMEOUT["claim"]))
 
 
 
@@ -705,6 +819,13 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
             write_heartbeat(conn)
         except sqlite3.Error as exc:
             log.warning("写心跳失败（下一轮重试）：%s", exc)
+
+        # #52: say it once if a phase outlived its threshold. Display only --
+        # no kill, no downgrade; the loop keeps working exactly as before.
+        try:
+            warn_if_stalled(conn)
+        except sqlite3.Error as exc:
+            log.warning("检查阶段是否卡住失败（下一轮重试）：%s", exc)
 
         if repo and time.time() >= next_poll:
             try:
@@ -1537,10 +1658,80 @@ def _selftest() -> int:
     assert "execution_error" not in sdetail, sdetail
     sx.close()
 
+    # #52: phase heartbeat. Missing and unreadable values both read as None --
+    # same contract as read_heartbeat -- so `status` can say nothing instead of
+    # crashing or showing half a dict. Thresholds must differ per phase: one
+    # global number cannot be right for both a 25-minute prompt and a 14-second
+    # check suite, and the assertions below pin each named value.
+    pc = db.connect(":memory:")
+    assert read_phase(pc) is None, "从没写过阶段时应该读回 None"
+    stamp = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(timespec="seconds")
+    for garbage in (
+            "not json",
+            "[]",
+            '{"event_id": "7", "phase": "prompt", "since": "%s"}' % stamp,
+            '{"event_id": 7, "phase": "sleeping", "since": "%s"}' % stamp,
+            '{"event_id": 7, "phase": "prompt", "since": "不是时间"}',
+            '{"event_id": 7, "phase": "prompt"}',
+    ):
+        db.set_meta(pc, PHASE_KEY, garbage)
+        assert read_phase(pc) is None, f"垃圾值 {garbage!r} 应该读回 None"
+
+    set_phase(pc, 25, "checks")
+    raw = db.get_meta(pc, PHASE_KEY)
+    assert raw is not None, "set_phase 没有写 meta"
+    stored = json.loads(raw)
+    assert stored["event_id"] == 25 and stored["phase"] == "checks", stored
+    assert stored["since"], "阶段值里必须带 since"
+    got = read_phase(pc)
+    assert got is not None and got["event_id"] == 25 and got["phase"] == "checks", got
+    age = (datetime.now(timezone.utc) - got["since"]).total_seconds()
+    assert 0 <= age < 5, f"刚写下的阶段就不新鲜（{age:g}s）：{stored!r}"
+
+    try:
+        set_phase(pc, 25, "sleeping")
+    except ValueError as exc:
+        assert "sleeping" in str(exc), exc
+    else:
+        raise AssertionError("未知阶段应该被 set_phase 拒绝，不能写进 meta")
+
+    limits = {phase: phase_timeout(phase) for phase in PHASES}
+    assert limits["prompt"] == 750, limits       # half of agent.FIX_TIMEOUT
+    assert limits["checks"] == 300, limits
+    assert limits["claim"] == 60 and limits["approval"] == 60, limits
+    assert len(set(limits.values())) > 1, f"所有阶段共用了一个阈值：{limits}"
+    pc.close()
+
+    # Stall warning: one line per (event, phase), and it is display-only. The
+    # event must still be `running` afterwards -- a warning that reclaims or
+    # kills would be the "half-automatic judgement" the issue forbids.
+    _stall_announced.clear()
+    wc = db.connect(":memory:")
+    weid, _ = db.enqueue(wc, "manual", "stall-1", {"title": "卡住警告"})
+    assert weid is not None
+    wev = db.claim_next(wc, "w-stall")
+    assert wev is not None
+    old = (datetime.now(timezone.utc) - timedelta(seconds=61)).isoformat(timespec="seconds")
+    db.set_meta(wc, PHASE_KEY, json.dumps(
+        {"event_id": weid, "phase": "claim", "since": old}))
+    assert warn_if_stalled(wc) is True, "claim 超过 60s 应该告警"
+    assert warn_if_stalled(wc) is False, "同一事件同一阶段警告了第二次"
+    row = wc.execute("SELECT status FROM events WHERE id=?", (weid,)).fetchone()
+    assert row["status"] == "running", "告警不该 kill 或回收事件"
+
+    set_phase(wc, weid, "checks")  # fresh: under its own threshold
+    assert warn_if_stalled(wc) is False, "刚写的 checks 不该报卡住"
+
+    old_checks = (datetime.now(timezone.utc) - timedelta(seconds=301)).isoformat(timespec="seconds")
+    db.set_meta(wc, PHASE_KEY, json.dumps(
+        {"event_id": weid, "phase": "checks", "since": old_checks}))
+    assert warn_if_stalled(wc) is True, "同一事件换成新阶段后应该再告警一次"
+    wc.close()
+
     print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / "
           "预算币种解析与 ≈ 换算、未知币种报错、WICK_FX 覆盖 / "
           "日预算低于照常领、达到即停且仍 pending、在跑的跑完仍记账、0 硬停、日志只一次 / "
-          "租约心跳 / "
+          "租约心跳 / 阶段心跳（写读、缺失与垃圾值为 None、按阶段阈值、卡住只告警一次且不回收）/ "
           "失败隔离 / 未实现 source_type 抛错且 failed 投递点名类型 / followup 走 agent 路径 / "
           "无占位投递 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
           "卡死期间排队的投递照常发出 / "
