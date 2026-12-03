@@ -285,7 +285,8 @@ def health(db_path) -> dict:
     except Exception:
         return {}
     try:
-        today = db.now()[:10]
+        # 「今日」是本地零点起的今天（db.day_cutoff 的既有口径），不是 UTC 日期。
+        today_cutoff = db.day_cutoff()
         row = conn.execute(
             "SELECT "
             "(SELECT COUNT(*) FROM events) AS events_total, "
@@ -296,7 +297,7 @@ def health(db_path) -> dict:
             "(SELECT COUNT(DISTINCT event_id) FROM deliveries "
             "  WHERE status='sent' AND event_id IS NOT NULL) AS events_with_sent_delivery, "
             "(SELECT COUNT(*) FROM deliveries WHERE created_at >= ?) AS deliveries_today",
-            (today,),
+            (today_cutoff,),
         ).fetchone()
         stale_raw = db.get_meta(conn, STALE_KEY)
         phase = _phase(conn)
