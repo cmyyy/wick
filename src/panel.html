@@ -15,7 +15,7 @@
     body { background: #16181d; color: #e6e8eb; }
     .card { background: #1e2127; border-color: #2b2f37; }
     .stat { border-color: #2b2f37; }
-    .full { color: #c9ced6; }
+    .bodytext { color: #c9ced6; }
     th { color: #9aa1ac; }
     td, th { border-color: #2b2f37; }
     .empty { color: #7d848f; }
@@ -26,7 +26,9 @@
   h1 { font-size: 18px; margin: 0; }
   h2 { font-size: 13px; margin: 0 0 10px; }
   h2 .count { color: #8a9099; font-weight: 400; margin-left: 6px; }
-  #note { color: #d4380d; font-size: 12px; }
+  #note { font-size: 12px; margin-top: 10px; color: #11643a; transition: opacity .6s; }
+  #note.err { color: #d4380d; }
+  #note:empty { display: none; }
   .card { background: #fff; border: 1px solid #e5e6eb; border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
   .stat { border: 1px solid #eef0f3; border-radius: 8px; padding: 10px 12px; }
@@ -44,7 +46,7 @@
   .tag.running, .tag.throttled { background: #fff2d1; color: #8a5a00; }
   .empty { color: #8a9099; padding: 6px 0; }
   .note { color: #8a9099; font-size: 11px; margin-top: 2px; }
-  .full { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; color: #4e5969; }
+  .bodytext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; color: #4e5969; }
   .live { font-family: ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace; font-size: 12px; }
   .live .line { padding: 2px 0; overflow-wrap: anywhere; }
   .live .k { display: inline-block; width: 84px; color: #8a9099; }
@@ -60,7 +62,6 @@
 <body>
 <header>
   <h1>wick</h1>
-  <span id="note"></span>
 </header>
 
 <section class="card">
@@ -76,6 +77,7 @@
 <section class="card">
   <h2>待批准<span class="count" id="approvals-count"></span></h2>
   <div id="approvals"></div>
+  <div id="note" role="status" aria-live="polite"></div>
 </section>
 
 <section class="card">
@@ -132,13 +134,18 @@
     box.textContent = "";
     if (!stats || stats.events_total == null) { box.appendChild(emptyBox()); return; }
     var rate = stats.duplicate_rate;
+    // 假死回收：键名只在服务端出现，页面上说人话。0 和「没有数据」要分开。
+    var stale = stats.stale_requeued;
+    var staleHint = stale == null
+      ? "还没有写者"
+      : (stale === 0 ? "没有租约过期的任务"
+        : "有 " + stale + " 条租约过期的任务被放回队列");
     var cells = [
       ["事件总数", stats.events_total, "失败 " + stats.events_failed, true],
       ["重复处理率", (rate * 100).toFixed(rate === 0 ? 0 : 1) + "%",
         stats.duplicate_events + " / " + stats.events_with_sent_delivery + " 个已通知事件"],
-      // 假死回收的计数还没有写者（issue #20）：说「未接入」，不说 0。
-      ["假死回收", stats.stale_requeued == null ? "未接入" : stats.stale_requeued, "stats:stale_requeued"],
-      ["今日投递", stats.deliveries_today, "UTC 当日"]
+      ["假死回收", stale == null ? "未接入" : stale, staleHint],
+      ["今日投递", stats.deliveries_today, "今日"]
     ];
     cells.forEach(function (c) {
       var cell = el("div", null, "stat");
@@ -158,28 +165,34 @@
     // 三种情况都折成 null，这里不再猜。
     var p = stats.phase;
     if (p) {
-      lines.push(["phase",
+      lines.push(["阶段",
         "事件 #" + p.event_id + " · " + p.phase + " · " + p.age,
-        p.stalled ? "  STALLED——超过 " + p.limit_seconds + "s 阈值" : ""]);
+        p.stalled ? "  STALLED——超过 " + p.limit_seconds + "s 阈值" : "",
+        ""]);
     }
     var s = stats.spend;
     if (s) {
-      lines.push(["spend", "今日 " + s.today + " · " + s.calls + " 次调用 · " +
-        s.tokens_text + " tokens（近 7 天 " + s.week + "）", ""]);
+      // 「+」是 cli._fmt_spend 的「部分运行未计价」，金额只是下限，不是四舍五入。
+      // 不删符号，给整行一个 tooltip 说明它的意思。
+      var plus = String(s.today).slice(-1) === "+" || String(s.week).slice(-1) === "+";
+      lines.push(["花费", "今日 " + s.today + " · " + s.calls + " 次调用 · " +
+        s.tokens_text + " tokens（近 7 天 " + s.week + "）", "",
+        plus ? "带 + 表示有运行没计价，实际花费不低于显示金额" : ""]);
     }
     // 一条永远说「未超」的预算行是噪音：后端只在 halted 或配置坏掉时给它。
     var b = stats.budget;
     if (b) {
       if (b.error) {
-        lines.push(["budget", "配置错误：" + b.error, ""]);
+        lines.push(["预算", "配置错误：" + b.error, "", ""]);
       } else {
         var cap = b.cap + " 上限" + (b.approx_usd ? "（≈" + b.approx_usd + "）" : "");
-        lines.push(["budget", "halted —— 今日 $" + b.spent.toFixed(2) + " / " + cap +
-          "，超支 $" + b.over.toFixed(2) + "；明天 00:00 自动恢复", ""]);
+        lines.push(["预算", "halted —— 今日 $" + b.spent.toFixed(2) + " / " + cap +
+          "，超支 $" + b.over.toFixed(2) + "；明天 00:00 自动恢复", "", ""]);
       }
     }
     lines.forEach(function (l) {
       var row = el("div", null, "line");
+      if (l[3]) row.title = l[3];
       row.appendChild(el("span", l[0], "k"));
       row.appendChild(el("span", l[1]));
       if (l[2]) row.appendChild(el("span", l[2], "stalled"));
@@ -270,12 +283,14 @@
     host.textContent = "";
     host.appendChild(listBlock(["ID", "来源", "状态", "尝试", "创建时间"], rows, function (tr, e) {
       tr.appendChild(td(e.id, "num"));
-      // followup 的 source_id 是 `<due_at>:<sha256>`，对人不构成信息；取 payload.title。
-      var isDue = e.source_type === "followup";
-      var source = isDue
-        ? "定时器 · " + short((e.payload && e.payload.title) || e.source_id, 40)
-        : e.source_type + " · " + short(e.source_id, 40);
-      tr.appendChild(td(source));
+      // 来源列只说类型；完整的 source_id（followup 再加上它的标题）留给 title。
+      var cell = td(e.source_type || "—");
+      var tip = e.source_id == null ? "" : String(e.source_id);
+      if (e.source_type === "followup" && e.payload && e.payload.title) {
+        tip += " · " + e.payload.title;
+      }
+      if (tip) cell.title = tip;
+      tr.appendChild(cell);
       var st = el("td");
       var due = dueLabel(e.due_at);
       if (due) st.appendChild(el("span", due, "tag running"));
@@ -296,31 +311,51 @@
       st.appendChild(d.merged ? tag(d.status, d.status + " × " + d.count) : tag(d.status));
       if (d.merged) {
         var ids = d.event_ids && d.event_ids.length ? "事件 #" + d.event_ids.join(", #") : "";
-        st.appendChild(el("div", (ids ? ids + " · " : "") + d.note, "note"));
+        var noteNode = el("div", (ids ? ids + " · " : "") + d.count + " 条", "note");
+        noteNode.title = (ids ? ids + "；" : "") + d.note;
+        st.appendChild(noteNode);
       }
       tr.appendChild(st);
       tr.appendChild(td(d.attempts, "num"));
       tr.appendChild(td(stamp(d)));
       var cell = el("td");
-      cell.appendChild(el("span", short(d.body, 80)));
-      // 合并行保留最近一条的完整 body，点开才占高度。
-      if (d.merged) {
-        var full = el("div", d.body || "—", "full");
-        full.style.display = "none";
+      // 合并行只显示最近一条的 body（服务端已按 (event_id, status) 保留最新那条），
+      // 页面上也只放一份文本：展开是换这个节点的文字，不再并排第二个副本。
+      var body = d.body || "";
+      var bodyNode = el("div", short(body, 80), "bodytext");
+      cell.appendChild(bodyNode);
+      if (body.length > 80) {
         var btn = el("button", "展开");
         btn.onclick = function () {
-          var open = full.style.display === "none";
-          full.style.display = open ? "block" : "none";
+          var open = btn.textContent === "展开";
+          bodyNode.textContent = open ? body : short(body, 80);
           btn.textContent = open ? "收起" : "展开";
         };
         cell.appendChild(btn);
-        cell.appendChild(full);
       }
       tr.appendChild(cell);
     }, "还没有投递", "deliveries", DEFAULT_DELIVERIES));
   }
 
   var busy = null;
+  var noteTimer = null;
+
+  // 成功消息 4 秒后淡出；错误消息一直留到下次操作（错误信息该留得住）。
+  function setNote(text, isError) {
+    var node = $("note");
+    clearTimeout(noteTimer);
+    node.textContent = text || "";
+    node.className = isError ? "err" : "";
+    node.style.opacity = "1";
+    if (!text || isError) return;
+    noteTimer = setTimeout(function () {
+      node.style.opacity = "0";
+      noteTimer = setTimeout(function () {
+        node.textContent = "";
+        node.style.opacity = "1";
+      }, 700);
+    }, 4000);
+  }
 
   function getJSON(path) {
     return fetch(path, { headers: { "Accept": "application/json" } })
@@ -348,21 +383,21 @@
 
   function decide(id, approve) {
     busy = id;
-    $("note").textContent = "";
+    setNote("");
     // X-Wick-Panel 不是 CORS 简单头：跨站页面必须先发预检，而本服务不答 OPTIONS。
     fetch("/approvals/" + id + (approve ? "/approve" : "/reject"),
           { method: "POST", headers: { "X-Wick-Panel": "1" } })
       .then(function (r) { return r.ok ? r.json() : { updated: 0 }; })
       .then(function (out) {
         // 面板只改状态：真正执行要等 worker 下一轮
-        if (!out.updated) $("note").textContent = "该审批已不是 waiting，刷新后不可再操作";
-        else $("note").textContent = (approve ? "已批准 #" : "已拒绝 #") + id + "，等 worker 执行";
+        if (!out.updated) setNote("该审批已不是 waiting，刷新后不可再操作");
+        else setNote((approve ? "已批准 #" : "已拒绝 #") + id + "，等 worker 执行");
         busy = null;
         return getJSON("/approvals").then(function (rows) { renderApprovals(rows, busy); });
       })
       .catch(function (err) {
         busy = null;
-        $("note").textContent = "操作失败：" + err.message;
+        setNote("操作失败：" + err.message, true);
       });
   }
 
