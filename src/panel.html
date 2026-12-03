@@ -90,9 +90,12 @@
   summary .count { margin-left: auto; font-size: 11px; color: var(--dim); font-weight: 400; font-variant-numeric: tabular-nums; }
 
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { text-align: left; padding: 7px 12px; border-top: 1px solid var(--line); }
+  /* 短列不许折行：中文的最小内容宽度是一个字，折叠会让「19 分 33 秒」竖着排。 */
+  th, td { text-align: left; padding: 7px 12px; border-top: 1px solid var(--line); white-space: nowrap; }
   th { font-size: 11px; color: var(--dim); font-weight: 500; letter-spacing: .03em; text-transform: uppercase; }
   td { font-variant-numeric: tabular-nums; vertical-align: top; }
+  /* 任务和投递内容才是要折行的长文本。 */
+  td.task { white-space: normal; overflow-wrap: anywhere; }
   td.num { text-align: right; }
   tr:hover td { background: #1c2027; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
@@ -104,6 +107,10 @@
   .empty { color: var(--dim); padding: 10px 18px; }
   .note-line { color: var(--dim); font-size: 11px; margin-top: 2px; }
   .bodytext { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dim); }
+  /* 任务/内容列吃掉剩余宽度：这两列才是每行唯一有信息量的部分（#103）。 */
+  .col-fill { width: 100%; }
+  /* 重试标记只在 attempts > 1 时出现，不单开一列。 */
+  .retry { font-size: 11px; color: var(--warn); font-weight: 600; margin-left: 6px; white-space: nowrap; }
   .toggle { font: inherit; font-size: 12px; margin: 10px 0 2px 18px; padding: 4px 12px; border-radius: 6px;
             border: 1px solid var(--line); background: transparent; color: var(--dim); cursor: pointer; }
   .toggle:hover { color: var(--fg); border-color: #39404d; }
@@ -437,8 +444,10 @@
     t.appendChild(el("caption", caption, "sr-only"));
     var head = el("thead");
     var htr = el("tr");
-    headers.forEach(function (name) {
-      var th = el("th", name);
+    headers.forEach(function (h) {
+      // 表头两种写法：纯字符串，或 {label, cls}——内容列需要 width:100%。
+      var th = el("th", typeof h === "string" ? h : h.label);
+      if (h && h.cls) th.className = h.cls;
       th.setAttribute("scope", "col");
       htr.appendChild(th);
     });
@@ -613,23 +622,24 @@
       host: "events", count: "events-count",
       caption: "最近事件",
       emptyText: "还没有事件",
-      headers: ["ID", "来源", "状态", "尝试", "创建时间"],
+      headers: ["#", { label: "任务", cls: "col-fill" }, "状态", "耗时", "花费", "时间"],
       build: function (tr, e) {
         tr.appendChild(td(e.id, "num"));
-        // 来源列只说类型；完整的 source_id（followup 再加上它的标题）留给 title。
-        var cell = td(e.source_type || "—");
-        var tip = e.source_id == null ? "" : String(e.source_id);
-        if (e.source_type === "followup" && e.payload && e.payload.title) {
-          tip += " · " + e.payload.title;
-        }
-        if (tip) cell.title = tip;
-        tr.appendChild(cell);
+        // 任务列是这一行唯一的识别信息：完整标题一直在 payload 里，
+        // 以前一个都不显示，39 条事件于是长得一模一样（#103）。
+        var title = e.payload && e.payload.title ? String(e.payload.title) : "";
+        var task = td(title ? short(title, 60) : (e.source_id || "—"), "task");
+        task.title = title || (e.source_id || "");
+        tr.appendChild(task);
         var st = el("td");
         var due = dueLabel(e.due_at);
         if (due) st.appendChild(el("span", due, "tag running"));
         else st.appendChild(tag(e.status));
+        // attempts 为 1 是常态，不单开一列；只有重试过才在状态旁标一下。
+        if (Number(e.attempts) > 1) st.appendChild(el("span", "重试×" + e.attempts, "retry"));
         tr.appendChild(st);
-        tr.appendChild(td(e.attempts, "num"));
+        tr.appendChild(td(e.duration_label || "—", "num"));
+        tr.appendChild(td(e.cost_label || "—", "num"));
         tr.appendChild(td(stamp(e)));
       }
     }, data);
@@ -641,9 +651,9 @@
       host: "deliveries", count: "deliveries-count",
       caption: "投递记录",
       emptyText: "还没有投递",
-      headers: ["渠道", "状态", "尝试", "创建时间", "内容"],
+      // 渠道全是同一个值时那列没有信息量，删掉；内容列吃掉剩余宽度。
+      headers: ["状态", "尝试", "时间", { label: "内容", cls: "col-fill" }],
       build: function (tr, d) {
-        tr.appendChild(td(d.channel));
         var st = el("td");
         st.appendChild(d.merged ? tag(d.status, d.status + " × " + d.count) : tag(d.status));
         if (d.merged) {

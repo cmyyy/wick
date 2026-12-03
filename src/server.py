@@ -132,7 +132,7 @@ def list_events(db_path, limit: int = LIMIT_DEFAULT, offset: int = 0,
                                  tuple(params)).fetchone()[0]
             rows = [dict(r) for r in conn.execute(
                 "SELECT id, source_type, source_id, payload, status, attempts, due_at, "
-                "created_at, updated_at, error FROM events" + clause +
+                "created_at, updated_at, error, cost_usd FROM events" + clause +
                 " ORDER BY id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()]
@@ -149,6 +149,10 @@ def list_events(db_path, limit: int = LIMIT_DEFAULT, offset: int = 0,
         # 「最近一次任务 6 分钟前完成」用的是完成时间，不是入队时间；相对时间
         # 照旧在服务端算（#92），页面不拿自己的时钟算第二遍。
         row["updated_label"] = _rel_label(row.get("updated_at"))
+        # 耗时 = 这次任务实际占用队列的墙钟时间；attempts 只说明重试了几次，
+        # 39 条事件里 38 条都是 1，没有区分度（#103）。
+        row["duration_label"] = _dur_label(row.get("created_at"), row.get("updated_at"))
+        row["cost_label"] = _cost_label(row.get("cost_usd"))
     return _page(rows, total, limit, offset)
 
 
@@ -229,6 +233,43 @@ def _rel_label(value: str | None, now: datetime | None = None) -> str:
     if 3600 <= delta < 86400:
         return f"{int(delta // 3600)} 小时前"
     return ts.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _dur_label(created: str | None, updated: str | None) -> str:
+    """Wall-clock seconds between enqueue and last update, in 「10 分 24 秒」 form.
+
+    Both stamps are stored in db.now()'s layout, so no clock is involved: the
+    page shows how long the event actually took, not how long ago it was.
+    """
+    try:
+        start = datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+        end = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
+        secs = int((end - start).total_seconds())
+    except (TypeError, ValueError):
+        return "—"
+    if secs < 0:
+        return "—"
+    if secs < 60:
+        return f"{secs} 秒"
+    mins, secs = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins} 分 {secs} 秒" if secs else f"{mins} 分"
+    hours, mins = divmod(mins, 60)
+    return f"{hours} 小时 {mins} 分" if mins else f"{hours} 小时"
+
+
+def _cost_label(value) -> str:
+    """Per-event spend, or 「—」 when the run was never priced (#51).
+
+    NULL is 「没有定价」, not 「花了 0」: rendering it as $0.00 would invent a
+    number the ledger does not have.
+    """
+    if value is None:
+        return "—"
+    try:
+        return f"${float(value):.2f}"
+    except (TypeError, ValueError):
+        return "—"
 
 
 def group_deliveries(rows: list[dict]) -> list[dict]:
@@ -727,6 +768,17 @@ def _selftest() -> int:
             assert "?limit=" in html and "&offset=" in html, "列表请求要带 limit/offset"
             assert "listUrl(\"events\")" in html and "listUrl(\"deliveries\")" in html, \
                 "两张表都要走带筛选的分页 URL"
+
+            # ---- #103 醒目的应是任务本身：任务列显示 payload.title，尝试列删掉 ----
+            assert "payload.title" in html, \
+                "事件表必须从 payload.title 取任务名，退回 source_id 这行会红"
+            assert '"任务"' in html and '"耗时"' in html and '"花费"' in html, \
+                "事件表列要是 # / 任务 / 状态 / 耗时 / 花费 / 时间"
+            assert 'headers: ["#", { label: "任务", cls: "col-fill" }, "状态", "耗时", "花费", "时间"]' in html, \
+                "事件表不该再有尝试列"
+            assert "重试×" in html, "attempts > 1 时要在状态旁标「重试×N」"
+            assert '"渠道",' not in html, "投递表不该再有恒为单值的渠道列"
+            assert 'label: "内容", cls: "col-fill"' in html, "内容列要占最大宽度"
             for word in ("需要你", "建议", "可以", "一切正常", "租约", "合并", "去重"):
                 assert word not in html, f"面板文案里还留着「{word}」"
 
@@ -737,7 +789,7 @@ def _selftest() -> int:
             assert ev_default and dl_default, "面板缺每页行数常量"
             ev_default, dl_default = int(ev_default.group(1)), int(dl_default.group(1))
             # 真实高度要浏览器排版；这里按「固定块 + 行数 × 单行高」做上界。
-            # 默认两份详情都收起，实测 body.scrollHeight 约 776px（1 件待批）。
+            # 默认两份详情都收起，实测 body.scrollHeight 约 756px（39 条事件 + 1 件待批，1280×900）。
             PANEL_FIXED_PX, PANEL_ROW_PX = 820, 26
             height_budget = PANEL_FIXED_PX + PANEL_ROW_PX * (ev_default + dl_default)
             assert height_budget < 1200, f"默认页面高度预算 {height_budget}px 超过 1200px"
@@ -1068,6 +1120,21 @@ def _selftest() -> int:
             server.db_path = page_path
 
             # 第 6-10 条 = id 7..3；total 仍是全库 12。
+            # ---- #103 耗时/花费由服务端算好，页面不再拿时间戳做算术 ----
+            conn = db.connect(page_path)
+            end = datetime.now(timezone.utc).replace(microsecond=0)
+            conn.execute("UPDATE events SET cost_usd=0.09, created_at=?, updated_at=? WHERE id=1",
+                         ((end - timedelta(seconds=624)).isoformat(), end.isoformat()))
+            conn.commit()
+            conn.close()
+            detail_rows = get(base, "/events?limit=200")["items"]
+            ev1 = next(e for e in detail_rows if e["id"] == 1)
+            assert ev1["duration_label"] == "10 分 24 秒", ev1
+            assert ev1["cost_label"] == "$0.09" and ev1["cost_usd"] == 0.09, ev1
+            # 没定价的 run（cost_usd NULL）是「—」，不是编一个 $0.00 出来
+            ev2 = next(e for e in detail_rows if e["id"] == 2)
+            assert ev2["cost_label"] == "—", ev2
+
             page6 = get(base, "/events?limit=5&offset=5")
             assert [e["id"] for e in page6["items"]] == [7, 6, 5, 4, 3], page6
             assert page6["total"] == 12 and page6["limit"] == 5 and page6["offset"] == 5, page6
