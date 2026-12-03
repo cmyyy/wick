@@ -89,6 +89,9 @@ def list_events(db_path, limit: int = LIMIT_DEFAULT) -> list[dict] | None:
         except (TypeError, ValueError):
             row["payload"] = {}
         row["created_label"] = _rel_label(row.get("created_at"))
+        # 「最近一次任务 6 分钟前完成」用的是完成时间，不是入队时间；相对时间
+        # 照旧在服务端算（#92），页面不拿自己的时钟算第二遍。
+        row["updated_label"] = _rel_label(row.get("updated_at"))
     return rows
 
 
@@ -225,11 +228,25 @@ def _spend(conn) -> dict:
     The amount text comes from cli._fmt_spend(), the one place that knows
     "never ran" (0), "ran unpriced" ($?), "fully priced" ($x.xx) and "partly
     priced" ($x.xx+) apart. server.py formats none of that itself.
+
+    limit/limit_label/over_label (#99) feed the hero's spend bar. worker.
+    budget_state() stays the only place that does the spend-vs-cap arithmetic;
+    the cap text is cli._fmt_cap's, and the overrun amount goes back through
+    cli._fmt_spend so the page never builds a "$x.xx" itself. A cap that cannot
+    be parsed leaves limit None -- the bar is hidden rather than drawn wrong.
     """
     today = db.spend_since(conn, db.day_cutoff())
     week_cutoff = ((datetime.now(timezone.utc) - timedelta(days=7))
                    .isoformat(timespec="seconds"))
     week = db.spend_since(conn, week_cutoff)
+    try:
+        cap = worker.budget_state(conn)
+    except worker.BudgetConfigError:
+        cap = None
+    over_label = None
+    if cap and cap["budget"] and cap["spent"] > cap["budget"]:
+        over_label = cli._fmt_spend({"runs": 1, "priced": 1,
+                                     "cost": cap["spent"] - cap["budget"]})
     return {
         "today": cli._fmt_spend(today),
         "week": cli._fmt_spend(week),
@@ -237,6 +254,10 @@ def _spend(conn) -> dict:
         "calls": int(today["calls"] or 0),
         "tokens": int(today["tokens"] or 0),
         "tokens_text": cli._fmt_tokens(today["tokens"]),
+        "limit": round(cap["budget"], 2) if cap else None,
+        "limit_label": (cli._fmt_cap(cap["amount"], cap["currency"])
+                        if cap else None),
+        "over_label": over_label,
     }
 
 
@@ -278,7 +299,8 @@ def health(db_path) -> dict:
     phase/spend/budget (#82) are the three observability readouts that used to
     live only in `cli.py status`. phase and budget are None when there is
     nothing worth showing (idle worker / cap not reached); spend is always a
-    four-state amount.
+    four-state amount, and since #99 also carries limit/limit_label/over_label
+    so the hero can draw the spend bar without recomputing the cap.
     """
     try:
         conn = _ro(db_path)
@@ -567,8 +589,10 @@ def _selftest() -> int:
         try:
             # 五个 GET
             html = get(base, "/")
-            for block in ("事件流", "待批准", "投递记录", "健康度", "运行状态"):
-                assert block in html, f"页面缺「{block}」块"
+            # #99：hero 回答「现在正常吗 / 有没有事要我批」，流水和投递默认折叠。
+            for marker in ('class="hero"', 'id="dot"', 'id="badge"', 'id="verdict"',
+                           'id="sub"', 'id="stats"', "最近事件", "待批准", "投递记录"):
+                assert marker in html, f"页面缺「{marker}」"
             # 空态判字段、假死回收说「未接入」——两次踩过的坑就守在这两行文本上。
             assert "events_total == null" in html, "空态要判字段，不能判 {} 真假"
             assert "未接入" in html, "假死回收没有写者，要显示「未接入」"
@@ -582,12 +606,54 @@ def _selftest() -> int:
             assert ev_default and dl_default, "面板缺默认行数常量"
             ev_default, dl_default = int(ev_default.group(1)), int(dl_default.group(1))
             assert "显示全部 (" in html, "折叠后必须有「显示全部 (N)」按钮"
-            # 真实高度要浏览器排版；这里按「固定块 + 行数 × 单行高」做预算。
-            # 50 + 50 行的实测基线是 3386px，减去 100 × 26px 得固定块约 786px。
+            # 真实高度要浏览器排版；这里按「固定块 + 行数 × 单行高」做上界。
+            # 默认两份详情都收起，实测 body.scrollHeight=776px（1 件待批）。
             PANEL_FIXED_PX, PANEL_ROW_PX = 800, 26
             height_budget = PANEL_FIXED_PX + PANEL_ROW_PX * (ev_default + dl_default)
-            assert height_budget < 1500, f"默认页面高度预算 {height_budget}px 超过 1500px"
+            assert height_budget < 1200, f"默认页面高度预算 {height_budget}px 超过 1200px"
             assert (ev_default, dl_default) == (8, 5), (ev_default, dl_default)
+
+            # ---- #99 结论句：verdict(health, approvals) 是纯函数，三档都要真判定 ----
+            vm = re.search(r"function verdict\(health, approvals\) \{(.+?)\n  \}", html, re.S)
+            assert vm, "面板缺 verdict(health, approvals) 纯函数"
+            vbody = vm.group(1)
+            assert "approvals" in vbody and "events_failed" in vbody, \
+                "verdict 必须同时看 waiting 审批和失败事件"
+            assert "waiting === 1" in vbody and "有一件事需要你点头" in vbody, vbody
+            assert "件事需要你点头" in vbody, vbody
+            assert "没有待批但有 " in vbody and "次失败需要看" in vbody, vbody
+            assert "此刻没有需要你处理的事" in vbody, vbody
+            assert '"warn"' in vbody and '"bad"' in vbody and '"ok"' in vbody, vbody
+            # 结构也钉住：四个出口、三个 if——写死一句话（少掉 waiting 分支）会红。
+            assert vbody.count("return") == 4, "verdict 只该有四个出口：读不到/待批/失败/正常"
+            assert vbody.count("if (") == 3, "verdict 只该有三个判定：读不到/待批/失败"
+            # 顺序不能反：先看等待审批，再看失败，最后才是「都正常」。
+            assert vbody.index("if (waiting > 0)") < vbody.index("if (failed > 0)"), \
+                "待批必须先于失败判定"
+
+            # ---- #99 花费条：宽度只由 spent/limit 决定，80/100 两条闸 ----
+            assert "spend.cost / spend.limit" in html, "进度条宽度要按 spent/limit 算"
+            assert "pct > 80" in html and "pct >= 100" in html, "80% 黄、100% 红的阈值"
+            assert "已超支 " in html and "over_label" in html, "超支要显示「已超支」"
+            assert "spend.calls" in html and "spend.tokens_text" in html, \
+                "调用次数和 tokens 只能进 title"
+            assert 'role="progressbar"' in html and "aria-valuenow" in html, \
+                "进度条要可访问"
+
+            # ---- #99 无障碍：th scope / table caption / 每个按钮 aria-label ----
+            assert html.count('el("table")') == 1, "所有表格只应经过一个工厂"
+            assert html.count('el("th"') == 1, "所有 th 只应经过一个工厂"
+            assert 'setAttribute("scope", "col")' in html, "每个 th 都要 scope=col"
+            assert 'el("caption"' in html and "sr-only" in html, "每个 table 都要 caption"
+            assert html.count('el("button"') == 1, "按钮只应经过带 aria-label 的工厂"
+            assert 'setAttribute("aria-label", label)' in html, "按钮工厂必须写 aria-label"
+            assert "aria-expanded" in html, "展开按钮要同步 aria-expanded"
+            assert "没有待批准的请求" not in html, "无待批时不要占位文案"
+            assert "<details" in html, "事件流/投递要用原生 details"
+            assert re.search(r"<details[^>]*\bopen\b", html) is None, \
+                "事件流和投递默认必须收起"
+            assert "4000" in html and "操作失败：" in html, \
+                "成功消息 4 秒淡出、失败消息保留"
 
             # ---- 相对时间：服务端算，超过 24 小时回绝对日期 ----
             fixed_now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
@@ -624,6 +690,7 @@ def _selftest() -> int:
             assert {d["status"] for d in deliveries} == {"sent"}, deliveries
             assert all(d.get("created_label") for d in deliveries), deliveries
             assert isinstance(events[0].get("created_label"), str) and events[0]["created_label"], events[0]
+            assert isinstance(events[0].get("updated_label"), str) and events[0]["updated_label"], events[0]
 
             # ---- 分组：只按 (event_id, status)，无 event_id 的行不合并 ----
             many = []
@@ -665,6 +732,10 @@ def _selftest() -> int:
             assert stats["spend"]["today"] == "0", stats
             assert stats["spend"]["cost"] == 0 and stats["spend"]["calls"] == 0, stats
             assert stats["spend"]["tokens"] == 0 and stats["spend"]["week"] == "0", stats
+            # #99 花费条：limit 来自 worker.budget_state，文案来自 cli（这里 env 钉在 1000）
+            assert stats["spend"]["limit"] == 1000.0, stats
+            assert stats["spend"]["limit_label"] == "$1000.00", stats
+            assert stats["spend"]["over_label"] is None, stats
             assert stats["budget"] is None, stats                   # 未超 = 不出现
 
             # 写者上线后（issue #20）就显示真数字
@@ -825,16 +896,21 @@ def _selftest() -> int:
             prev_budget = os.environ.get("WICK_DAILY_BUDGET")
             os.environ["WICK_DAILY_BUDGET"] = "¥15"
             try:
-                halted = get(base, "/stats")["budget"]
+                full_stats = get(base, "/stats")
             finally:
                 if prev_budget is None:
                     os.environ.pop("WICK_DAILY_BUDGET", None)
                 else:
                     os.environ["WICK_DAILY_BUDGET"] = prev_budget
+            halted = full_stats["budget"]
             assert halted is not None and halted["halted"] is True, halted
             assert halted["cap"] == "¥15", halted                  # 用户原文，不是换算值
             assert halted["approx_usd"] == "$2.11", halted         # 15 / 7.1 ≈ 2.11
             assert halted["spent"] == 3.0 and halted["over"] > 0, halted
+            # 花费条也读同一份 budget_state：limit 是美元口径，超支金额过 _fmt_spend
+            assert full_stats["spend"]["limit"] == 2.11, full_stats
+            assert full_stats["spend"]["limit_label"] == "¥15", full_stats
+            assert full_stats["spend"]["over_label"] == "$0.89", full_stats
 
             # 库不存在 / 表缺失：三块列表是 null（读不到），不是 []（队列确实是空的）
             server.db_path = Path(td) / "absent.db"
@@ -890,8 +966,10 @@ def _selftest() -> int:
     print("server.py selftest OK: 五个 GET 真库读数 / 跨站 POST 403 且库不变 / 批准只改 status 且 "
           "executed_at 仍 NULL / 空文件批准不建表不开 WAL / 带 body 的 POST 不打乱 keep-alive / "
           "重复处理率 0 不是 NaN / 假死回收未接入 / 缺库缺表返 null、空库返 [] / 定时器事件带标题与 due_at / "
-          "phase 只在运行中显示且超阈值标 STALLED / spend 四态 0 $? $0.05 $0.05+ / "
-          "budget 只在 halted 时出现且保留 ¥15 原文 / 默认 8+5 行折叠且高度预算 < 1500px / "
+          "phase 只在运行中显示且超阈值标 STALLED / spend 四态 0 $? $0.05 $0.05+ 且带 limit/超支文案 / "
+          "budget 只在 halted 时出现且保留 ¥15 原文 / 默认 8+5 行折叠且高度预算 < 1200px / "
+          "hero 结论句 verdict 三档 / 花费条按 spent÷limit 且 80/100 两道阈值 / "
+          "每个 th 有 scope、每个 table 有 caption、每个按钮有 aria-label / "
           "同 event_id 同状态投递合并并保留最新 body / 相对时间超过 24 小时回绝对日期 / 关得掉")
     return 0
 
