@@ -7,7 +7,7 @@ stdlib only (`http.server` + `sqlite3` + `json`); no framework, no build step.
 Why not a Hermes plugin: issue #5 — both plugin routes died on Hermes-internal
 discovery/auth/version differences, none of which wick controls.
 
-Five GETs (the page itself + four data blocks) and two POSTs (approve/reject).
+Six GETs (the page itself + five data blocks) and two POSTs (approve/reject).
 A POST is accepted only from the panel page itself: it must carry
 ``X-Wick-Panel: 1`` (a non-simple header, so a cross-site page owes a preflight
 this server never answers), say ``Sec-Fetch-Site: same-origin|none``, and
@@ -39,10 +39,15 @@ import worker  # noqa: E402
 
 PANEL = Path(__file__).with_name("panel.html")
 DEFAULT_PORT = 9119
-LIMIT_DEFAULT = 50
-LIMIT_MAX = 500
+LIMIT_DEFAULT = 20
+LIMIT_MAX = 200
 BODY_SUMMARY_CHARS = 120
 STALE_KEY = "stats:stale_requeued"
+EVENT_STATUSES = ("pending", "running", "done", "failed")
+DELIVERY_STATUSES = ("queued", "sent", "throttled", "failed")
+# 「库里实际存在的来源类型」是动态的，但空表时也要认出本仓库自己的写法。
+KNOWN_SOURCES = ("manual", "github_issue", "followup", "feishu", "github")
+KNOWN_CHANNELS = ("feishu",)
 
 
 def _ro(db_path) -> sqlite3.Connection:
@@ -60,12 +65,41 @@ def _rows(db_path, sql, params: tuple = ()) -> list[dict]:
         conn.close()
 
 
+def _param(query: dict, name: str):
+    values = query.get(name)
+    return values[0] if values else None
+
+
 def _limit(query: dict) -> int:
+    raw = _param(query, "limit")
+    if raw is None:
+        return LIMIT_DEFAULT
     try:
-        value = int(query.get("limit", [LIMIT_DEFAULT])[0])
+        value = int(raw)
     except (TypeError, ValueError):
         return LIMIT_DEFAULT
     return max(1, min(value, LIMIT_MAX))
+
+
+def _offset(query: dict) -> int:
+    raw = _param(query, "offset")
+    if raw is None:
+        return 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, value)
+
+
+def _choice(query: dict, name: str, allowed: tuple[str, ...]):
+    """A whitelisted query value; anything else is treated as not supplied."""
+    raw = _param(query, name)
+    return raw if raw in allowed else None
+
+
+def _page(items: list[dict], total: int, limit: int, offset: int) -> dict:
+    return {"items": items, "total": int(total), "limit": limit, "offset": offset}
 
 
 # ------------------------------------------------------------------- 读四块
@@ -73,14 +107,37 @@ def _limit(query: dict) -> int:
 # tell "the queue is empty" ([]) apart from "the database is unreachable"
 # (null). health() folds the same way, into {}.
 
-def list_events(db_path, limit: int = LIMIT_DEFAULT) -> list[dict] | None:
+def list_events(db_path, limit: int = LIMIT_DEFAULT, offset: int = 0,
+                status: str | None = None, source: str | None = None) -> dict | None:
+    """One page of events plus the filtered total.
+
+    ``total`` counts rows after the same status/source filters as the page, so
+    the pager never promises rows that the filter excluded. Unknown status and
+    source values are dropped before they reach SQL: a bad query string reads
+    as 「no such filter」, not as an empty table.
+    """
     try:
-        rows = _rows(
-            db_path,
-            "SELECT id, source_type, source_id, payload, status, attempts, due_at, "
-            "created_at, updated_at, error FROM events ORDER BY id DESC LIMIT ?",
-            (limit,),
-        )
+        conn = _ro(db_path)
+        try:
+            known = {r[0] for r in conn.execute("SELECT DISTINCT source_type FROM events")}
+            where, params = [], []
+            if status in EVENT_STATUSES:
+                where.append("status=?")
+                params.append(status)
+            if source and source in (known | set(KNOWN_SOURCES)):
+                where.append("source_type=?")
+                params.append(source)
+            clause = (" WHERE " + " AND ".join(where)) if where else ""
+            total = conn.execute("SELECT COUNT(*) FROM events" + clause,
+                                 tuple(params)).fetchone()[0]
+            rows = [dict(r) for r in conn.execute(
+                "SELECT id, source_type, source_id, payload, status, attempts, due_at, "
+                "created_at, updated_at, error FROM events" + clause +
+                " ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()]
+        finally:
+            conn.close()
     except Exception:
         return None
     for row in rows:
@@ -92,7 +149,7 @@ def list_events(db_path, limit: int = LIMIT_DEFAULT) -> list[dict] | None:
         # 「最近一次任务 6 分钟前完成」用的是完成时间，不是入队时间；相对时间
         # 照旧在服务端算（#92），页面不拿自己的时钟算第二遍。
         row["updated_label"] = _rel_label(row.get("updated_at"))
-    return rows
+    return _page(rows, total, limit, offset)
 
 
 def list_approvals(db_path) -> list[dict] | None:
@@ -113,20 +170,37 @@ def list_approvals(db_path) -> list[dict] | None:
     return rows
 
 
-def list_deliveries(db_path, limit: int = LIMIT_DEFAULT) -> list[dict] | None:
+def list_deliveries(db_path, limit: int = LIMIT_DEFAULT, offset: int = 0,
+                    status: str | None = None,
+                    channel: str | None = None) -> dict | None:
+    """One page of deliveries plus the filtered total (same contract as events)."""
     try:
-        rows = _rows(
-            db_path,
-            "SELECT id, event_id, channel, status, attempts, body, created_at, sent_at "
-            "FROM deliveries ORDER BY id DESC LIMIT ?",
-            (limit,),
-        )
+        conn = _ro(db_path)
+        try:
+            known = {r[0] for r in conn.execute("SELECT DISTINCT channel FROM deliveries")}
+            where, params = [], []
+            if status in DELIVERY_STATUSES:
+                where.append("status=?")
+                params.append(status)
+            if channel and channel in (known | set(KNOWN_CHANNELS)):
+                where.append("channel=?")
+                params.append(channel)
+            clause = (" WHERE " + " AND ".join(where)) if where else ""
+            total = conn.execute("SELECT COUNT(*) FROM deliveries" + clause,
+                                 tuple(params)).fetchone()[0]
+            rows = [dict(r) for r in conn.execute(
+                "SELECT id, event_id, channel, status, attempts, body, created_at, sent_at "
+                "FROM deliveries" + clause + " ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()]
+        finally:
+            conn.close()
     except Exception:
         return None
     grouped = group_deliveries(rows)
     for row in grouped:
         row["created_label"] = _rel_label(row.get("created_at"))
-    return grouped
+    return _page(grouped, total, limit, offset)
 
 
 def _rel_label(value: str | None, now: datetime | None = None) -> str:
@@ -160,8 +234,8 @@ def _rel_label(value: str | None, now: datetime | None = None) -> str:
 def group_deliveries(rows: list[dict]) -> list[dict]:
     """Collapse repeated (event_id, status) deliveries into one row (#92).
 
-    The table is a 50-row window, and one throttled event can occupy a dozen of
-    them with the same sentence. Grouping is deliberately dumb -- the key is
+    The table is one page, and one throttled event can occupy a dozen of its
+    rows with the same sentence. Grouping is deliberately dumb -- the key is
     exactly (event_id, status), no body similarity -- and rows without an
     event_id are never merged because there is nothing honest to group them by.
     The newest row of a group (rows arrive id DESC) is kept whole, body
@@ -188,11 +262,38 @@ def group_deliveries(rows: list[dict]) -> list[dict]:
     for item in out:
         if item["count"] > 1:
             item["merged"] = True
-            item["note"] = (f"同事件同状态合并 {item['count']} 条，"
-                            f"最近一条 #{item['ids'][0]}")
+            item["note"] = (f"事件 #{item['event_id']} · {item['count']} 条"
+                            f"（最近一条 #{item['ids'][0]}）")
         else:
             item["body"] = (item.get("body") or "")[:BODY_SUMMARY_CHARS]
     return out
+
+
+def facets(db_path) -> dict | None:
+    """Real value counts for the filter dropdowns (#101).
+
+    Every key is ``value -> row count`` from the same tables the lists read, so
+    the page never invents a filter value the database has no rows for. An
+    unreadable database folds to None like the other readers.
+    """
+    try:
+        conn = _ro(db_path)
+        try:
+            def counts(table: str, column: str) -> dict[str, int]:
+                return {str(row[0]): int(row[1]) for row in conn.execute(
+                    f"SELECT {column}, COUNT(*) FROM {table} "
+                    f"WHERE {column} IS NOT NULL GROUP BY {column} ORDER BY {column}"
+                )}
+            return {
+                "event_status": counts("events", "status"),
+                "event_source": counts("events", "source_type"),
+                "delivery_status": counts("deliveries", "status"),
+                "delivery_channel": counts("deliveries", "channel"),
+            }
+        finally:
+            conn.close()
+    except Exception:
+        return None
 
 
 def _phase(conn) -> dict | None:
@@ -313,6 +414,8 @@ def health(db_path) -> dict:
             "SELECT "
             "(SELECT COUNT(*) FROM events) AS events_total, "
             "(SELECT COUNT(*) FROM events WHERE status='failed') AS events_failed, "
+            "(SELECT updated_at FROM events WHERE status='done' "
+            " ORDER BY updated_at DESC, id DESC LIMIT 1) AS last_done_at, "
             "(SELECT COUNT(*) FROM (SELECT event_id FROM deliveries "
             "  WHERE status='sent' AND event_id IS NOT NULL "
             "  GROUP BY event_id HAVING COUNT(*) > 1)) AS duplicate_events, "
@@ -338,6 +441,8 @@ def health(db_path) -> dict:
     return {
         "events_total": int(row["events_total"] or 0),
         "events_failed": int(row["events_failed"] or 0),
+        # Hero's 「最近一次任务 … 完成」 must not be limited to the current page.
+        "last_done_label": _rel_label(row["last_done_at"]) if row["last_done_at"] else None,
         "duplicate_events": dup,
         "events_with_sent_delivery": sent,
         "duplicate_rate": round(dup / sent, 4) if sent else 0,
@@ -451,12 +556,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(b"panel.html missing", "text/plain; charset=utf-8", 500)
             return
         db_path = self._panel().db_path
-        limit = _limit(parse_qs(url.query))
+        query = parse_qs(url.query)
+        limit = _limit(query)
+        offset = _offset(query)
         route = {
-            "/events": lambda: list_events(db_path, limit),
+            "/events": lambda: list_events(
+                db_path, limit, offset,
+                _choice(query, "status", EVENT_STATUSES),
+                _param(query, "source")),
             "/approvals": lambda: list_approvals(db_path),
-            "/deliveries": lambda: list_deliveries(db_path, limit),
+            "/deliveries": lambda: list_deliveries(
+                db_path, limit, offset,
+                _choice(query, "status", DELIVERY_STATUSES),
+                _param(query, "channel")),
             "/stats": lambda: health(db_path),
+            "/facets": lambda: facets(db_path),
         }.get(url.path)
         if route is None:
             self._send_json({"error": "not found"}, 404)
@@ -587,7 +701,7 @@ def _selftest() -> int:
         thread.start()
         base = f"http://127.0.0.1:{port}"
         try:
-            # 五个 GET
+            # 六个 GET
             html = get(base, "/")
             # #99：hero 回答「现在正常吗 / 有没有事要我批」，流水和投递默认折叠。
             for marker in ('class="hero"', 'id="dot"', 'id="badge"', 'id="verdict"',
@@ -599,16 +713,32 @@ def _selftest() -> int:
             # 批准按钮必须带那个非简单头，否则会被自己的 403 挡掉
             assert '"X-Wick-Panel": "1"' in html, "页面的批准请求要带 X-Wick-Panel"
 
-            # ---- #92 页面高度预算：默认 8 + 5 行，展开默认值会让页面重新变 4 屏 ----
+            # ---- #101 筛选与分页：控件、文案、/facets 都在这页里 ----
+            assert 'id="events-tools"' in html and 'id="deliveries-tools"' in html, \
+                "两张表上方都要有筛选区"
+            assert 'id="events-pager"' in html and 'id="deliveries-pager"' in html, \
+                "两张表底部都要有分页区"
+            assert "全部状态" in html and "全部来源" in html and "全部渠道" in html, \
+                "下拉要有「全部」选项"
+            assert "清除筛选" in html, "要有清除筛选的文字按钮"
+            assert "上一页" in html and "下一页" in html, "分页要有上一页/下一页"
+            assert '第 " + page + " / " + pages + " 页"' in html, "分页文案要是「第 X / Y 页」"
+            assert '"/facets"' in html, "筛选选项必须来自 /facets"
+            assert "?limit=" in html and "&offset=" in html, "列表请求要带 limit/offset"
+            assert "listUrl(\"events\")" in html and "listUrl(\"deliveries\")" in html, \
+                "两张表都要走带筛选的分页 URL"
+            for word in ("需要你", "建议", "可以", "一切正常", "租约", "合并", "去重"):
+                assert word not in html, f"面板文案里还留着「{word}」"
+
+            # ---- #92 页面高度预算：每页 8 + 5 行，展开默认值会让页面重新变 4 屏 ----
             import re
             ev_default = re.search(r"var DEFAULT_EVENTS = (\d+);", html)
             dl_default = re.search(r"var DEFAULT_DELIVERIES = (\d+);", html)
-            assert ev_default and dl_default, "面板缺默认行数常量"
+            assert ev_default and dl_default, "面板缺每页行数常量"
             ev_default, dl_default = int(ev_default.group(1)), int(dl_default.group(1))
-            assert "显示全部 (" in html, "折叠后必须有「显示全部 (N)」按钮"
             # 真实高度要浏览器排版；这里按「固定块 + 行数 × 单行高」做上界。
-            # 默认两份详情都收起，实测 body.scrollHeight=776px（1 件待批）。
-            PANEL_FIXED_PX, PANEL_ROW_PX = 800, 26
+            # 默认两份详情都收起，实测 body.scrollHeight 约 776px（1 件待批）。
+            PANEL_FIXED_PX, PANEL_ROW_PX = 820, 26
             height_budget = PANEL_FIXED_PX + PANEL_ROW_PX * (ev_default + dl_default)
             assert height_budget < 1200, f"默认页面高度预算 {height_budget}px 超过 1200px"
             assert (ev_default, dl_default) == (8, 5), (ev_default, dl_default)
@@ -619,10 +749,9 @@ def _selftest() -> int:
             vbody = vm.group(1)
             assert "approvals" in vbody and "events_failed" in vbody, \
                 "verdict 必须同时看 waiting 审批和失败事件"
-            assert "waiting === 1" in vbody and "有一件事需要你点头" in vbody, vbody
-            assert "件事需要你点头" in vbody, vbody
-            assert "没有待批但有 " in vbody and "次失败需要看" in vbody, vbody
-            assert "此刻没有需要你处理的事" in vbody, vbody
+            assert "条待批准" in vbody, vbody
+            assert "次失败，没有待批" in vbody, vbody
+            assert "无待批，无失败" in vbody, vbody
             assert '"warn"' in vbody and '"bad"' in vbody and '"ok"' in vbody, vbody
             # 结构也钉住：四个出口、三个 if——写死一句话（少掉 waiting 分支）会红。
             assert vbody.count("return") == 4, "verdict 只该有四个出口：读不到/待批/失败/正常"
@@ -664,20 +793,29 @@ def _selftest() -> int:
             assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", old_label), old_label
             assert _rel_label(None, fixed_now) == "—"
 
-            events = get(base, "/events")
+            events_resp = get(base, "/events")
+            assert events_resp["total"] == 3 and events_resp["limit"] == LIMIT_DEFAULT, events_resp
+            assert events_resp["offset"] == 0, events_resp
+            events = events_resp["items"]
             assert [e["source_type"] for e in events] == ["followup", "github_issue", "github_issue"], events
             fu = events[0]
             assert fu["payload"]["title"] == "复查面板", fu          # 定时器事件要有自己的标题
             assert fu["due_at"] == "2099-01-01T09:00:00+00:00", fu    # 到期时间要能渲染
             assert events[1]["source_id"] == "cmyyy/wick#6", events[1]
             assert events[1]["status"] == "pending" and events[1]["attempts"] == 0, events[1]
-            assert len(get(base, "/events?limit=1")) == 1, "limit 参数没生效"
+            one = get(base, "/events?limit=1")
+            assert len(one["items"]) == 1 and one["total"] == 3 and one["limit"] == 1, \
+                "limit 参数没生效"
 
             approvals = get(base, "/approvals")
             assert len(approvals) == 1 and approvals[0]["id"] == aid, approvals
             assert approvals[0]["detail"]["repo"] == "cmyyy/wick", approvals[0]
 
-            deliveries = get(base, "/deliveries")
+            deliveries_resp = get(base, "/deliveries")
+            deliveries = deliveries_resp["items"]
+            # total 是筛选后的原始行数（3），页面按 (event_id, status) 归并后是 2 行。
+            assert deliveries_resp["total"] == 3 and deliveries_resp["limit"] == LIMIT_DEFAULT, \
+                deliveries_resp
             # ev_dup 的两条 sent 同事件同状态现在并成一行，保留最新一条（「第二次」）
             assert len(deliveries) == 2, deliveries
             assert deliveries[0]["body"] == "第二次", deliveries[0]
@@ -707,7 +845,7 @@ def _selftest() -> int:
             assert grouped[0]["merged"] is True and grouped[0]["status"] == "throttled", grouped[0]
             assert grouped[0]["body"] == "第 18 次", grouped[0]        # 最新一条（id 最大）的 body
             assert len(grouped[0]["ids"]) == 18 and grouped[0]["ids"][0] == 118, grouped[0]
-            assert "18" in grouped[0]["note"], grouped[0]
+            assert grouped[0]["note"] == "事件 #7 · 18 条（最近一条 #118）", grouped[0]
             assert grouped[1]["merged"] is False, grouped[1]           # 同事件不同状态不合并
             assert grouped[2]["count"] == 1 and grouped[2]["event_id"] == 8, grouped[2]
             # 同状态但 event_id 为空：不合并（没有可依赖的事件身份）
@@ -912,10 +1050,64 @@ def _selftest() -> int:
             assert full_stats["spend"]["limit_label"] == "¥15", full_stats
             assert full_stats["spend"]["over_label"] == "$0.89", full_stats
 
+            # ---- #101 服务端分页 / 筛选 / facets：用真库真 HTTP 打 ----
+            page_path = Path(td) / "page.db"
+            conn = db.connect(page_path)
+            for i in range(1, 13):
+                source = "manual" if i % 2 else "github_issue"
+                eid, created = db.enqueue(conn, source, f"page-{i}", {"title": f"第 {i} 条"})
+                assert eid is not None and created, (eid, created)
+                state = "done" if i <= 5 else ("failed" if i <= 7 else "pending")
+                conn.execute("UPDATE events SET status=? WHERE id=?", (state, eid))
+            for i in range(1, 13):
+                db.add_delivery(conn, None, f"投递 {i}", channel="feishu" if i <= 6 else "slack")
+                state = "sent" if i <= 6 else ("throttled" if i <= 9 else "failed")
+                conn.execute("UPDATE deliveries SET status=? WHERE body=?", (state, f"投递 {i}"))
+            conn.commit()
+            conn.close()
+            server.db_path = page_path
+
+            # 第 6-10 条 = id 7..3；total 仍是全库 12。
+            page6 = get(base, "/events?limit=5&offset=5")
+            assert [e["id"] for e in page6["items"]] == [7, 6, 5, 4, 3], page6
+            assert page6["total"] == 12 and page6["limit"] == 5 and page6["offset"] == 5, page6
+            # total 必须是筛选后的 5，不是全表的 12 —— 把它改成全表行数这里会红。
+            done = get(base, "/events?status=done&limit=2&offset=0")
+            assert done["total"] == 5 and len(done["items"]) == 2, done
+            assert [e["id"] for e in done["items"]] == [5, 4], done
+            assert {e["status"] for e in done["items"]} == {"done"}, done
+            done2 = get(base, "/events?status=done&limit=2&offset=2")
+            assert [e["id"] for e in done2["items"]] == [3, 2] and done2["total"] == 5, done2
+            # 非法 status 当没传：回到 12；上限夹到 200。
+            assert get(base, "/events?status=zzz")["total"] == 12, "非法 status 不该过滤"
+            clamped = get(base, "/events?limit=9999")
+            assert clamped["limit"] == LIMIT_MAX and clamped["total"] == 12, clamped
+            # source 只认库里真有的值
+            manual = get(base, "/events?source=manual&limit=200")
+            assert manual["total"] == 6 and all(e["source_type"] == "manual" for e in manual["items"]), manual
+            assert get(base, "/events?source=zzz")["total"] == 12, "非法 source 不该过滤"
+
+            dl_page6 = get(base, "/deliveries?limit=5&offset=5")
+            assert [d["id"] for d in dl_page6["items"]] == [7, 6, 5, 4, 3], dl_page6
+            assert dl_page6["total"] == 12 and dl_page6["offset"] == 5, dl_page6
+            sent = get(base, "/deliveries?status=sent")
+            assert sent["total"] == 6 and all(d["status"] == "sent" for d in sent["items"]), sent
+            mix = get(base, "/deliveries?channel=slack&status=throttled")
+            assert mix["total"] == 3, mix
+            assert get(base, "/deliveries?status=zzz")["total"] == 12, "非法投递 status 不该过滤"
+            assert get(base, "/deliveries?channel=zzz")["total"] == 12, "非法 channel 不该过滤"
+
+            fx = get(base, "/facets")
+            assert fx["event_status"] == {"done": 5, "failed": 2, "pending": 5}, fx
+            assert fx["event_source"] == {"github_issue": 6, "manual": 6}, fx
+            assert fx["delivery_status"] == {"failed": 3, "sent": 6, "throttled": 3}, fx
+            assert fx["delivery_channel"] == {"feishu": 6, "slack": 6}, fx
+
             # 库不存在 / 表缺失：三块列表是 null（读不到），不是 []（队列确实是空的）
             server.db_path = Path(td) / "absent.db"
             assert get(base, "/events") is None, "缺库应是 null，不是 []"
             assert get(base, "/approvals") is None and get(base, "/deliveries") is None, "缺库应是 null"
+            assert get(base, "/facets") is None, "缺库时 facets 也该是 null"
             assert get(base, "/stats") == {}, "缺库应返回空对象"
             assert not server.db_path.exists(), "读接口不该创建数据库"
 
@@ -934,12 +1126,17 @@ def _selftest() -> int:
             assert journal != "wal", f"批准不该把空文件切成 WAL（现在 {journal}）"
             assert not (bare.parent / (bare.name + "-wal")).exists(), "批准不该留下 -wal 文件"
 
-            # 反过来：库读得到但没有行 → []，不是 null
+            # 反过来：库读得到但没有行 → 空 items 对象，不是 null
             empty = Path(td) / "empty.db"
             db.connect(empty).close()
             server.db_path = empty
-            assert get(base, "/events") == [] and get(base, "/deliveries") == [], "空库应是 [] 不是 null"
+            empty_events = get(base, "/events")
+            empty_deliveries = get(base, "/deliveries")
+            assert empty_events["items"] == [] and empty_events["total"] == 0, empty_events
+            assert empty_deliveries["items"] == [] and empty_deliveries["total"] == 0, empty_deliveries
             assert get(base, "/approvals") == [], "没有待批准应是 [] 不是 null"
+            empty_fx = get(base, "/facets")
+            assert all(v == {} for v in empty_fx.values()), empty_fx
             empty_stats = get(base, "/stats")
             assert empty_stats["phase"] is None, empty_stats
             assert empty_stats["spend"]["today"] == "0", empty_stats
@@ -963,14 +1160,15 @@ def _selftest() -> int:
     else:
         os.environ["WICK_DAILY_BUDGET"] = original_budget_env
 
-    print("server.py selftest OK: 五个 GET 真库读数 / 跨站 POST 403 且库不变 / 批准只改 status 且 "
+    print("server.py selftest OK: 六个 GET 真库读数 / 跨站 POST 403 且库不变 / 批准只改 status 且 "
           "executed_at 仍 NULL / 空文件批准不建表不开 WAL / 带 body 的 POST 不打乱 keep-alive / "
-          "重复处理率 0 不是 NaN / 假死回收未接入 / 缺库缺表返 null、空库返 [] / 定时器事件带标题与 due_at / "
+          "重复处理率 0 不是 NaN / 假死回收未接入 / 缺库缺表返 null、空库空 items / 定时器事件带标题与 due_at / "
           "phase 只在运行中显示且超阈值标 STALLED / spend 四态 0 $? $0.05 $0.05+ 且带 limit/超支文案 / "
-          "budget 只在 halted 时出现且保留 ¥15 原文 / 默认 8+5 行折叠且高度预算 < 1200px / "
+          "budget 只在 halted 时出现且保留 ¥15 原文 / 默认 8+5 行且高度预算 < 1200px / "
+          "分页 limit/offset/非法筛选/夹到 200 且 total 是筛选后总数 / facets 真实计数 / "
           "hero 结论句 verdict 三档 / 花费条按 spent÷limit 且 80/100 两道阈值 / "
           "每个 th 有 scope、每个 table 有 caption、每个按钮有 aria-label / "
-          "同 event_id 同状态投递合并并保留最新 body / 相对时间超过 24 小时回绝对日期 / 关得掉")
+          "同 event_id 同状态投递并保留最新 body / 相对时间超过 24 小时回绝对日期 / 关得掉")
     return 0
 
 

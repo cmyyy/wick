@@ -90,7 +90,7 @@
   summary .count { margin-left: auto; font-size: 11px; color: var(--dim); font-weight: 400; font-variant-numeric: tabular-nums; }
 
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { text-align: left; padding: 8px 12px; border-top: 1px solid var(--line); }
+  th, td { text-align: left; padding: 7px 12px; border-top: 1px solid var(--line); }
   th { font-size: 11px; color: var(--dim); font-weight: 500; letter-spacing: .03em; text-transform: uppercase; }
   td { font-variant-numeric: tabular-nums; vertical-align: top; }
   td.num { text-align: right; }
@@ -107,6 +107,14 @@
   .toggle { font: inherit; font-size: 12px; margin: 10px 0 2px 18px; padding: 4px 12px; border-radius: 6px;
             border: 1px solid var(--line); background: transparent; color: var(--dim); cursor: pointer; }
   .toggle:hover { color: var(--fg); border-color: #39404d; }
+  /* 筛选在上、分页在下：每页只渲染服务端给的一页，不再整段展开。 */
+  .tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 18px 2px; }
+  .tools select { font: inherit; font-size: 12px; color: var(--fg); background: #0b0d11;
+                  border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  .tools .toggle { margin: 0; }
+  .pager { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 8px 18px 8px; }
+  .pager .toggle { margin: 0; }
+  .pager .page { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
   footer { color: var(--dim); font-size: 11px; margin-top: 4px; }
   @media (max-width: 640px) {
     .stats { flex-wrap: wrap; gap: 16px 0; }
@@ -152,12 +160,16 @@
 
   <details class="fold" id="events-fold">
     <summary><span>最近事件</span><span class="count" id="events-count"></span></summary>
+    <div class="tools" id="events-tools"></div>
     <div id="events"></div>
+    <div class="pager" id="events-pager" hidden></div>
   </details>
 
   <details class="fold" id="deliveries-fold">
     <summary><span>投递记录</span><span class="count" id="deliveries-count"></span></summary>
+    <div class="tools" id="deliveries-tools"></div>
     <div id="deliveries"></div>
+    <div class="pager" id="deliveries-pager" hidden></div>
   </details>
 
   <footer>5 秒自动刷新；后台标签页不轮询。数据直接来自 wick 的 sqlite，没有缓存层。</footer>
@@ -169,15 +181,17 @@
 
   var POLL_MS = 5000;
   var EMPTY = "无数据（数据库读不到）";
-  // 首屏只画这么多行；「显示全部」纯前端展开，不动服务端的 LIMIT_DEFAULT。
+  // 服务端分页：每页行数随请求发给服务端，页面只渲染这一页。
   var DEFAULT_EVENTS = 8;
   var DEFAULT_DELIVERIES = 5;
-  var expanded = { events: false, deliveries: false };
+  var lists = {
+    events: { key: "events", limit: DEFAULT_EVENTS, offset: 0, status: "", source: "" },
+    deliveries: { key: "deliveries", limit: DEFAULT_DELIVERIES, offset: 0, status: "", channel: "" }
+  };
   var busy = null;
   var noteTimer = null;
   var noteActive = false;
   var lastApprovals = [];
-  var eventsCache = null;
 
   function $(id) { return document.getElementById(id); }
 
@@ -188,7 +202,7 @@
     return node;
   }
 
-  // 所有按钮都从这里造：读屏需要能念出按钮是干什么的，省略号/「显示全部」
+  // 所有按钮都从这里造：读屏要能念出按钮是干什么的，省略号/翻页箭头
   // 这类没有自解释文字的按钮必须带 aria-label。
   function button(text, cls, label) {
     var node = el("button", text, cls);
@@ -207,8 +221,8 @@
   function when(ts) { return ts ? String(ts).replace("T", " ").slice(0, 19) : "—"; }
 
   // Two different empty states, and they must not be confused: `null` means the
-  // fetch failed / the database is unreadable; `[]` means there is simply
-  // nothing to show yet.
+  // fetch failed / the database is unreadable; `{items: []}` means there is
+  // simply nothing to show yet.
   function emptyBox(text) { return el("div", text || EMPTY, "empty"); }
 
   // ---- 结论句 ---------------------------------------------------------
@@ -225,49 +239,32 @@
       return {
         tone: "warn",
         badge: waiting + " 项待批",
-        text: waiting === 1 ? "有一件事需要你点头" : "有 " + waiting + " 件事需要你点头"
+        text: waiting + " 条待批准"
       };
     }
     if (failed > 0) {
       return {
         tone: "bad",
-        badge: failed + " 次失败",
-        text: "没有待批但有 " + failed + " 次失败需要看"
+        badge: "失败",
+        text: failed + " 次失败，没有待批"
       };
     }
-    return { tone: "ok", badge: "全部正常", text: "此刻没有需要你处理的事" };
+    return { tone: "ok", badge: "0 失败", text: "无待批，无失败" };
   }
 
   // ---- hero -----------------------------------------------------------
 
-  function lastDone(events) {
-    if (!events || !events.length) return null;
-    var best = null;
-    events.forEach(function (e) {
-      if (e.status !== "done") return;
-      if (!best || String(e.updated_at) > String(best.updated_at)) best = e;
-    });
-    return best;
-  }
-
-  function composeSub(stats, approvals, v) {
+  function composeSub(stats) {
     var parts = [];
     var phase = stats && stats.phase;
     if (phase) {
       parts.push("事件 #" + phase.event_id + " 正在 " + phase.phase +
         (phase.stalled ? "（超过 " + phase.limit_seconds + "s）" : " · " + phase.age));
-    } else if (v.tone === "warn") {
-      parts.push("除此之外一切正常");
-    } else if (v.tone === "bad" && stats && stats.events_total != null) {
-      parts.push("失败记录在下面的「最近事件」里");
-    } else if (v.tone === "ok") {
-      parts.push("一切正常");
     }
-    if (eventsCache == null) {
+    if (!stats || stats.events_total == null) {
       parts.push("任务记录读不到");
     } else {
-      var done = lastDone(eventsCache);
-      var label = done && (done.updated_label || "");
+      var label = stats.last_done_label;
       if (!label) parts.push("还没有完成过任务");
       else if (label === "刚刚" || /前$/.test(label)) parts.push("最近一次任务 " + label + "完成");
       else parts.push("最近一次任务完成于 " + label);
@@ -285,7 +282,7 @@
     $("badge").className = "badge " + v.tone;
     $("badge").textContent = v.badge;
     $("verdict").textContent = v.text;
-    $("sub").textContent = composeSub(stats, approvals, v);
+    $("sub").textContent = composeSub(stats);
     renderStats(stats);
     renderBudget(stats);
   }
@@ -317,14 +314,14 @@
     var stale = stats.stale_requeued;
     var staleHint = stale == null
       ? "未接入"
-      : (stale === 0 ? "没有租约过期的任务" : "租约过期放回队列");
+      : (stale === 0 ? "没有超时任务" : "超时未完成，已放回");
     host.appendChild(statCell("事件总数", stats.events_total,
       stats.events_failed ? stats.events_failed + " 次失败" : "没有失败",
       stats.events_failed > 0));
     host.appendChild(statCell("重复处理率", rateNode,
       stats.duplicate_events + " / " + stats.events_with_sent_delivery + " 已通知", false));
     host.appendChild(statCell("假死回收", stale == null ? "—" : stale, staleHint, false));
-    host.appendChild(statCell("今日投递", stats.deliveries_today, "今日新增", false));
+    host.appendChild(statCell("今日投递", stats.deliveries_today, "条", false));
   }
 
   // 进度条宽度只由 spent / limit 决定；>80% 黄，>=100% 红。金额文案全部来自
@@ -463,39 +460,140 @@
 
   function stamp(row) { return row.created_label || when(row.created_at); }
 
-  function renderList(opts) {
-    var rows = opts.rows;
+  // ---- 筛选 / 分页 -----------------------------------------------------
+  // 控件只建一次：轮询每 5 秒重画表格，不能把用户正在选的 select 拆掉。
+  // 选项来自服务端 /facets 的真实计数，页面不写死状态或来源。
+
+  function makeSelect(id, label, allLabel) {
+    var sel = el("select");
+    sel.id = id;
+    sel.setAttribute("aria-label", label);
+    var opt = el("option", allLabel);
+    opt.value = "";
+    sel.appendChild(opt);
+    return sel;
+  }
+
+  function updateClear(key) {
+    var st = lists[key];
+    var second = key === "events" ? "source" : "channel";
+    $(key + "-clear").hidden = !(st.status || st[second]);
+  }
+
+  function initControls(key, other, name) {
+    var st = lists[key];
+    var tools = $(key + "-tools");
+    var status = makeSelect(key + "-status", "状态筛选", "全部状态");
+    var second = makeSelect(key + "-" + other.field, other.label, other.allLabel);
+    status.onchange = function () {
+      st.status = status.value;
+      st.offset = 0;
+      updateClear(key);
+      load(true);
+    };
+    second.onchange = function () {
+      st[other.field] = second.value;
+      st.offset = 0;
+      updateClear(key);
+      load(true);
+    };
+    var clear = button("清除筛选", "toggle", "清除" + name + "筛选");
+    clear.id = key + "-clear";
+    clear.hidden = true;
+    clear.onclick = function () {
+      st.status = "";
+      st[other.field] = "";
+      st.offset = 0;
+      status.value = "";
+      second.value = "";
+      updateClear(key);
+      load(true);
+    };
+    tools.appendChild(status);
+    tools.appendChild(second);
+    tools.appendChild(clear);
+
+    var pager = $(key + "-pager");
+    var prev = button("‹ 上一页", "toggle", "上一页");
+    prev.id = key + "-prev";
+    prev.onclick = function () {
+      if (st.offset >= st.limit) {
+        st.offset -= st.limit;
+        load(true);
+      }
+    };
+    var page = el("span", "", "page");
+    page.id = key + "-page";
+    var next = button("下一页 ›", "toggle", "下一页");
+    next.id = key + "-next";
+    next.onclick = function () {
+      st.offset += st.limit;
+      load(true);
+    };
+    pager.appendChild(prev);
+    pager.appendChild(page);
+    pager.appendChild(next);
+  }
+
+  function fillSelect(sel, counts, allLabel) {
+    var signature = JSON.stringify(counts || {});
+    if (sel.getAttribute("data-signature") === signature) return;
+    sel.setAttribute("data-signature", signature);
+    var current = sel.value;
+    sel.textContent = "";
+    var all = el("option", allLabel);
+    all.value = "";
+    sel.appendChild(all);
+    Object.keys(counts || {}).sort().forEach(function (value) {
+      var opt = el("option", value + " (" + counts[value] + ")");
+      opt.value = value;
+      sel.appendChild(opt);
+    });
+    sel.value = current;
+    if (sel.value !== current) sel.value = "";
+  }
+
+  function fillFilters(data) {
+    if (!data) return;
+    fillSelect($("events-status"), data.event_status, "全部状态");
+    fillSelect($("events-source"), data.event_source, "全部来源");
+    fillSelect($("deliveries-status"), data.delivery_status, "全部状态");
+    fillSelect($("deliveries-channel"), data.delivery_channel, "全部渠道");
+    updateClear("events");
+    updateClear("deliveries");
+  }
+
+  function updatePager(key, total) {
+    var st = lists[key];
+    var pages = Math.max(1, Math.ceil(total / st.limit));
+    var page = Math.floor(st.offset / st.limit) + 1;
+    if (page > pages) page = pages;
+    $(key + "-pager").hidden = pages <= 1;
+    $(key + "-page").textContent = "第 " + page + " / " + pages + " 页";
+    $(key + "-prev").disabled = page <= 1;
+    $(key + "-next").disabled = page >= pages;
+  }
+
+  function renderList(opts, data) {
     var host = $(opts.host);
     var count = $(opts.count);
     host.textContent = "";
-    if (rows == null) {
+    if (data == null) {
       count.textContent = "读不到";
+      $(opts.pager).hidden = true;
       host.appendChild(emptyBox(EMPTY));
       return;
     }
+    var rows = data.items || [];
+    var total = data.total || 0;
+    count.textContent = total + " 条";
+    updatePager(opts.key, total);
     if (!rows.length) {
-      count.textContent = "0 条";
       host.appendChild(emptyBox(opts.emptyText));
       return;
     }
-    var all = expanded[opts.key];
-    var shown = all ? rows : rows.slice(0, opts.defaultCount);
-    count.textContent = rows.length + " 条 · " +
-      (all ? "显示全部" : "显示 " + shown.length + " 条");
-    host.appendChild(table(opts.caption + "（共 " + rows.length + " 条，显示 " + shown.length + " 条）",
-      opts.headers, shown, opts.build));
-    if (rows.length > opts.defaultCount) {
-      var more = button(all ? "收起" : "显示全部 (" + rows.length + ")",
-        "toggle",
-        all ? "只显示最近 " + opts.defaultCount + " 条" + opts.label
-            : "展开全部 " + rows.length + " 条" + opts.label);
-      more.setAttribute("aria-expanded", all ? "true" : "false");
-      more.onclick = function () {
-        expanded[opts.key] = !expanded[opts.key];
-        renderList(opts);
-      };
-      host.appendChild(more);
-    }
+    host.appendChild(table(opts.caption + "（共 " + total + " 条，本页 " + rows.length + " 条）",
+      opts.headers, rows, opts.build));
   }
 
   // due_at 在将来 → 「预定 11-23 09:00」。否则「排在未来」和「该跑没人跑」长得一模一样。
@@ -509,10 +607,10 @@
       pad(d.getHours()) + ":" + pad(d.getMinutes());
   }
 
-  function renderEvents(rows) {
+  function renderEvents(data) {
     renderList({
-      rows: rows, key: "events", defaultCount: DEFAULT_EVENTS,
-      host: "events", count: "events-count", label: "事件",
+      key: "events", pager: "events-pager",
+      host: "events", count: "events-count",
       caption: "最近事件",
       emptyText: "还没有事件",
       headers: ["ID", "来源", "状态", "尝试", "创建时间"],
@@ -534,13 +632,13 @@
         tr.appendChild(td(e.attempts, "num"));
         tr.appendChild(td(stamp(e)));
       }
-    });
+    }, data);
   }
 
-  function renderDeliveries(rows) {
+  function renderDeliveries(data) {
     renderList({
-      rows: rows, key: "deliveries", defaultCount: DEFAULT_DELIVERIES,
-      host: "deliveries", count: "deliveries-count", label: "投递记录",
+      key: "deliveries", pager: "deliveries-pager",
+      host: "deliveries", count: "deliveries-count",
       caption: "投递记录",
       emptyText: "还没有投递",
       headers: ["渠道", "状态", "尝试", "创建时间", "内容"],
@@ -550,15 +648,16 @@
         st.appendChild(d.merged ? tag(d.status, d.status + " × " + d.count) : tag(d.status));
         if (d.merged) {
           var ids = d.event_ids && d.event_ids.length ? "事件 #" + d.event_ids.join(", #") : "";
-          var noteNode = el("div", (ids ? ids + " · " : "") + d.count + " 条", "note-line");
-          noteNode.title = (ids ? ids + "；" : "") + d.note;
+          var noteText = d.note || ((ids ? ids + " · " : "") + d.count + " 条");
+          var noteNode = el("div", noteText, "note-line");
+          noteNode.title = noteText;
           st.appendChild(noteNode);
         }
         tr.appendChild(st);
         tr.appendChild(td(d.attempts, "num"));
         tr.appendChild(td(stamp(d)));
         var cell = el("td");
-        // 合并行只显示最近一条的 body（服务端已按 (event_id, status) 保留最新那条），
+        // 同一事件同状态只占一行（服务端保留最新那条的 body），
         // 页面上也只放一份文本：展开是换这个节点的文字，不再并排第二个副本。
         var body = d.body || "";
         var clipped = body.length > 80;
@@ -578,7 +677,7 @@
         }
         tr.appendChild(cell);
       }
-    });
+    }, data);
   }
 
   // ---- 请求 -----------------------------------------------------------
@@ -589,19 +688,31 @@
       .catch(function () { return null; });
   }
 
+  function listUrl(key) {
+    var st = lists[key];
+    var url = "/" + key + "?limit=" + st.limit + "&offset=" + st.offset;
+    if (st.status) url += "&status=" + encodeURIComponent(st.status);
+    var second = key === "events" ? "source" : "channel";
+    if (st[second]) url += "&" + second + "=" + encodeURIComponent(st[second]);
+    return url;
+  }
+
   function load(force) {
     // Background tabs must not poll, but the FIRST paint has to happen even when
     // the tab opens in the background -- otherwise the panel stays blank until
     // the user happens to bring it forward.
     if (!force && document.hidden) return Promise.resolve();
-    return Promise.all(["/events", "/approvals", "/deliveries", "/stats"].map(getJSON))
+    var urls = [listUrl("events"), listUrl("deliveries"), "/approvals", "/stats", "/facets"];
+    return Promise.all(urls.map(getJSON))
       .then(function (res) {
-        // 保留 null：null = 这次请求失败（渲染成"读不到"），[] = 确实没有记录。
-        eventsCache = res[0];
-        renderHero(res[3], res[1]);
-        renderApprovals(res[1]);
-        renderEvents(res[0]);
-        renderDeliveries(res[2]);
+        // 保留 null：null = 这次请求失败（渲染成"读不到"），对象空 items = 确实没有记录。
+        var events = res[0];
+        var deliveries = res[1];
+        fillFilters(res[4]);
+        renderHero(res[3], res[2]);
+        renderApprovals(res[2]);
+        renderEvents(events);
+        renderDeliveries(deliveries);
       });
   }
 
@@ -627,6 +738,8 @@
       });
   }
 
+  initControls("events", { field: "source", label: "来源筛选", allLabel: "全部来源" }, "事件");
+  initControls("deliveries", { field: "channel", label: "渠道筛选", allLabel: "全部渠道" }, "投递");
   load(true);
   setInterval(function () { load(false); }, POLL_MS);
 })();
