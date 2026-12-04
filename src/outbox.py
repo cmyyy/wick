@@ -2,20 +2,20 @@
 
 Before this module the deliveries table was write-only: rows piled up in
 `queued` and nobody sent them. Now one `drain` pass turns due rows into
-messages, with a daily cap and retries:
+messages, with retries:
 
-    queued ──► sent        delivered, counted against today's cap
-       ├────► throttled   over the cap; due again at the next local midnight
+    queued ──► sent        delivered
        ├────► failed      MAX_ATTEMPTS spent -- give up
        └────► queued      attempt failed, retry scheduled (self-loop)
 
-`throttled` returns to `queued` by itself once its next_attempt_at passes, and a
-retry keeps status `queued` with a future next_attempt_at, so `failed` only ever
-means "gave up", never "will try again later".
+A retry keeps status `queued` with a future next_attempt_at, so `failed` only
+ever means "gave up", never "will try again later".
 
-ponytail: daily spend is a COUNT(*) over today's `sent` rows instead of a
-counter in meta. The table is small and a count cannot drift from the rows it
-counts.
+There is no daily message cap (#104): spend is gated once, by
+WICK_DAILY_BUDGET before an event is claimed, and deliveries are produced only
+from event results (one event yields at most a couple). `throttled` stays in the
+state machine and the CHECK constraint so the historical rows still read, but
+`drain` never produces or revives one.
 """
 from __future__ import annotations
 
@@ -31,8 +31,6 @@ import db  # for the shared connection lock: see db.LOCK (#26)
 
 log = logging.getLogger("wick.outbox")
 
-# 20 a day by default: a busy day must not turn the channel into a firehose.
-DAILY_LIMIT = int(os.environ.get("WICK_DAILY_LIMIT", "20"))
 MAX_ATTEMPTS = int(os.environ.get("WICK_MAX_ATTEMPTS", "4"))
 BACKOFF_BASE = int(os.environ.get("WICK_BACKOFF_BASE", "60"))  # seconds
 BACKOFF_CAP = 3600  # an hour is plenty; longer waits belong to a rethink, not a retry
@@ -62,16 +60,6 @@ ALLOWED = {
 
 def _iso(ts: datetime) -> str:
     return ts.astimezone(timezone.utc).isoformat(timespec="seconds")
-
-
-def day_start(ts: datetime | None = None) -> datetime:
-    """Local midnight: "today" means the user's today, not UTC's."""
-    local = (ts or datetime.now(timezone.utc)).astimezone()
-    return local.replace(hour=0, minute=0, second=0, microsecond=0)
-
-
-def next_day_start(ts: datetime | None = None) -> datetime:
-    return day_start(ts) + timedelta(days=1)
 
 
 def backoff_delay(attempts: int) -> int:
@@ -186,38 +174,22 @@ def claim(conn: sqlite3.Connection, delivery_id: int, now: datetime,
     return row
 
 
-def sent_today(conn: sqlite3.Connection, ts: datetime | None = None) -> int:
-    return conn.execute(
-        "SELECT COUNT(*) c FROM deliveries WHERE status='sent' AND sent_at >= ?",
-        (_iso(day_start(ts)),),
-    ).fetchone()["c"]
-
-
-def drain(conn: sqlite3.Connection, *, limit: int | None = None,
-          now_dt: datetime | None = None, send_fn=None) -> dict:
+def drain(conn: sqlite3.Connection, *, now_dt: datetime | None = None,
+          send_fn=None) -> dict:
     """Send every delivery that is due. Returns counts per outcome.
 
     Safe to run concurrently (resident worker plus a manual `--drain`): each row
     is claimed atomically before its body is sent, so two drains never send the
     same delivery and neither raises on a lost race.
 
-    `limit` overrides the daily cap; `now_dt` and `send_fn` exist so the
-    self-check can drive the clock and make the channel fail on purpose.
+    `now_dt` and `send_fn` exist so the self-check can drive the clock and make
+    the channel fail on purpose.
     """
-    limit = DAILY_LIMIT if limit is None else limit
     send_fn = send_fn or send
     now = now_dt or datetime.now(timezone.utc)
     now_s = _iso(now)
 
-    # Yesterday's throttled rows become candidates again at their due time. The
-    # lock covers the write only: send_fn below can take minutes (SEND_TIMEOUT),
-    # and holding the shared connection that long would freeze every handler.
-    with db.LOCK:
-        conn.execute("UPDATE deliveries SET status='queued' "
-                     "WHERE status='throttled' AND next_attempt_at <= ?", (now_s,))
-        conn.commit()
-
-    stats = {"sent": 0, "throttled": 0, "failed": 0, "retrying": 0}
+    stats = {"sent": 0, "failed": 0, "retrying": 0}
     due = conn.execute(
         "SELECT id FROM deliveries WHERE status='queued' "
         "AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ORDER BY id", (now_s,),
@@ -229,13 +201,6 @@ def drain(conn: sqlite3.Connection, *, limit: int | None = None,
         # `sent -> sent` transition.
         row = claim(conn, candidate["id"], now)
         if row is None:
-            continue
-        if sent_today(conn, now) >= limit:
-            # ponytail: the cap is counted per drain, so two simultaneous drains
-            # can overshoot it by up to one pass each. A hard cap needs a shared
-            # counter row; not worth it for a channel throttle.
-            transition(conn, row["id"], "throttled", next_attempt_at=_iso(next_day_start(now)))
-            stats["throttled"] += 1
             continue
         attempts = row["attempts"] + 1
         try:
@@ -261,64 +226,55 @@ def drain(conn: sqlite3.Connection, *, limit: int | None = None,
 # ---------------------------------------------------------------- selftest
 
 def _selftest() -> int:
-    """Self-check: real subprocess send, throttle boundary, backoff, state machine."""
+    """Self-check: real subprocess send, no message cap, backoff, state machine."""
     import tempfile
     from pathlib import Path
 
     import db
 
-    global DAILY_LIMIT
-
     # 1. Happy path: one row goes out, body and channel reach the command.
     conn = db.connect(":memory:")
     got: list[tuple[str, str]] = []
     db.add_delivery(conn, None, "已处理：断点续跑失败", "feishu")
-    stats = drain(conn, limit=20,
+    stats = drain(conn,
                   send_fn=lambda body, channel="feishu": got.append((channel, body)))
     row = conn.execute("SELECT * FROM deliveries").fetchone()
-    assert stats == {"sent": 1, "throttled": 0, "failed": 0, "retrying": 0}, stats
+    assert stats == {"sent": 1, "failed": 0, "retrying": 0}, stats
     assert row["status"] == "sent" and row["attempts"] == 1 and row["sent_at"], dict(row)
     assert got == [("feishu", "已处理：断点续跑失败")], got
 
-    # 2. Throttle boundary: cap 1, three rows -> first sent, rest pushed to tomorrow.
+    # 2. No daily message cap (#104): a hundred due rows all go out in one pass.
+    #    Spend is gated one layer up, by WICK_DAILY_BUDGET -- re-adding a
+    #    per-day count here would turn this assertion red.
     conn = db.connect(":memory:")
     now_dt = datetime(2026, 11, 21, 10, 0, tzinfo=timezone.utc)
-    for i in range(3):
+    for i in range(100):
         db.add_delivery(conn, None, f"第{i + 1}条")
+    # A historical throttled row: the status stays legal (ALLOWED, CHECK) and
+    # readable, but drain neither creates nor revives one.
+    conn.execute(
+        "INSERT INTO deliveries (body, status, next_attempt_at, created_at) "
+        "VALUES ('旧节流行', 'throttled', ?, ?)",
+        (_iso(now_dt - timedelta(days=1)), _iso(now_dt - timedelta(days=1))),
+    )
+    conn.commit()
+    assert "throttled" in ALLOWED["queued"], ALLOWED
     got.clear()
-    stats = drain(conn, limit=1, now_dt=now_dt,
+    stats = drain(conn, now_dt=now_dt,
                   send_fn=lambda body, channel="feishu": got.append((channel, body)))
-    assert stats["sent"] == 1 and stats["throttled"] == 2, stats
-    assert got == [("feishu", "第1条")], got
-    rows = conn.execute("SELECT status, next_attempt_at FROM deliveries ORDER BY id").fetchall()
-    assert [r["status"] for r in rows] == ["sent", "throttled", "throttled"], [dict(r) for r in rows]
-    tomorrow = _iso(next_day_start(now_dt))
-    assert rows[1]["next_attempt_at"] == tomorrow == rows[2]["next_attempt_at"], \
-        [dict(r) for r in rows]
+    assert stats == {"sent": 100, "failed": 0, "retrying": 0}, stats
+    assert [body for _channel, body in got] == [f"第{i + 1}条" for i in range(100)], got[:3]
+    counts = {r["status"]: r["c"] for r in conn.execute(
+        "SELECT status, COUNT(*) c FROM deliveries GROUP BY status")}
+    assert counts == {"sent": 100, "throttled": 1}, counts
+    old = conn.execute("SELECT body FROM deliveries WHERE status='throttled'").fetchone()
+    assert old is not None and old["body"] == "旧节流行", dict(old) if old else None
 
-    # Same local day, later (now_dt is 18:00 local): the cap is spent, nothing goes out.
-    got.clear()
-    assert drain(conn, limit=1, now_dt=now_dt + timedelta(minutes=30),
+    # A later pass has nothing due: the queue is empty, not throttled.
+    assert drain(conn, now_dt=now_dt + timedelta(minutes=30),
                  send_fn=lambda body, channel="feishu": got.append((channel, body))) \
-        == {"sent": 0, "throttled": 0, "failed": 0, "retrying": 0}
-    assert got == [], got
-
-    # Next day: throttled rows come back on their own and the budget is fresh.
-    stats = drain(conn, limit=1, now_dt=now_dt + timedelta(days=1),
-                  send_fn=lambda body, channel="feishu": got.append((channel, body)))
-    assert stats["sent"] == 1 and got == [("feishu", "第2条")], (stats, got)
-
-    # The default cap is 20/day.
-    saved = DAILY_LIMIT
-    try:
-        DAILY_LIMIT = 20
-        conn = db.connect(":memory:")
-        for _ in range(25):
-            db.add_delivery(conn, None, "刷屏测试")
-        stats = drain(conn, now_dt=now_dt, send_fn=lambda body, channel="feishu": None)
-        assert (stats["sent"], stats["throttled"]) == (20, 5), stats
-    finally:
-        DAILY_LIMIT = saved
+        == {"sent": 0, "failed": 0, "retrying": 0}
+    assert len(got) == 100, len(got)
 
     # 3. Backoff is exponential and capped (asserting the formula, not the
     # default: WICK_BACKOFF_BASE may legitimately be tuned from the environment).
@@ -329,8 +285,6 @@ def _selftest() -> int:
     # Untuned defaults are the numbers the roadmap promises.
     if "WICK_BACKOFF_BASE" not in os.environ:
         assert BACKOFF_BASE == 60
-    if "WICK_DAILY_LIMIT" not in os.environ:
-        assert DAILY_LIMIT == 20
 
     # 4. Failing send: retry with backoff, then give up as `failed` (terminal).
     conn = db.connect(":memory:")
@@ -340,7 +294,7 @@ def _selftest() -> int:
         raise RuntimeError("模拟投递失败")
 
     now = now_dt
-    stats = drain(conn, limit=20, now_dt=now, send_fn=boom)
+    stats = drain(conn, now_dt=now, send_fn=boom)
     row = conn.execute("SELECT status, attempts, next_attempt_at FROM deliveries").fetchone()
     assert stats["retrying"] == 1 and stats["failed"] == 0, stats
     assert row["status"] == "queued" and row["attempts"] == 1, dict(row)
@@ -348,26 +302,26 @@ def _selftest() -> int:
 
     # Not due yet: untouched, no extra attempt burned (half the backoff, so this
     # holds whatever WICK_BACKOFF_BASE is set to).
-    assert drain(conn, limit=20, now_dt=now + timedelta(seconds=BACKOFF_BASE / 2), send_fn=boom) \
-        == {"sent": 0, "throttled": 0, "failed": 0, "retrying": 0}
+    assert drain(conn, now_dt=now + timedelta(seconds=BACKOFF_BASE / 2), send_fn=boom) \
+        == {"sent": 0, "failed": 0, "retrying": 0}
     assert conn.execute("SELECT attempts FROM deliveries").fetchone()["attempts"] == 1
 
     for n in range(2, MAX_ATTEMPTS):
         now = now + timedelta(seconds=backoff_delay(n - 1))
-        assert drain(conn, limit=20, now_dt=now, send_fn=boom)["retrying"] == 1, n
+        assert drain(conn, now_dt=now, send_fn=boom)["retrying"] == 1, n
         row = conn.execute("SELECT status, attempts, next_attempt_at FROM deliveries").fetchone()
         assert row["status"] == "queued" and row["attempts"] == n, (n, dict(row))
         assert row["next_attempt_at"] == _iso(now + timedelta(seconds=backoff_delay(n))), \
             (n, dict(row))
 
     now = now + timedelta(seconds=backoff_delay(MAX_ATTEMPTS - 1))
-    stats = drain(conn, limit=20, now_dt=now, send_fn=boom)
+    stats = drain(conn, now_dt=now, send_fn=boom)
     row = conn.execute("SELECT status, attempts FROM deliveries").fetchone()
     assert stats["failed"] == 1, stats
     assert row["status"] == "failed" and row["attempts"] == MAX_ATTEMPTS, dict(row)
     # Terminal means terminal: even long after, a failed row is not picked up again.
-    assert drain(conn, limit=20, now_dt=now + timedelta(days=30), send_fn=boom) \
-        == {"sent": 0, "throttled": 0, "failed": 0, "retrying": 0}
+    assert drain(conn, now_dt=now + timedelta(days=30), send_fn=boom) \
+        == {"sent": 0, "failed": 0, "retrying": 0}
 
     # 5. Illegal transitions are refused, and so is a missing row.
     conn = db.connect(":memory:")
@@ -521,7 +475,7 @@ def _selftest() -> int:
             conn = db.connect(db_path)
             try:
                 gate.wait(10)  # start both drains on the same candidate list
-                stats_by_drain.append(drain(conn, limit=20, send_fn=slow_send))
+                stats_by_drain.append(drain(conn, send_fn=slow_send))
             except BaseException as exc:  # nothing may escape a drain
                 failures.append(exc)
             finally:
@@ -542,8 +496,8 @@ def _selftest() -> int:
             [dict(r) for r in rows]
         conn.close()
 
-    print("outbox.py selftest OK: 真实调用 / 日上限边界 / 指数退避 / 终态不再重试 / "
-          "非法跃迁 / 原子占位 / 并发 drain 不重复")
+    print("outbox.py selftest OK: 真实调用 / 无日条数上限（100 条全发）/ 指数退避 / "
+          "终态不再重试 / 非法跃迁 / 原子占位 / 并发 drain 不重复")
     return 0
 
 

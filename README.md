@@ -116,7 +116,7 @@ export WICK_SEND_TARGET=feishu:oc_xxxxxxxxxxxxxxxx
 
 ```bash
 python src/outbox.py --drain
-# 投递: {'sent': 0, 'throttled': 0, 'failed': 0, 'retrying': 0}
+# 投递: {'sent': 0, 'failed': 0, 'retrying': 0}
 # 目标没配时，行会留在队列里，并打印：
 # INFO 投递 1 第 1 次失败，60s 后重试：投递目标不完整：'feishu' 缺 chat_id...
 ```
@@ -343,7 +343,7 @@ wick/
 │   ├── agent.py       一次 run：起 hermes 子进程、判定、写审批
 │   ├── sandbox.py     一次性 worktree 的创建与 diff
 │   ├── actions.py     审批通过后的真实动作（commit / push / 提 PR）
-│   ├── outbox.py      投递队列（日上限节流 / 指数退避重投 / 真实发消息）
+│   ├── outbox.py      投递队列（指数退避重投 / 真实发消息，无日条数上限）
 │   ├── cli.py         status / approvals / approve / reject / retry / schedule
 │   ├── sources/       事件源（github.py = since 增量轮询）
 │   └── prompts/       起 run 用的提示词
@@ -364,17 +364,16 @@ wick/
 事件处理的结果先写进 `deliveries`（`queued`），再由 outbox 真正发出去。**产生投递和发送是两步**：常驻 worker 每轮循环末尾自动 drain 一次，也可以手动发一轮：
 
 ```
-python src/outbox.py --drain   # 发一轮，打印 {"sent":n,"throttled":n,"failed":n,"retrying":n}
+python src/outbox.py --drain   # 发一轮，打印 {"sent":n,"failed":n,"retrying":n}
 python src/outbox.py           # 自检
 ```
 
-状态机：`queued → sent`（送达，计入当日额度）、`queued → throttled`（超额，压到次日 0 点后自动回到 `queued`）、`queued → queued`（失败，退避后重试）、`→ failed`（重试用尽，终态不再发）。
+状态机：`queued → sent`（送达）、`queued → queued`（失败，退避后重试）、`→ failed`（重试用尽，终态不再发）。**投递没有每日条数上限**：花钱这一步只由 `WICK_DAILY_BUDGET` 在领任务前卡一次，投递数由事件数决定（一个事件最多产生两三条结果通知）。`throttled` 保留在状态机和 `deliveries.status` 的 CHECK 约束里，只是为了让历史行还能读出，drain 不再产生也不会自动复活它。
 
 并发安全：发送前先用一条 `UPDATE ... WHERE status='queued' AND next_attempt_at <= <now> RETURNING *` **原子占位**，占位后的行 10 分钟内对其他 drain 不可见。所以常驻 worker 和手动 `--drain` 同时跑不会重复发送；万一 drain 发到一半崩了，租约到期后这行会自己回来重发。
 
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
-| `WICK_DAILY_LIMIT` | `20` | 每个本地自然日最多发几条，超出的压到次日 0 点 |
 | `WICK_MAX_ATTEMPTS` | `4` | 一条投递尝试几次后判 `failed`（终态） |
 | `WICK_BACKOFF_BASE` | `60` | 指数退避起始秒数：60、120、240…，单次等待上限 1 小时 |
 | `WICK_SEND_TARGET` | 无 | **完整**投递目标，如 `feishu:oc_xxx`。投递行的 `channel` 只有平台名时必须设它 |

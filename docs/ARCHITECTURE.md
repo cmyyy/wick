@@ -380,68 +380,65 @@ diff 逻辑算出两个答案。这份 patch 会进 progress 记录，也会成�
 | `next_attempt_at` | 下次可尝试时间；`NULL` = 立即可发 |
 | `created_at` / `sent_at` | 入队时间 / 成功时间 |
 
-状态机在 `src/outbox.py:53-58` 的 `ALLOWED` 里：
+状态机在 `src/outbox.py:51-56` 的 `ALLOWED` 里：
 
 ```
-queued ──► sent        发送成功，计入当天配额
-   ├────► throttled    当天超限，压到次日 00:00
+queued ──► sent        发送成功
    ├────► failed       重试次数用完，放弃（终态）
    └────► queued       本次失败，安排退避后重试（自环）
-throttled ──► queued   次日到点自动回到队列
-throttled ──► failed   理论上允许，当前 drain 不走这条路
+throttled ──► queued / failed   仅手改历史行用；drain 不产生、不复活 throttled
 sent / failed          没有出边
 ```
 
 `transition` 会先读当前状态、查 `ALLOWED`，再用 `WHERE id=? AND status=<刚读到的状态>`
-更新（`src/outbox.py:144-167`）。如果另一个进程中途改了这行，UPDATE 命中 0 行就抛
+更新（`src/outbox.py:132-155`）。如果另一个进程中途改了这行，UPDATE 命中 0 行就抛
 「已被其他进程改动」，而不是覆盖。
 
 ### 5.2 `drain` 一轮做什么
 
-`src/outbox.py:196-258`：
+`src/outbox.py:177-223`：
 
-1. **把到点的 throttled 放回 queued**（`src/outbox.py:215-218`）。
-2. **选出所有 due 的 queued 行**（`src/outbox.py:221-224`）。
-3. **先占位再发送**：`claim` 把 `next_attempt_at` 推到 600 秒后，但**不改 status**
-   （`src/outbox.py:171-186`、`CLAIM_LEASE = 600` 在 `src/outbox.py:50`）。这样两个
+1. **选出所有 due 的 queued 行**（`src/outbox.py:193-196`）。
+2. **先占位再发送**：`claim` 把 `next_attempt_at` 推到 600 秒后，但**不改 status**
+   （`src/outbox.py:159-174`、`CLAIM_LEASE = 600` 在 `src/outbox.py:48`）。这样两个
    drain（常驻 worker + 手动 `--drain`）只有一个能拿到这行；另一个看到 0 行就跳过。
    占位者若在发送中崩溃，600 秒后这行自然重新可领，不需要额外的 `sending` 状态。
    代价是投递语义为 at-least-once：`send` 已成功、但 `transition` 写 `sent` 前崩溃，
    600 秒后会再发一次。状态机选择用租约换恢复，不假装 exactly-once。
-4. **查当天配额**：`sent_today()` 数今天已 `sent` 的行（`src/outbox.py:189-193`），
-   达到 `DAILY_LIMIT` 就转 `throttled`，`next_attempt_at` 设为本地次日 00:00
-   （`src/outbox.py:233-238`）。「今天」按操作者本地时区算（`day_start`，
-   `src/outbox.py:67-70`），不是 UTC 的今天。
-5. **发送**：`send(body, channel)`（`src/outbox.py:119-140`）。成功就
-   `sent` 并写 `sent_at`（`src/outbox.py:255-257`）。
-6. **失败**：`attempts+1`；不到 `MAX_ATTEMPTS` 就转回 `queued` 并设退避时间；到了就
-   `failed`（`src/outbox.py:240-254`）。
+3. **发送**：`send(body, channel)`（`src/outbox.py:107-128`）。成功就
+   `sent` 并写 `sent_at`（`src/outbox.py:221`）。
+4. **失败**：`attempts+1`；不到 `MAX_ATTEMPTS` 就转回 `queued` 并设退避时间；到了就
+   `failed`（`src/outbox.py:205-220`）。
+
+没有「查当天配额」这一步：投递条数不设日上限（见 5.4）。
 
 ### 5.3 重试与退避
 
-- `MAX_ATTEMPTS = 4`（`src/outbox.py:36`）：第 1、2、3 次失败后重试，第 4 次失败转
+- `MAX_ATTEMPTS = 4`（`src/outbox.py:34`）：第 1、2、3 次失败后重试，第 4 次失败转
   `failed`。
-- `backoff_delay(n) = min(60 * 2^(n-1), 3600)`（`src/outbox.py:77-79`）：60s、120s、
-  240s……上限一小时。`BACKOFF_BASE` / `MAX_ATTEMPTS` / `DAILY_LIMIT` 都可被环境变量
-  覆盖（`src/outbox.py:35-38`）。
+- `backoff_delay(n) = min(60 * 2^(n-1), 3600)`（`src/outbox.py:65-67`）：60s、120s、
+  240s……上限一小时。`BACKOFF_BASE` / `MAX_ATTEMPTS` 都可被环境变量覆盖
+  （`src/outbox.py:34-35`）。
 - 失败重试只改 `attempts` 和 `next_attempt_at`，状态仍是 `queued`，所以「queued 但
   还没到点」和「queued 立刻可发」用同一个字段区分，不需要第五个状态。
 - 仓库里没有单独的 delivery 重试命令：`cli.py retry` 只作用于 `events`
   （`src/cli.py:326-363`），`deliveries` 没有对应的命令行入口。
 
-### 5.4 日节流与 `failed` 终态
+### 5.4 没有日条数上限与 `failed` 终态
 
-日上限默认 20 条（`src/outbox.py:35`）。它是 `COUNT(*)` 今天的 `sent` 行，不是 meta
-里的计数器（`src/outbox.py:16-18` 的注释）：计数不会和行本身漂移，代价是两个并发
-drain 各自在配额边界上可能多放一条（`src/outbox.py:234-236` 的注释）。对一个聊天
-通道来说，这个误差比维护一个共享计数器便宜。
+投递没有每日条数上限（#104）。防刷屏靠事件数：投递由事件结果产生，一个事件最多
+两三行（完成通知、已开 PR 等），而事件本身由 `WICK_DAILY_BUDGET` 在领取前卡住。
+早先的 `DAILY_LIMIT`（默认 20 条/天）和预算作用在不同东西上，用户看到的症状却都是
+「通知没送到」，所以删掉了。`throttled` 仍保留在 `ALLOWED`（`src/outbox.py:51-56`）
+和 `deliveries.status` 的 CHECK 约束（`src/db.py:113`）里：库里已有的历史行还能读出，
+要处理也能手改；只是 drain 不再产生它，也不再把它自动放回队列。
 
-`failed` 是终态，原因在 `src/outbox.py:12-14` 和 `ALLOWED`（`src/outbox.py:53-58`）：
+`failed` 是终态，原因在 `ALLOWED`（`src/outbox.py:51-56`）：
 
-- `drain` 只 `SELECT ... WHERE status='queued'`（`src/outbox.py:221-224`），`failed`
+- `drain` 只 `SELECT ... WHERE status='queued'`（`src/outbox.py:193-196`），`failed`
   不会进入候选；
-- `ALLOWED["failed"]` 是空集合（`src/outbox.py:57`），`transition` 拒绝任何从
-  `failed` 出发的跃迁（`src/outbox.py:156-157`）。
+- `ALLOWED["failed"]` 是空集合（`src/outbox.py:55`），`transition` 拒绝任何从
+  `failed` 出发的跃迁（`src/outbox.py:144-145`）。
 
 所以状态语义没有歧义：**`queued` 永远意味着「还会再试」，`failed` 永远意味着
 「已经放弃」**。如果 `failed` 也能自动重试，一个坏掉的 chat_id 会让 drain 每轮都重试
@@ -450,7 +447,7 @@ drain 各自在配额边界上可能多放一条（`src/outbox.py:234-236` 的�
 
 `send` 本身还会把「目标不完整」变成显式错误：裸 `feishu` 在 `hermes send` 下会以 0
 退出但什么都不发，所以 `resolve_target` 在缺 `chat_id` 时直接抛错，并说明三种修法
-（`src/outbox.py:96-116`）。这条和状态机无关，但少了它，outbox 会以为自己在成功，
+（`src/outbox.py:84-104`）。这条和状态机无关，但少了它，outbox 会以为自己在成功，
 实际在黑洞里重试。
 
 ---
@@ -477,12 +474,10 @@ flowchart TD
     P -->|"process_approvals<br/>每轮扫描<br/>src/worker.py:428"| X["actions.execute_approval<br/>commit + push + gh pr create<br/>src/actions.py:278"]
     X -->|"mark_executed + add_delivery"| O
     F --> O
-    O -->|"outbox.drain<br/>src/outbox.py:196"| DR{"发送成功？"}
+    O -->|"outbox.drain<br/>src/outbox.py:177"| DR{"发送成功？"}
     DR -->|"是"| SENT["deliveries<br/>status=sent"]
     DR -->|"否，未满 4 次"| O
     DR -->|"否，第 4 次"| FAIL["deliveries<br/>status=failed"]
-    DR -->|"今日超限"| TH["deliveries<br/>status=throttled<br/>次日 00:00"]
-    TH -.->|"next_attempt_at 到点"| O
 ```
 
 目标是别的 checkout 时，`run_checks` 返回 `skipped`、`all_ok` 仍为真（`src/agent.py:294-297`），
@@ -502,7 +497,7 @@ flowchart TD
 | 事件结束 | `events.status=done`，`deliveries` 新增 `queued` | `src/worker.py:642-646` |
 | 人批准 | `approvals.status=approved`、`decided_at` | `src/cli.py:298-315`，`src/db.py:463-471` |
 | 执行批准动作 | `approvals.executed_at`、`detail.url/commit` | `src/worker.py:462-463`，`src/db.py:483-502` |
-| 发送 | `deliveries.status=sent`、`attempts`、`sent_at` | `src/outbox.py:255-257` |
+| 发送 | `deliveries.status=sent`、`attempts`、`sent_at` | `src/outbox.py:221` |
 
 ### 6.2 人在哪一步进来
 
