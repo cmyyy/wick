@@ -225,7 +225,17 @@
     return text.length > max ? text.slice(0, max) + "…" : text;
   }
 
-  function when(ts) { return ts ? String(ts).replace("T", " ").slice(0, 19) : "—"; }
+  // 服务端已经给出带本地偏移的 ISO（#93）；这里按 Date 解析后显示本地墙上时间。
+  // 解析失败就原样显示，绝不把浏览器生成的非法日期文案放到页面上。
+  function when(ts) {
+    if (!ts) return "—";
+    var text = String(ts);
+    var d = new Date(text);
+    if (isNaN(d.getTime())) return text.replace("T", " ").slice(0, 19);
+    function pad(n) { return ("0" + n).slice(-2); }
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+      " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
 
   // Two different empty states, and they must not be confused: `null` means the
   // fetch failed / the database is unreadable; `{items: []}` means there is
