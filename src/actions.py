@@ -187,17 +187,31 @@ def _ref_suffix(number) -> str:
 
 
 def _short_title(title) -> str:
-    """A one-line subject for a commit message / PR title (#54).
+    """A one-line subject for a commit message / PR title (#54, #107).
 
     GitHub rejects a PR title over 256 characters, and a hand-queued task's
     `title` is the whole ticket text -- it must stay long, because the prompt
     renders it as the task description. So the short subject is derived here:
-    whitespace collapsed to single spaces, cut at 72 characters including the
-    ellipsis, and a stable default when there is nothing to cut.
+    whitespace collapsed to single spaces, cut down to the first sentence
+    (a 句号 or 分号 ends it -- commas never do, they sit inside one clause),
+    then truncated at 72 characters including the ellipsis, with a stable
+    default when there is nothing to cut.
     """
     one_line = " ".join(str(title).split()) if title else ""
     if not one_line:
         return "wick: 自动改动"
+    # #107: the ticket's first sentence is the subject; the rest is task text.
+    # Split only on 句号 / 分号 -- "面板列表分页加筛选，文案去 AI 味" is one
+    # sentence and cutting at "，" would drop half of it. `sep in one_line` is
+    # load-bearing: without it `split(sep, 1)[0]` returns the whole string for a
+    # separator that never occurs, so 分号 would never get a turn.
+    for sep in ("。", "；"):
+        if sep not in one_line:
+            continue
+        head = one_line.split(sep, 1)[0].strip()
+        if head:
+            one_line = head
+            break
     if len(one_line) <= 72:
         return one_line
     return one_line[:71] + "…"
@@ -498,6 +512,24 @@ def _selftest() -> int:
     length_72 = _short_title("x" * 500)
     assert len(length_72) == 72 and length_72.endswith("…"), len(length_72)
     assert _short_title("y" * 72) == "y" * 72, "正好 72 字符不该被截"
+
+    # #107: the subject is the ticket's first sentence, not its opening 72 chars.
+    # Three real historical titles: in the PR list each must read as one clause.
+    # Commas are deliberately NOT separators -- #101 proves cutting at "，" would
+    # drop "文案去 AI 味" and leave a meaningless half.
+    assert _short_title(
+        "实现 #104：删掉投递日限，只留预算闸门。用户明确要求：现在既有每日额度限制"
+        "（WICK_DAILY_BUDGET 美元预算）…") == "实现 #104：删掉投递日限，只留预算闸门"
+    assert _short_title(
+        "实现 #103 的面板部分（不要动 outbox 限流，那是独立的活）。问题是事件列表没有"
+        "区分度：39 条事件在页面上长得完全一样…"
+    ) == "实现 #103 的面板部分（不要动 outbox 限流，那是独立的活）"
+    assert _short_title(
+        "实现 #101：面板列表分页加筛选，文案去 AI 味。两部分。一分页做在服务端不是前端切…"
+    ) == "实现 #101：面板列表分页加筛选，文案去 AI 味"
+    # Both separators count; and a title with neither is left as it was.
+    assert _short_title("修 #99：面板定稿；顺手删限流") == "修 #99：面板定稿"
+    assert _short_title("修 #98：只改渲染层") == "修 #98：只改渲染层"
 
     # Old approvals (queued before `pr_title` existed) must still run: the
     # consumer shortens their raw title instead of handing it to gh verbatim.
