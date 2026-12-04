@@ -141,6 +141,9 @@ def list_events(db_path, limit: int = LIMIT_DEFAULT, offset: int = 0,
     except Exception:
         return None
     for row in rows:
+        # #93：时间字段统一在这里换成带本地偏移的 ISO，页面不再拿到裸 UTC。
+        row["created_at"] = _local(row.get("created_at"))
+        row["updated_at"] = _local(row.get("updated_at"))
         try:
             row["payload"] = json.loads(row["payload"] or "{}")
         except (TypeError, ValueError):
@@ -166,6 +169,7 @@ def list_approvals(db_path) -> list[dict] | None:
     except Exception:
         return None
     for row in rows:
+        row["created_at"] = _local(row.get("created_at"))
         try:
             row["detail"] = json.loads(row["detail"] or "{}")
         except (TypeError, ValueError):
@@ -201,10 +205,31 @@ def list_deliveries(db_path, limit: int = LIMIT_DEFAULT, offset: int = 0,
             conn.close()
     except Exception:
         return None
+    for row in rows:
+        row["created_at"] = _local(row.get("created_at"))
+        row["sent_at"] = _local(row.get("sent_at"))
     grouped = group_deliveries(rows)
     for row in grouped:
         row["created_label"] = _rel_label(row.get("created_at"))
     return _page(grouped, total, limit, offset)
+
+
+def _local(ts: str | None) -> str | None:
+    """Stored UTC stamp -> local ISO with offset, converted once here (#93).
+
+    The API used to hand the browser the raw UTC text, so every absolute time
+    was eight hours off in Beijing. Conversion belongs on the server, where the
+    panel's own process already knows the operator's timezone. None (a NULL
+    column) passes through; unparseable input is returned unchanged so one bad
+    row cannot blank or crash the whole page.
+    """
+    if ts is None:
+        return None
+    try:
+        return (datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                .astimezone().isoformat(timespec="seconds"))
+    except (TypeError, ValueError):
+        return ts
 
 
 def _rel_label(value: str | None, now: datetime | None = None) -> str:
@@ -213,7 +238,7 @@ def _rel_label(value: str | None, now: datetime | None = None) -> str:
     The page must not do this arithmetic itself: its clock/timezone is a second
     opinion that drifts from the one this process already applies. Under a
     minute is 「刚刚」, under a day is minutes/hours, beyond that an absolute
-    local date.
+    local date (through _local, #93 — the fallback used to leak UTC).
     """
     if not value:
         return "—"
@@ -232,7 +257,8 @@ def _rel_label(value: str | None, now: datetime | None = None) -> str:
         return f"{int(delta // 60)} 分钟前"
     if 3600 <= delta < 86400:
         return f"{int(delta // 3600)} 小时前"
-    return ts.astimezone().strftime("%Y-%m-%d %H:%M")
+    local = _local(text) or text
+    return local.replace("T", " ")[:16]
 
 
 def _dur_label(created: str | None, updated: str | None) -> str:
@@ -717,7 +743,8 @@ def _selftest() -> int:
         ev_dup, _ = db.enqueue(conn, "github_issue", "cmyyy/wick#6", {"title": "重复通知"})
         assert ev_ok is not None and ev_dup is not None
         db.add_delivery(conn, ev_ok, "一件事，通知一次")
-        conn.execute("UPDATE deliveries SET status='sent' WHERE event_id=?", (ev_ok,))
+        conn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE event_id=?",
+                     ("2026-12-02T16:17:16+00:00", ev_ok))
         db.add_delivery(conn, ev_dup, "第一次")
         db.add_delivery(conn, ev_dup, "第二次")
         conn.execute("UPDATE deliveries SET status='sent' WHERE event_id=?", (ev_dup,))
@@ -843,12 +870,41 @@ def _selftest() -> int:
             assert _rel_label((fixed_now - timedelta(hours=1)).isoformat(), fixed_now) == "1 小时前"
             old_label = _rel_label((fixed_now - timedelta(hours=25)).isoformat(), fixed_now)
             assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", old_label), old_label
+            # #93：超过 24 小时的回落必须是本地墙上时间，不是 UTC。
+            assert old_label == (fixed_now - timedelta(hours=25)).astimezone().strftime(
+                "%Y-%m-%d %H:%M"), old_label
             assert _rel_label(None, fixed_now) == "—"
+
+            # ---- #93 _local：UTC 串 → 带本机偏移的本地串；None 透传；垃圾原样 ----
+            utc_stamp = "2026-12-02T16:17:16+00:00"
+            local_stamp = _local(utc_stamp)
+            assert local_stamp is not None
+            # 换算回去等于原值
+            assert datetime.fromisoformat(local_stamp).astimezone(timezone.utc) == \
+                datetime.fromisoformat(utc_stamp), local_stamp
+            # 而且确实带上了本机偏移 —— 把 _local 改成直接返回输入，这条会红
+            assert datetime.fromisoformat(local_stamp).utcoffset() == \
+                datetime.now().astimezone().utcoffset(), local_stamp
+            assert _local(None) is None
+            assert _local("不是时间") == "不是时间"
+            # 前端绝对时间走 Date 解析；解析失败退回原样，不允许出现 Invalid Date。
+            assert "new Date(text)" in html and "Invalid Date" not in html, \
+                "页面时间要按 Date 解析，解析失败原样回退"
 
             events_resp = get(base, "/events")
             assert events_resp["total"] == 3 and events_resp["limit"] == LIMIT_DEFAULT, events_resp
             assert events_resp["offset"] == 0, events_resp
             events = events_resp["items"]
+            # #93：/events 的时间字段必须是带本机偏移的本地串（不是裸 UTC）。
+            local_offset = datetime.now().astimezone().utcoffset()
+
+            def assert_local(stamp):
+                assert stamp is not None, stamp
+                assert datetime.fromisoformat(stamp).utcoffset() == local_offset, stamp
+
+            for event in events:
+                assert_local(event["created_at"])
+                assert_local(event["updated_at"])
             assert [e["source_type"] for e in events] == ["followup", "github_issue", "github_issue"], events
             fu = events[0]
             assert fu["payload"]["title"] == "复查面板", fu          # 定时器事件要有自己的标题
@@ -862,6 +918,7 @@ def _selftest() -> int:
             approvals = get(base, "/approvals")
             assert len(approvals) == 1 and approvals[0]["id"] == aid, approvals
             assert approvals[0]["detail"]["repo"] == "cmyyy/wick", approvals[0]
+            assert_local(approvals[0]["created_at"])          # #93
 
             deliveries_resp = get(base, "/deliveries")
             deliveries = deliveries_resp["items"]
@@ -877,6 +934,8 @@ def _selftest() -> int:
             assert deliveries[0]["ids"] == [3, 2], deliveries[0]
             assert deliveries[1]["event_id"] == ev_ok and deliveries[1]["count"] == 1, deliveries[1]
             assert deliveries[1]["merged"] is False, deliveries[1]
+            assert_local(deliveries[1]["created_at"])          # #93
+            assert_local(deliveries[1]["sent_at"])             # #93（这条投递真发过）
             assert {d["status"] for d in deliveries} == {"sent"}, deliveries
             assert all(d.get("created_label") for d in deliveries), deliveries
             assert isinstance(events[0].get("created_label"), str) and events[0]["created_label"], events[0]
@@ -1169,6 +1228,15 @@ def _selftest() -> int:
             assert fx["event_source"] == {"github_issue": 6, "manual": 6}, fx
             assert fx["delivery_status"] == {"failed": 3, "sent": 6, "throttled": 3}, fx
             assert fx["delivery_channel"] == {"feishu": 6, "slack": 6}, fx
+
+            # ---- #93 解析失败的时间原样返回：一行垃圾不该让整页 500 ----
+            conn = db.connect(page_path)
+            conn.execute("UPDATE events SET created_at='不是时间', updated_at='不是时间' WHERE id=12")
+            conn.commit()
+            conn.close()
+            junk = next(e for e in get(base, "/events?limit=200")["items"] if e["id"] == 12)
+            assert junk["created_at"] == "不是时间" and junk["updated_at"] == "不是时间", junk
+            assert junk["created_label"] == "不是时间" and junk["duration_label"] == "—", junk
 
             # 库不存在 / 表缺失：三块列表是 null（读不到），不是 []（队列确实是空的）
             server.db_path = Path(td) / "absent.db"
