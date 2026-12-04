@@ -267,6 +267,36 @@ def verdict_of(text: str, kind: str = "analyze") -> str | None:
     return None
 
 
+def pr_title_of(text: str | None, limit: int = 72) -> str | None:
+    """The one-line PR subject the fix template asks the agent to write (#109).
+
+    The ticket `title` stays whole because the prompt renders it as the task
+    description; a one-sentence PR subject has to summarise the actual diff, and
+    only the run that made the diff knows what changed. Parsed by line-prefix
+    like `verdict_of`, tolerant of the bullets and bold the model adds. Returns
+    None when the line is missing or unusable -- the caller falls back to
+    `_short_title` and never hard-cuts, because a cut lands mid-sentence.
+    """
+    for line in (text or "").splitlines():
+        head, sep, tail = line.strip().partition("：")
+        if not sep:
+            head, sep, tail = line.strip().partition(":")
+        if not sep:
+            continue
+        # "PR 标题", "- PR 标题", "**PR 标题**" all name the same field.
+        key = "".join(head.strip().strip("-*•#> \t").split()).upper()
+        if key != "PR标题":
+            continue
+        value = " ".join(tail.split()).strip("`*").strip()
+        # A model that pasted the ticket title back often keeps the dispatch
+        # prefix; that prefix is not part of the subject.
+        value = re.sub(r"^实现\s*[#＃]\d+\s*[：:]\s*", "", value)
+        if not value or len(value) > limit:
+            return None
+        return value
+    return None
+
+
 def leftover_of(text: str) -> str:
     """The 遗留问题 / 遗留 / 下一步 line from a report, or 无.
 
@@ -654,10 +684,12 @@ def _handle_issue_fix(conn, event) -> str:
         "branch": branch,
         "base": "main",
         # The raw title stays whole: it is the task text the prompt renders, and
-        # the trace for the human. `pr_title` is the derived subject that commit
-        # messages and `gh pr create` get -- GitHub rejects >256 chars (#54).
+        # the trace for the human. `pr_title` is the agent's own one-sentence
+        # summary (#109) -- it saw the diff, the ticket text alone cannot say
+        # what changed. Missing or unusable line: fall back to `_short_title`,
+        # the pre-#109 rule, so a broken prompt never crashes the approval.
         "title": payload.get("title"),
-        "pr_title": _short_title(payload.get("title")),
+        "pr_title": pr_title_of(text) or _short_title(payload.get("title")),
         "labels": payload.get("labels") or [],
         "worktree": str(worktree),
         "files": changes["files"],
@@ -726,6 +758,13 @@ def _selftest() -> int:
     assert "自己找" in fix, "prompt 没说验证方式要自己找"
     # #57's end-to-end paragraph must survive the rewrite above.
     assert "只跑 `--selftest` 不算验过" in fix, "端到端那一段被删了"
+    # #109: the output format asks the agent for its own one-sentence PR
+    # subject, with a good and a bad example next to it. Delete the field and
+    # the fallback in handle_issue_fix silently becomes the only path again.
+    assert "PR 标题：" in fix, "prompt 没有让 agent 自己写 PR 标题"
+    assert "面板事件表补任务列、耗时、花费" in fix, "好例子丢了"
+    assert "不要带「实现 #NNN：」前缀" in fix, "前缀禁令丢了"
+    assert "不要动 outbox 限流" in fix, "差例子丢了"
     # F6 (#38) / #55: without --allow-code the prompt itself must park the run
     # outside every non-.md file; with it, any file is fair game.
     assert "只允许改 `*.md` 文件" in fix, "没加 --allow-code 时 prompt 没限制成只改 .md"
@@ -797,6 +836,23 @@ def _selftest() -> int:
     assert verdict_of("判定：已修复", "fix") == "已修复"
     assert verdict_of("判定：部分修复", "fix") == "部分修复"
     assert verdict_of("判定：可处理", "fix") is None  # analysis verdict is not a fix verdict
+
+    # #109: the PR subject is the agent's own summary, not a cut of the ticket.
+    # All three spellings a model actually emits must parse.
+    assert pr_title_of("判定：已修复\nPR 标题：面板事件表补任务列、耗时、花费") == \
+        "面板事件表补任务列、耗时、花费"
+    assert pr_title_of("- PR 标题：面板事件表补任务列") == "面板事件表补任务列"
+    assert pr_title_of("**PR 标题**：面板事件表补任务列") == "面板事件表补任务列"
+    assert pr_title_of("PR 标题: 面板事件表补任务列") == "面板事件表补任务列"
+    # The dispatch prefix is not part of the subject.
+    assert pr_title_of("PR 标题：实现 #109：面板事件表补任务列") == "面板事件表补任务列"
+    # Missing / empty / too long -> None, so the caller falls back. Over 72
+    # must not be cut: a hard cut lands mid-sentence, worse than the fallback.
+    assert pr_title_of("判定：已修复\n遗留问题：无") is None
+    assert pr_title_of(None) is None
+    assert pr_title_of("PR 标题：") is None
+    assert pr_title_of("PR 标题：" + "长" * 73) is None
+    assert pr_title_of("PR 标题：" + "长" * 72) == "长" * 72
 
     # 遗留 parsing: what the next run reads to know what is still open.
     assert leftover_of("判定：已修复\n遗留问题：无") == "无"
@@ -893,6 +949,9 @@ def _selftest() -> int:
                 "验证：自检通过\n\n"
                 "遗留问题：eval 用例还没补")
     fix_prompts: list[str] = []
+    # #109: the stub's report text is mutable so one block can drive both the
+    # "agent wrote a PR 标题" and "it wrote 90 chars" cases through the handler.
+    fix_report: dict[str, str] = {"text": fix_text}
     checks_line = f"{len(CHECKS)}/{len(CHECKS)} 通过"
 
     with tempfile.TemporaryDirectory() as td:
@@ -927,7 +986,7 @@ def _selftest() -> int:
         def fake_fix_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
             fix_prompts.append(prompt)
             assert live_phase["phase"] == "prompt", live_phase
-            return fix_text
+            return fix_report["text"]
 
         seen_target_flags: list = []  # what handle_issue_fix passed as target_is_self (#56)
 
@@ -1151,9 +1210,45 @@ def _selftest() -> int:
             assert detail54["repo"] == expected_repo, \
                 f"没给 --repo 时 detail.repo 应该是 {expected_repo}，实际 {detail54['repo']!r}"
             assert detail54["title"] == long_title, "payload 标题必须原样保留（prompt 要读全文）"
+            # #109: the subject comes from the agent's report now, and fix_text
+            # carries no PR 标题 line -- so this row MUST have fallen back to
+            # `_short_title`. Delete the `or _short_title(...)` in
+            # handle_issue_fix and this line goes red.
+            from actions import _short_title
+            assert detail54["pr_title"] == _short_title(long_title), \
+                f"agent 没写 PR 标题时必须回退到 _short_title，实际 {detail54['pr_title']!r}"
             pr_title = detail54["pr_title"]
             assert "\n" not in pr_title and len(pr_title) <= 72, \
                 f"pr_title 必须单行且不超过 72 字符：{pr_title!r}"
+
+            # #109: two more live runs -- one wrote the line (it must win over
+            # the ticket), one wrote 90 chars (must fall back, never a hard cut).
+            for label, ticket, line in (
+                    ("good", "实现 #103：面板事件表相关（不要动 outbox 限流）",
+                     "面板事件表补任务列、耗时、花费"),
+                    ("long", "实现 #104：删掉投递日限，只留预算闸门", "长" * 90)):
+                dbmod.enqueue(nconn, "manual", f"manual:pr-title-{label}",
+                              {"title": ticket, "allow_code": True})
+                ev109 = dbmod.claim_next(nconn, "w-109")
+                assert ev109 is not None, label
+                fix_report["text"] = fix_text.replace(
+                    "遗留问题：eval 用例还没补",
+                    f"PR 标题：{line}\n\n遗留问题：eval 用例还没补")
+                handle_issue_fix(nconn, ev109)
+                row109 = nconn.execute(
+                    "SELECT detail FROM approvals WHERE event_id=?",
+                    (ev109["id"],)).fetchone()
+                assert row109 is not None, f"{label}: 没写审批"
+                d109 = json.loads(row109["detail"])
+                assert d109["title"] == ticket, f"{label}: ticket 标题必须原样保留"
+                assert "\n" not in d109["pr_title"] and len(d109["pr_title"]) <= 72, \
+                    f"{label}: pr_title 必须单行且不超过 72 字符：{d109['pr_title']!r}"
+                if label == "good":
+                    assert d109["pr_title"] == line, d109["pr_title"]
+                else:
+                    assert d109["pr_title"] == _short_title(ticket), d109["pr_title"]
+                    assert line not in d109["pr_title"], "超长标题必须回退，不能硬截半句"
+            fix_report["text"] = fix_text
             nconn.close()
         finally:
             (progressmod.PROGRESS_DIR, run_prompt, run_checks,
