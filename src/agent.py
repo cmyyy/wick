@@ -56,6 +56,7 @@ CHECKS = [
     ["eval/run.py", "--selftest"],
     ["src/server.py", "--selftest"],
     ["eval/check-report.py", "--selftest"],
+    ["src/discover.py"],
 ]
 
 VERDICTS_FIX = ("已修复", "部分修复", "无法修复")
@@ -820,8 +821,9 @@ def _selftest() -> int:
     for banned in ("之前处理过", "后续一轮"):
         assert banned not in fresh, banned
 
-    # The check list must actually run the new module (else it rots unseen).
+    # The check list must actually run the new modules (else they rot unseen).
     assert ["src/progress.py"] in CHECKS, CHECKS
+    assert ["src/discover.py"] in CHECKS, CHECKS
 
     # Missing optional fields must not raise.
     minimal = render_issue_prompt({"repo": "a/b", "number": 1})
@@ -1023,7 +1025,10 @@ def _selftest() -> int:
             assert len(lines69) <= 4, report
             assert f"#{fevent['id']} 完成" in lines69[0], report
             assert "1 个文件 +12/-3" in lines69[0], report
-            assert "自检 12/12" in lines69[0], report
+            # Derived, not "12/12": the count tracks CHECKS. A literal here
+            # couples the notice's wording to the size of the list, so adding a
+            # check turns a formatting assert red for no real reason.
+            assert f"自检 {len(CHECKS)}/{len(CHECKS)}" in lines69[0], report
             assert "根因：outbox.drain" in report, "第二行应是正文第一句"
             for banned in ("批准: python", "拒绝: python"):
                 assert banned not in report, f"聊天消息里还留着 CLI 提示：{banned}\n{report}"
