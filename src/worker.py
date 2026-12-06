@@ -39,6 +39,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import db  # noqa: E402
+import discover  # noqa: E402
 import outbox  # noqa: E402
 
 log = logging.getLogger("wick.worker")
@@ -379,11 +380,13 @@ def handle(conn, event) -> str:
     same prompt fields, so they take the same path. Anything else raises: a
     returned placeholder string used to be read as success and delivered (#76).
     """
-    if event["source_type"] in ("github_issue", "manual", "followup"):
+    if event["source_type"] in ("github_issue", "manual", "followup", "discovered"):
         # manual is a task I queued by hand (cli.py enqueue, #30); followup is
         # just an event with a due time (#14), its payload title being the task.
         # Both carry the same prompt fields as an issue, so they take the same
         # path -- otherwise the whole point of queueing them is lost.
+        # discovered (#116) is an issue from a trusted author: run_scan enqueued
+        # it directly instead of asking approval first, so it runs the same way.
         import agent  # local import: keeps --selftest free of model deps
         if FIX_MODE == "analyze":
             return agent.handle_event(conn, event)
@@ -851,6 +854,18 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
             except Exception:  # a flaky network must not stop event consumption
                 log.exception("GitHub 轮询失败，%ss 后重试", github_interval)
             next_poll = time.time() + github_interval
+
+        # #116: discovery rides the resident tick. run_scan isolates each signal
+        # source itself; this guard is only for DB errors, which must cost a tick
+        # rather than the worker. CI is gathered every pass, the other three are
+        # gated by run_scan's daily watermark.
+        if repo:
+            try:
+                found = discover.run_scan(conn, repo)
+                if found:
+                    log.info("发现 %s 条可做提议（approvals 里等待决定）", found)
+            except Exception:
+                log.exception("发现扫描失败，下一轮重试")
 
         if process_approvals(conn):
             continue  # an approved action just produced deliveries; drain the queue too
