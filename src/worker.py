@@ -385,8 +385,10 @@ def handle(conn, event) -> str:
         # just an event with a due time (#14), its payload title being the task.
         # Both carry the same prompt fields as an issue, so they take the same
         # path -- otherwise the whole point of queueing them is lost.
-        # discovered (#116) is an issue from a trusted author: run_scan enqueued
-        # it directly instead of asking approval first, so it runs the same way.
+        # discovered (#116) is a non-issue proposal (say a stale dependency) that
+        # a human approved; it carries the same fields and runs the same way. A
+        # trusted author's issue is NOT discovered: run_scan enqueues it as
+        # github_issue, the same identity poll uses (#124).
         import agent  # local import: keeps --selftest free of model deps
         if FIX_MODE == "analyze":
             return agent.handle_event(conn, event)
