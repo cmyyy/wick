@@ -418,4 +418,4 @@ agent 自己也能排：fix / analyze 两个模板的输出槽 `下次跟进：<
 
 ## 状态
 
-MVP 开发中。里程碑见 [ROADMAP.md](./ROADMAP.md)。
+MVP 已进入自举：从 2026-12-02 起，这个仓库的开发流程走 wick 自己的 `events` / `deliveries`（见上文「边界」与 [#28](https://github.com/cmyyy/wick/issues/28)）。排期与各阶段状态见 [ROADMAP.md](./ROADMAP.md)；仍开着的收尾项是 #7（文档与三分钟 demo）。
