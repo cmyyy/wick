@@ -16,7 +16,7 @@ GitHub 上有一批同赛道项目（这类工具里好几个都叫 nightshift�
 |---|---|
 | CLI 脚本直调 agent，一条命令跑一次 | **事件队列**：去重、状态机、崩溃后重跑 |
 | 跑一晚的一次性长任务 | **持续常驻**：事件驱动，随时可进入 |
-| 结果直接落到分支 / PR | **投递队列**：节流、失败重投、防刷屏 |
+| 结果直接落到分支 / PR | **投递队列**：失败重投、原子占位防重复发送 |
 | 没有人工介入点 | **待批准面板**：不可逆动作停下来等你点 |
 | 跑到一半卡住看不出来 | **phase 进度心跳**：run 内分段报进度，超过阈值标 `STALLED`——区分「在忙」和「卡住」 |
 | 花费没有闸门 | **日预算闸门**：按美元或常见币种设上限，领取新任务前检查；已经开跑的任务不打断 |
@@ -58,7 +58,7 @@ GitHub 上有一批同赛道项目（这类工具里好几个都叫 nightshift�
 | **定时器** | 到点叫醒 | `events.due_at`（ISO 时间）；`claim_next` 只领 `due_at IS NULL OR due_at <= now` 的行。agent 用「下次跟进」槽自排，人用 `cli.py schedule`。**只产生事件，不直接执行** |
 | **记忆** | 跨 run 的连续性 | `~/.wick/progress/<task>.md` + `index.md`（**在仓库之外**，见决策 14）；注入最近几轮 + 一行索引（只列在途任务）；恢复点是上一轮**已完成**的记录 |
 | **权限** | 无人值守的风险边界 | `approvals` 表：不可逆动作 → run 结束 → 等你批准 → 起新 run |
-| **投递队列** | 结果怎么到你手上 | `deliveries` 表 + 节流 + 失败重投 |
+| **投递队列** | 结果怎么到你手上 | `deliveries` 表 + 退避重投 + 原子占位 |
 
 ---
 
@@ -85,7 +85,7 @@ hermes --version
 ```
 
 - 没有 `pip install`：wick 只用标准库，装上 Python 就够。
-- Python 3.10 是语法底线（代码用了 `str | None`）；SQLite 3.35 是 `UPDATE ... RETURNING` 的底线（`db.py:285`、`outbox.py:181`）。CI 只在 3.12 上验证，见 `.github/workflows/checks.yml`。
+- Python 3.10 是语法底线（代码用了 `str | None`）；SQLite 3.35 是 `UPDATE ... RETURNING` 的底线（`db.py:285`、`outbox.py:170`）。CI 只在 3.12 上验证，见 `.github/workflows/checks.yml`。
 - `gh` 不在 PATH 上时，wick 会再找 `~/AppData/Local/gh-cli/bin/gh.exe`（`actions.py:17-21`）；装在别处就设 `WICK_GH_BIN`。Windows 上没进 PATH 的话，可以直接用这个路径检查：
   ```bash
   "$HOME/AppData/Local/gh-cli/bin/gh.exe" auth status
@@ -93,13 +93,13 @@ hermes --version
 - `gh auth status` 不是 `✓ Logged in` 的话，最后一步「批准 → 提 PR」一定失败。
 - `hermes` 也必须在 PATH 上；worker 默认用 `wick-dev` profile（`agent.py:37`），可用 `WICK_HERMES_PROFILE` 换。
 
-装完先跑一次全量自检（12 项，约 30 秒，无网络）：
+装完先跑一次全量自检（当前 13 项，约 30 秒，无网络）：
 
 ```bash
 python src/agent.py --checks
 # OK   src/db.py
 # ...
-# 12/12 通过
+# 13/13 通过
 ```
 
 ### 2. 配投递目标
@@ -157,7 +157,7 @@ python src/cli.py status
 
 | 值 | 行为 |
 |---|---|
-| `fix`（默认） | 在一次性 worktree 里改文件、跑 12 项自检，有改动就问「提 PR」 |
+| `fix`（默认） | 在一次性 worktree 里改文件、跑全量自检，有改动就问「提 PR」 |
 | `analyze` | 只读分析，不建 worktree、不改文件、不产生审批，只投递报告 |
 
 ```bash
@@ -184,7 +184,7 @@ python src/cli.py status
 # deliveries   queued=1         ← 结果已进投递队列
 ```
 
-第一次 run 要起一个模型进程再跑 12 项自检，本机实测 85 秒；期间 `phase` 行会变，出现 `STALLED` 才说明卡住。失败会是 `events failed=1`，用 `python src/cli.py retry <id>` 重排——系统没有自动重试。
+第一次 run 要起一个模型进程再跑全量自检，本机实测 85 秒；期间 `phase` 行会变，出现 `STALLED` 才说明卡住。失败会是 `events failed=1`，用 `python src/cli.py retry <id>` 重排——系统没有自动重试。
 
 ### 6. 看审批、批准
 
@@ -200,7 +200,7 @@ python src/cli.py approve 1
 # worker 下一轮会执行它（若 worker 没在跑，启动 `python src/worker.py --repo cmyyy/wick`）
 ```
 
-批准只把行改成 `approved`；真正 commit / push / 开 PR 的是 worker 的下一轮（`worker.process_approvals`，`worker.py:428`），前提是 `gh auth` 和投递目标都已配好。执行完再跑 `python src/cli.py approvals --all`，会看到 `(已执行 <时间>)`。
+批准只把行改成 `approved`；真正 commit / push / 开 PR 的是 worker 的下一轮（`worker.process_approvals`，`worker.py:431`），前提是 `gh auth` 和投递目标都已配好。执行完再跑 `python src/cli.py approvals --all`，会看到 `(已执行 <时间>)`。
 
 ### 7. 看面板
 
@@ -245,14 +245,14 @@ python src/cli.py panel
           ▼               ▼               ▼
    ┌────────────┐  ┌────────────┐  ┌────────────┐
    │progress/*.md│  │approvals 表│  │deliveries 表│
-   │  记忆/进度  │  │  等你批准  │  │  节流/重投  │
+   │  记忆/进度  │  │  等你批准  │  │  重投/占位  │
    └────────────┘  └─────┬──────┘  └──────┬─────┘
                          │ 你点批准       │
                          ▼               ▼
-                    起新 run 执行     飞书 / 桌面面板
+                    起新 run 执行     飞书 / 本机面板
 ```
 
-**桌面面板**（Hermes 桌面插件，`~/.hermes/desktop-plugins/wick/`）展示：事件流、运行中任务、待批准动作、投递记录、健康度。
+**面板**（本机 HTTP，`src/server.py` + `src/panel.html`；`python src/cli.py panel` 启动）展示：事件流、运行中任务、待批准动作、投递记录、健康度。
 
 ---
 
@@ -273,19 +273,19 @@ python src/cli.py panel
 | **1. 产出** | run 结束、`approvals` 里**多出一行**（判「存在」，不判它的状态）、自检全绿（worker 实跑，非 agent 自报） | wick |
 | **2. 落地** | 人批准后 `executed_at` 非空 **且** `detail.execution_error` 为空，**且** `deliveries` 里有一条带 PR URL 的行 | 人 → `process_approvals` |
 
-> 为什么必须分两段：`handle_issue_fix` 的 docstring 写得很清楚——「A green suite is evidence, not permission: this never commits, pushes or opens a PR」。一次 run 只写 `waiting` 行，PR 是批准后 `process_approvals`（`db.py:366` 只捞 `status='approved' AND executed_at IS NULL`）才开。所以「PR 已开」和「行还 waiting」在同一时刻不可能同时成立——**两段是串联的，不是互斥的选项**，写成三条同时成立会让自动判据恒为 0。
+> 为什么必须分两段：`handle_issue_fix` 的 docstring 写得很清楚——「A green suite is evidence, not permission: this never commits, pushes or opens a PR」。一次 run 只写 `waiting` 行，PR 是批准后 `process_approvals`（`db.py:475-479` 只捞 `status='approved' AND executed_at IS NULL`）才开。所以「PR 已开」和「行还 waiting」在同一时刻不可能同时成立——**两段是串联的，不是互斥的选项**，写成三条同时成立会让自动判据恒为 0。
 >
-> a 段为什么不能写 `status='waiting'`：b 段成功之后，那一行已经变成 `approved`。照字面写进 SQL，会把成功的那条判成没过 a 段——**又是一次恒为 0**。判「这一行存在」就够了，因为 `agent.py` 的 `if not checks["all_ok"]: raise` 在 `request_approval` 之前，所以**行存在 ≡ 自检没红**（本仓库目标的 run 就是 12/12；目标是别的仓库时没有可用的自检清单，`run_checks` 返回 `skipped` 且 `all_ok` 为真、detail 写「未跑」，见 #56），不必去解析 `checks` 里的 "12/12" 字符串。
+> a 段为什么不能写 `status='waiting'`：b 段成功之后，那一行已经变成 `approved`。照字面写进 SQL，会把成功的那条判成没过 a 段——**又是一次恒为 0**。判「这一行存在」就够了，因为 `agent.py` 的 `if not checks["all_ok"]: raise` 在 `request_approval` 之前，所以**行存在 ≡ 自检没红**（本仓库目标的 run 就是全绿；目标是别的仓库时没有可用的自检清单，`run_checks` 返回 `skipped` 且 `all_ok` 为真、detail 写「未跑」，见 #56 / `agent.py:319-328`），不必去解析 `checks` 里的 "13/13" 字符串。
 >
-> b 段为什么不能只看 `executed_at`：`mark_executed` 在**执行失败时也写它**（`db.py:372-377`，同时把错误塞进 `detail.execution_error`）。所以只看非空会把失败算成成功，必须加 `execution_error` 为空。PR URL 只进 `deliveries` 文本（`worker.py:129-131`），没有列可查，所以第三项要查 `deliveries` 的行。
+> b 段为什么不能只看 `executed_at`：`mark_executed` 在**执行失败时也写它**（`db.py:483-496`，同时把错误塞进 `detail.execution_error`）。所以只看非空会把失败算成成功，必须加 `execution_error` 为空。PR URL 只进 `deliveries` 文本（`worker.py:468-470`），没有列可查，所以第三项要查 `deliveries` 的行。
 
 **分子钉死**：**闭环成功率 = a 和 b 都成功的条数 / 总条数**。只到 a（wick 干完、没人批）算失败——按「不人工干预」的口径，等人批不算介入，但如果一直没人批，这条就永远停在 a。
 
-**只读分析不进样本**：它的 `checks` 是「—（只读分析，未改代码）」（`agent.py:296`），永远过不了 a 段。样本必须是走 fix 路径（改代码 + 跑自检）的 issue。
+**只读分析不进样本**：它的 `checks` 是「—（只读分析，未改代码）」（`agent.py:561`），永远过不了 a 段。样本必须是走 fix 路径（改代码 + 跑自检）的 issue。
 
 **判定方式**：自动判据筛上面两条，人用面板 approve 按钮触发第二段。
 
-**人工介入的边界**：wick **没有自动重试**——失败即 `failed` 终态，重排要人跑 `cli.py retry`（`src/cli.py:113` 自称「The only retry the system has」）。所以按「不人工干预」的口径，**需要人跑 retry 的算失败**；**人手动解冲突也算失败**。
+**人工介入的边界**：wick **没有自动重试**——失败即 `failed` 终态，重排要人跑 `cli.py retry`（`src/cli.py:327` 自称「The only retry the system has」）。所以按「不人工干预」的口径，**需要人跑 retry 的算失败**；**人手动解冲突也算失败**。
 
 **样本**：4–6 条真实 issue（reviewer 发现的缺陷 + 现有真实缺口），**由 wick 的 worker 自己跑**，不是人工修。具体哪几条等 #30 定。
 
@@ -309,11 +309,11 @@ SELECT
   (SELECT COUNT(*) FROM events e WHERE e.source_id IN (<样本>));
 ```
 
-三个 b 段条件是**冗余的三重保险**，不是三道必需的门。`worker.py:112-131` 的三条路径写不同文案：成功写 `已提 PR：url`、拒执行写 `审批 #N 未执行`、执行异常写 `批准的动作执行失败`。所以任意两个条件都能判对；全写上是因为它们各自能扛住一种文案改动。实测：去掉 `execution_error` 那条，结果仍是 `1/7`（`deliveries` 的 URL 条件已经挡住了两条失败）。
+三个 b 段条件是**冗余的三重保险**，不是三道必需的门。`worker.py:452-470` 的三条路径写不同文案：成功写 `已提 PR：url`、拒执行写 `审批 #N 未执行`、执行异常写 `批准的动作执行失败`。所以任意两个条件都能判对；全写上是因为它们各自能扛住一种文案改动。实测：去掉 `execution_error` 那条，结果仍是 `1/7`（`deliveries` 的 URL 条件已经挡住了两条失败）。
 
 **为什么先报 n/N 而不写 ≥90%**：4/4 全通过的 95% 置信区间约 40%–100%（`awk 'BEGIN{printf "%.4f", exp(log(0.025)/4)}'` → 0.3976，Clopper-Pearson 下界），宣称 ≥90% 是过度解读。样本够了再写百分比。
 
-外加三条可靠性验收：崩溃恢复（kill worker 后同一条事件能重跑、不重复投递）、去重（同一事件灌两次只处理一次）、节流（超限自动压到次日）。
+外加三条可靠性演练：崩溃恢复（kill worker 后同一条事件能重跑、不重复投递）、去重（同一事件灌两次只处理一次）、假死回收（3 分钟内放回 pending；**已知上限**，实测 0 次，见 `eval/report.md`）。
 
 ---
 
@@ -335,7 +335,7 @@ SELECT
 ```
 wick/
 ├── README.md          项目门面（本文件）
-├── DECISIONS.md       18 条关键决策 + 理由（防止后面改主意）
+├── DECISIONS.md       19 条关键决策 + 理由（防止后面改主意）
 ├── ROADMAP.md         10 个工作日排期
 ├── src/
 │   ├── db.py          三张表 schema + 去重 + due_at 定时
@@ -343,17 +343,21 @@ wick/
 │   ├── agent.py       一次 run：起 hermes 子进程、判定、写审批
 │   ├── sandbox.py     一次性 worktree 的创建与 diff
 │   ├── actions.py     审批通过后的真实动作（commit / push / 提 PR）
-│   ├── outbox.py      投递队列（指数退避重投 / 真实发消息，无日条数上限）
-│   ├── cli.py         status / approvals / approve / reject / retry / schedule
+│   ├── outbox.py      投递队列（退避重投 / 真实发消息 / 无日条数上限）
+│   ├── cli.py         人这一侧的命令（status / approve / enqueue / panel ...）
+│   ├── server.py      面板 HTTP API（/events /approvals /deliveries /stats /facets）
+│   ├── panel.html     面板页面（单文件，无构建）
+│   ├── discover.py    发现可做任务的信号扫描（CI / issue / 依赖 / TODO）
 │   ├── sources/       事件源（github.py = since 增量轮询）
 │   └── prompts/       起 run 用的提示词
-├── desktop/
-│   ├── plugin.js      桌面面板
-│   └── plugin_api.py  /api/plugins/wick/*
 ├── eval/
 │   ├── cases.md       评测用例
-│   └── run.py         硬指标评分器（已自检通过）
+│   ├── run.py         硬指标评分器
+│   ├── reliability.py 崩溃 / 重复 / 假死演练
+│   ├── check-report.py 校验 report.md 未被手改
+│   └── report.md      D9 可靠性验收报告（生成的）
 └── docs/
+    ├── ARCHITECTURE.md 五个原语到代码的映射
     └── PROCESS-code-agent-v1.2.md   早期 Code Agent 框架设计（参考资料）
 ```
 
@@ -394,7 +398,7 @@ python src/outbox.py           # 自检
 事件可以带一个到期时间：`events.due_at`，与 `db.now()` 同一种 ISO 格式，NULL = 立即到期（老行全是 NULL，行为不变）。`claim_next` 只领 `due_at IS NULL OR due_at <= now` 的行，所以「两小时后回来做」就是一条普通事件——没有 cron、时区处理、优先级。
 
 ```
-python src/cli.py schedule 2026-11-23T09:00:00+08:00 "复查 outbox 节流"
+python src/cli.py schedule 2026-11-23T09:00:00+08:00 "复查投递队列"
 ```
 
 agent 自己也能排：fix / analyze 两个模板的输出槽 `下次跟进：<ISO 时间> <做什么>`，run 结束后解析成 `source_type='followup'` 的事件。同一时间 + 同一说明靠去重只入一条（retry 重跑重复解析挡得住）；时间非法或已过期只记 warning，不会搞挂一次成功的 run。不带时区偏移的输入按本机时区解释，入库前统一成 UTC。
@@ -403,9 +407,9 @@ agent 自己也能排：fix / analyze 两个模板的输出槽 `下次跟进：<
 
 ## 故障排查
 
-**`python src/cli.py pause` 之后 GitHub issue 还在被领走。** `pause` 只挡 manual 派活，不是停机开关：`worker.py:160` 的 `pause_exclusions()` 只把 `manual` 排除在 `claim_next` 之外，而 `serve()` 里的 GitHub 轮询（`worker.py:238-243`）根本不看这个开关，`github_issue` 事件照常入队、照常被领走。要全停得停掉 worker 进程本身（前台 `Ctrl+C`，或 `taskkill /F /PID <pid>`）；只想让它继续消费队列、不轮询 GitHub，就别传 `--repo`。`python src/cli.py status` 里 `github_issue` 还在涨，就是这个原因。
+**`python src/cli.py pause` 之后 GitHub issue 还在被领走。** `pause` 只挡 manual 派活，不是停机开关：`worker.py:495` 的 `pause_exclusions()` 只把 `manual` 排除在 `claim_next` 之外，而 `serve()` 里的 GitHub 轮询（`worker.py:851-856`）根本不看这个开关，`github_issue` 事件照常入队、照常被领走。要全停得停掉 worker 进程本身（前台 `Ctrl+C`，或 `taskkill /F /PID <pid>`）；只想让它继续消费队列、不轮询 GitHub，就别传 `--repo`。`python src/cli.py status` 里 `github_issue` 还在涨，就是这个原因。
 
-**改了 worker 自己的代码、合进 main 之后，常驻 worker 还是跑旧逻辑。** Python 在进程启动时把模块载入内存，之后不会再回去读 `.py` 文件：merge 只改磁盘上的代码，一直活着的那个 `python src/worker.py` 执行的仍是它启动那一刻的那份。典型症状是 `python src/cli.py status` 看不到新加的字段，或者审批执行走的还是旧分支（例如新加的写回字段没出现），而 main 上的代码确实是对的。做法是重启进程：先 `python src/cli.py status`，看 `worker` 那行心跳括号里的 `worker_id`（格式是 `<hostname>#<pid>`，见 `worker.py:60`），记下 `#` 后面的 pid；`taskkill /F /PID <pid>` 杀掉它；再 `python src/worker.py --interval 5` 重新起（需要投递就带上 `FEISHU_HOME_CHANNEL`，要轮询 GitHub 就带上 `--repo`）。重启后再看 `status`，心跳里的 `worker_id` 变了才说明现在跑的是新进程。
+**改了 worker 自己的代码、合进 main 之后，常驻 worker 还是跑旧逻辑。** Python 在进程启动时把模块载入内存，之后不会再回去读 `.py` 文件：merge 只改磁盘上的代码，一直活着的那个 `python src/worker.py` 执行的仍是它启动那一刻的那份。典型症状是 `python src/cli.py status` 看不到新加的字段，或者审批执行走的还是旧分支（例如新加的写回字段没出现），而 main 上的代码确实是对的。做法是重启进程：先 `python src/cli.py status`，看 `worker` 那行心跳括号里的 `worker_id`（格式是 `<hostname>#<pid>`，见 `worker.py:62`），记下 `#` 后面的 pid；`taskkill /F /PID <pid>` 杀掉它；再 `python src/worker.py --interval 5` 重新起（需要投递就带上 `FEISHU_HOME_CHANNEL`，要轮询 GitHub 就带上 `--repo`）。重启后再看 `status`，心跳里的 `worker_id` 变了才说明现在跑的是新进程。
 
 ---
 
