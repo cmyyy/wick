@@ -217,10 +217,13 @@ def _short_title(title) -> str:
     return one_line[:71] + "…"
 
 
-# The report lines only `progress.append` consumes (#63): `判定：…`,
-# `遗留问题：无`, `下次跟进：无`. They are the loop's bookkeeping, not something a
-# PR reader came for. Dropping them is keyed, never positional -- see _pr_summary.
-_BOOKKEEPING_KEYS = ("判定", "遗留问题", "下次跟进")
+# Line-start report keys _pr_summary knows about. `判定` (verdict_of),
+# `遗留问题` / `下次跟进` (leftover_of, follow-up scheduling) are the loop's
+# bookkeeping and never belong in a PR body. `与预期不符` is different: since
+# #120 it is body content ("the ticket said A, the code does B"), so only a bare
+# 无 -- the prompt says to omit the line when nothing surprised the run -- is
+# dropped, and prose keeps its label. Keyed, never positional: see _pr_summary.
+_BOOKKEEPING_KEYS = ("判定", "遗留问题", "下次跟进", "与预期不符")
 
 
 def _pr_summary(text: str) -> str:
@@ -248,16 +251,25 @@ def _pr_summary(text: str) -> str:
             continue
         if key == "判定":
             continue
-        if value.strip("。.，,；;！! ") not in ("", "无", "None"):
-            kept.append(value)
+        if value.strip("。.，,；;！! ") in ("", "无", "None"):
+            continue
+        # 与预期不符 reads as "what the ticket claimed vs. what the code does", so
+        # it keeps its label instead of becoming a dangling paragraph.
+        kept.append(f"{key}：{value}" if key == "与预期不符" else value)
     return "\n".join(kept).strip()
 
 
 def _pr_body(detail: dict, branch: str, sha: str, number: int | str | None, repo: str) -> str:
-    """PR body with the sections CONTRIBUTING requires."""
-    files = detail.get("files") or []
-    files_block = "\n".join(f"- `{f}`" for f in files[:20]) or "- （未记录）"
-    summary = _pr_summary(detail.get("summary") or "") or "（见 diff）"
+    """PR body with the sections CONTRIBUTING requires.
+
+    #120: the body answers the one question the diff cannot -- why this change.
+    The diff already is "what changed", and commit messages plus comments say
+    why each line is there, so listing the files and their +X/-Y again is a
+    third copy of the same fact with no new information. Only 为什么改 (the
+    agent's root cause / surprises), 怎么验证的 (the checks worker really ran)
+    and, when there was one, 审了什么.
+    """
+    summary = _pr_summary(detail.get("summary") or "") or "（未记录）"
     checks = detail.get("checks") or "?"
     # #56: `checks` is either "12/12" or the skipped sentence from
     # agent._checks_line. The second one must not get "项全绿" appended -- the
@@ -278,8 +290,7 @@ def _pr_body(detail: dict, branch: str, sha: str, number: int | str | None, repo
     review_block = f"## 审了什么\n\n{review}\n\n" if review else ""
     return (
         f"{closes}"
-        f"## 改了什么\n\n{summary}\n\n"
-        f"改动文件（{len(files)} 个，{detail.get('diff', '?')}）：\n\n{files_block}\n\n"
+        f"## 为什么改\n\n{summary}\n\n"
         f"## 怎么验证的\n\n"
         f"{checks_block}\n\n"
         f"{review_block}"
@@ -439,20 +450,23 @@ def _selftest() -> int:
          "checks": "9/9"},
         "wick/issue-1-run-1", "abc1234", 1, "cmyyy/wick",
     )
-    for section in ("Closes #1", "## 改了什么", "## 怎么验证的"):
+    for section in ("Closes #1", "## 为什么改", "## 怎么验证的"):
         assert section in body, f"PR body 缺 {section}"
     assert "改了 a.py 的连接泄漏" in body and "9/9" in body
-    assert "`a.py`" in body and "`b.py`" in body
-    assert "+10/-2" in body and "改动文件（2 个" in body, body[:400]
+    # #120: the diff IS what changed, so the body must not restate it as a file
+    # list or a +X/-Y tally. Put either one back and these go red.
+    assert "## 改了什么" not in body, body[:400]
+    assert "改动文件（" not in body and "+10/-2" not in body, body[:400]
+    assert "- `a.py`" not in body and "- `b.py`" not in body, body[:400]
     assert "abc1234" in body and "wick/issue-1-run-1" in body
     assert "## 遗留" not in body and "无。若 review 中发现" not in body, \
         "遗留 那一节跟 summary 里的「遗留问题：无」重复且没有信息量"
 
     # Empty detail must still produce a valid, sectioned body.
     bare = _pr_body({}, "b", "sha", 2, "a/b")
-    assert "## 改了什么" in bare and "（见 diff）" in bare, bare[:200]
-    assert "## 怎么验证的" in bare and "改动文件（0 个" in bare
-    assert "（未记录）" in bare, "没有文件清单时也要能看出是缺记录，而不是空白"
+    assert "## 为什么改" in bare and "（未记录）" in bare, bare[:200]
+    assert "## 怎么验证的" in bare
+    assert "改动文件（" not in bare, bare[:300]
 
     # 审了什么 only when there is a review. The old fallback printed
     # 「未填写 —— 若这条跳过 reviewer…」 on every PR, i.e. a template with a hole;
@@ -475,7 +489,10 @@ def _selftest() -> int:
     for gone in ("判定：", "遗留问题：无", "下次跟进：无"):
         assert gone not in cleaned, f"记账行 {gone!r} 漏进了 PR body"
     assert "根因：actions.py 的兜底文案" in cleaned, "删记账行不能连带删说明"
-    assert "`a.py`" in cleaned and "改动文件（1 个，+1/-0）" in cleaned
+    # #120: even with `files`/`diff` present in the detail, neither the tally nor
+    # the file list may reach the body.
+    assert "改动文件（" not in cleaned and "+1/-0" not in cleaned, cleaned[:400]
+    assert "- `a.py`" not in cleaned, cleaned[:400]
     assert "自检，12/12 项全绿" in cleaned
     # #56: a run aimed at another checkout ran nothing. The body must carry the
     # skipped sentence and must not append "项全绿" to it -- that is the claim
@@ -495,12 +512,21 @@ def _selftest() -> int:
     prose = "这条改动不动那段遗留问题：它已经没人调用了。"
     assert _pr_summary(prose) == prose, "正文中间的「遗留问题：」不是记账行，不能被截断"
 
+    # #120: 与预期不符 is the other half of 为什么改 -- a ticket saying A while the
+    # code does B is exactly what only the run knows. A bare 无 is a hole, not
+    # information, so it must not reach the body.
+    surprise = _pr_body({"summary": "根因：x.py:1\n与预期不符：ticket 说 A，实际是 B"},
+                        "b", "sha", 7, "a/b")
+    assert "与预期不符：ticket 说 A，实际是 B" in surprise, surprise[:300]
+    assert "与预期不符" not in _pr_body({"summary": "根因：x.py:1\n与预期不符：无"},
+                                       "b", "sha", 8, "a/b")
+
     # F3 (#38): a hand-queued task has no issue number. Omitting it must drop the
     # `Closes #?` line and every `(#?)` placeholder, not ship a link to nothing.
     no_number = _pr_body({"files": ["a.md"], "summary": "改了文档"},
                          "wick/issue-manual-run-1-attempt-1", "sha1", None, "cmyyy/wick")
     assert "Closes" not in no_number and "#?" not in no_number, no_number[:300]
-    assert no_number.startswith("## 改了什么"), no_number[:80]
+    assert no_number.startswith("## 为什么改"), no_number[:80]
     assert _ref_suffix(None) == "" and _ref_suffix("?") == "" and _ref_suffix("") == ""
     assert _ref_suffix(12) == " (#12)"
 
@@ -647,6 +673,7 @@ def _selftest() -> int:
 
     print("actions.py selftest OK: 空提交拒绝 / commit+push 落地 / 未知动作拒绝 / "
           "commit 前缀按 label / PR body 无 review 时不输出审了什么、记账行不进 body / "
+          "body 只讲为什么改、不带文件清单和 diff 统计 / "
           "无编号时不写 Closes #? / "
           "半成功后重跑能恢复（干净且真没改动仍拒绝） / 标题短化与老审批无 pr_title 也能执行 / "
           "gh 的 NO_PROXY 含 api.github.com 而 git 不含")

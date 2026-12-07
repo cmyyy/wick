@@ -141,7 +141,7 @@ wick/issue-<n>-run-<event_id>[-attempt-<k>]
 
 这是它的 worktree 隔离键，承载 `issue + event + attempt` 三段信息，硬套 `<type>/<issue>-<slug>` 会丢掉 attempt 或长得离谱，所以不套。人 review 的是 PR，不是这个分支名。
 
-wick 产出的 **commit 前缀**确实跟类型走（`src/actions.py` 的 `_commit_prefix()`：按 issue 的 `labels` 映射 `docs`/`chore`/`refactor`/`feat`/`fix`），**PR body 固定两节**（改了什么 / 怎么验证的），`## 审了什么` 只在 approval detail 里有 review 结果时才出现（`src/actions.py` 的 `_pr_body()`：没有 review 就整节不输出，不是留个空占位符）。工具的产出必须符合本文档，否则规则只约束人等于没有规则。
+wick 产出的 **commit 前缀**确实跟类型走（`src/actions.py` 的 `_commit_prefix()`：按 issue 的 `labels` 映射 `docs`/`chore`/`refactor`/`feat`/`fix`），**PR body 固定两节**（为什么改 / 怎么验证的：diff 已经说明改了什么，body 只回答 diff 回答不了的「为什么」），`## 审了什么` 只在 approval detail 里有 review 结果时才出现（`src/actions.py` 的 `_pr_body()`：没有 review 就整节不输出，不是留个空占位符）。工具的产出必须符合本文档，否则规则只约束人等于没有规则。
 
 ## Commit 格式
 
