@@ -9,6 +9,7 @@ Usage:
     python src/cli.py approve <id>
     python src/cli.py reject <id>
     python src/cli.py retry <event_id>
+    python src/cli.py cancel <event_id> [--force]
     python src/cli.py schedule <ISO 时间> <做什么>
     python src/cli.py enqueue --title "改什么" [--repo-dir 路径] [--number 12] [--allow-code]
     python src/cli.py pause [--off]
@@ -20,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import uuid
@@ -362,6 +364,205 @@ def cmd_retry(args) -> int:
         conn.close()
 
 
+def _cancel_pending(conn, event_id: int) -> bool:
+    """Delete one not-yet-started event; False when it is no longer pending.
+
+    Deleting the row IS the cancellation for this tier: nothing started, so
+    there is nothing to mark, and claim_next() cannot see it any more. No new
+    status and no migration -- a cancelled event has no meaning to anyone.
+
+    The `status='pending'` predicate is the race guard, not decoration: the row
+    was read a moment before this runs, and a worker can claim it in between.
+    Without the predicate this DELETE would take a row that is already running,
+    leaving the worker to finish against a row that no longer exists.
+    """
+    cur = conn.execute("DELETE FROM events WHERE id=? AND status='pending'", (event_id,))
+    conn.commit()
+    return cur.rowcount == 1
+
+
+def _event_worktree(row) -> Path:
+    """The worktree sandbox.create() made for this attempt, derived not read.
+
+    Only a finished run records its worktree (in the approval detail), so a
+    running event has no column to read it from. The branch name and the path
+    both come from sandbox.branch_name(), so recomputing here cannot drift from
+    what the run is actually using.
+    """
+    import agent
+    import sandbox
+    payload = json.loads(row["payload"] or "{}")
+    repo_dir = Path(payload["repo_dir"]) if payload.get("repo_dir") else SELF_ROOT
+    number = agent._issue_number(payload)
+    branch = sandbox.branch_name(row["id"], number if number is not None else "?",
+                                 row["attempts"])
+    return sandbox.WORKTREE_ROOT / repo_dir.name / branch.replace("/", "-")
+
+
+def _process_command_lines() -> list[tuple[int, str]]:
+    """(pid, command line) for every process we can read, with no new dependency.
+
+    Windows: Win32_Process through CIM/PowerShell. `wmic` is not on current
+    Windows builds and psutil would be a dependency this repo does not take.
+    POSIX: `ps`. Rows without a readable command line (system processes) are
+    skipped instead of guessed at.
+    """
+    if os.name == "nt":
+        # One output line per process: a CommandLine contains the whole prompt,
+        # newlines included, so the newlines are folded to spaces before the
+        # `pid<TAB>commandline` line is emitted. Otherwise the parser would keep
+        # only the first fragment of the command line and miss the path.
+        script = r"""
+$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object {
+    $line = $_.CommandLine.Replace("`r", " ").Replace("`n", " ").Replace("`t", " ")
+    "$($_.ProcessId)`t$line"
+}
+"""
+        try:
+            p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                               capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return []  # no listing available: callers treat it as "no match", never a crash
+        raw = p.stdout or b""
+        text = ""
+        for enc in ("utf-8", "gbk", "mbcs"):
+            try:
+                text = raw.decode(enc)
+                break
+            except (UnicodeDecodeError, LookupError):
+                continue
+    else:
+        try:
+            p = subprocess.run(["ps", "-eww", "-o", "pid=,args="], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        text = p.stdout or ""
+    pairs = []
+    for line in text.splitlines():
+        head, sep, cmd = line.strip().partition("\t")
+        if not sep:
+            head, sep, cmd = line.strip().partition(" ")
+        if not sep or not head.isdigit():
+            continue
+        pairs.append((int(head), cmd.strip()))
+    return pairs
+
+
+def _pids_matching(needle: str) -> list[int]:
+    """PIDs whose command line contains `needle`, excluding this process.
+
+    The needle is the one thing agent.run_prompt puts on the child's command
+    line: the rendered prompt names the worktree, and `hermes -p <profile> -z
+    <prompt>` passes it as argv. Case-insensitive because Windows paths are.
+    """
+    target = needle.lower()
+    me = os.getpid()
+    return sorted({pid for pid, cmd in _process_command_lines()
+                   if pid != me and target in cmd.lower()})
+
+
+def _kill_process_tree(pid: int) -> str:
+    """`taskkill /F /T` on Windows, SIGKILL elsewhere; one line for the caller.
+
+    /T is the point on Windows, not /F: the hermes wrapper runs the prompt
+    through cmd.exe and may have spawned children of its own, and killing only
+    the parent would leave the model run going while the event says cancelled.
+    On POSIX there is no tree walk here; the matched pid is the hermes process
+    itself.
+    """
+    if os.name == "nt":
+        p = subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           capture_output=True, timeout=60)
+        raw = (p.stdout or p.stderr or b"").strip()
+        for enc in ("utf-8", "gbk", "mbcs"):
+            try:
+                lines = raw.decode(enc).strip().splitlines()
+                return lines[0] if lines else f"exit {p.returncode}"
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return f"exit {p.returncode}"
+    os.kill(pid, signal.SIGKILL)
+    return f"SIGKILL {pid}"
+
+
+CANCEL_ERROR = "人工取消"
+
+
+def cmd_cancel(args) -> int:
+    """Cancel one event, in one of two tiers (#118).
+
+    A pending event never started, so deleting the row is the whole
+    cancellation. A running event has to become `failed` with the reason
+    recorded, and its process tree killed -- in that order, deliberately:
+    killing first makes agent.run_prompt raise, which the worker settles like a
+    crash/timeout while the row still says `running`; that settlement can put the
+    event back to pending, so the cancelled work just runs again. With the row
+    already `failed`, the worker's fence drops the late result and
+    requeue_stale() (which only reclaims `running`) cannot bring it back.
+
+    done/failed are refused: a finished event has no cancellation to perform,
+    and `retry` is the verb that belongs to it. An unknown id is an error, never
+    a silent success -- "cancelled nothing" and "cancelled it" must be
+    distinguishable by exit code.
+    """
+    conn = connect(args)
+    try:
+        row = conn.execute("SELECT id, status, attempts, payload FROM events WHERE id=?",
+                           (args.event_id,)).fetchone()
+        if row is None:
+            print(f"事件 #{args.event_id} 不存在", file=sys.stderr)
+            return 1
+        if row["status"] in ("done", "failed"):
+            print(f"事件 #{args.event_id} 已经是 {row['status']}，已结束的事没有取消的意义"
+                  f"（要再跑一次用 retry）", file=sys.stderr)
+            return 1
+        if row["status"] == "pending":
+            if not _cancel_pending(conn, args.event_id):
+                print(f"事件 #{args.event_id} 状态刚刚变了（可能已被 worker 领走），没有删除；"
+                      f"正在运行就加 --force", file=sys.stderr)
+                return 1
+            print(f"已取消事件 #{args.event_id}（还没开始，直接删掉）")
+            return 0
+
+        if not args.force:
+            print(f"事件 #{args.event_id} 正在运行，直接删会留下一个拿着已消失的行跑完的 "
+                  f"worker；加 --force 标 failed 并杀掉进程树", file=sys.stderr)
+            return 1
+
+        # attempts is part of the fence: the derived worktree belongs to this
+        # attempt, and a row reclaimed and re-claimed in between is a different
+        # run whose process must not be killed by mistake.
+        cur = conn.execute(
+            "UPDATE events SET status='failed', error=?, updated_at=? "
+            "WHERE id=? AND attempts=? AND status='running'",
+            (CANCEL_ERROR, db.now(), args.event_id, row["attempts"]),
+        )
+        conn.commit()
+        if cur.rowcount != 1:
+            print(f"事件 #{args.event_id} 状态刚刚变了，没有改动", file=sys.stderr)
+            return 1
+        worktree = _event_worktree(row)
+        # Full path first: two repos with the same event id share a leaf name.
+        # The leaf fallback keeps this usable from a shell that does not export
+        # WICK_WORKTREES (a resident worker started elsewhere usually does): the
+        # root the run used may differ, but the branch directory name still names
+        # this event and attempt and nobody else's.
+        pids = _pids_matching(str(worktree)) or _pids_matching(worktree.name)
+        if not pids:
+            print(f"事件 #{args.event_id} 已标 failed（{CANCEL_ERROR}），但没找到命令行含 "
+                  f"{worktree} 的进程（可能已经退出）", file=sys.stderr)
+            return 0
+        for pid in pids:
+            note = _kill_process_tree(pid)
+            print(f"事件 #{args.event_id} 已标 failed（{CANCEL_ERROR}），"
+                  f"杀掉进程 {pid}：{note}")
+        return 0
+    finally:
+        conn.close()
+
+
 def cmd_schedule(args) -> int:
     """Queue a followup by hand, the same way the agent queues its own (#14)."""
     conn = connect(args)
@@ -449,6 +650,7 @@ def _selftest() -> int:
     """Self-check: status counts, pending list, and approve once-and-only-once."""
     import io
     import tempfile
+    import time
     from contextlib import redirect_stderr, redirect_stdout
 
     # ignore_cleanup_errors: on Windows the sqlite WAL/SHM files of a just-closed
@@ -819,12 +1021,115 @@ def _selftest() -> int:
         rc, out = run(cmd_retry, id=eid + 99)
         assert rc == 1, out
 
+        # #118 cancel, A tier: a pending event never started, so the row is
+        # deleted and a second cancel reports it gone. The status predicate in
+        # the DELETE is the race guard: a row claimed between the read and the
+        # delete must survive. This is called directly because cmd_cancel
+        # re-reads the status first, so the race itself cannot be staged through
+        # the command -- and this is exactly the mutation the ticket names:
+        # drop `AND status='pending'` and the running row disappears here.
+        cancel_path = Path(td) / "cancel.db"
+        cconn = db.connect(cancel_path)
+
+        def run_cancel(event_id, force=False) -> tuple[int, str]:
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                rc = cmd_cancel(argparse.Namespace(db=str(cancel_path),
+                                                   event_id=event_id, force=force))
+            return rc, buf.getvalue()
+
+        gone_id, _ = db.enqueue(cconn, "manual", "cancel-pending", {"title": "还没开始"})
+        assert gone_id is not None
+        cconn.commit()
+        rc, out = run_cancel(gone_id)
+        assert rc == 0 and "已取消" in out, out
+        assert cconn.execute("SELECT 1 FROM events WHERE id=?", (gone_id,)).fetchone() is None
+        rc, out = run_cancel(gone_id)
+        assert rc == 1 and "不存在" in out, out
+
+        race_id, _ = db.enqueue(cconn, "manual", "cancel-race", {"title": "刚被领走"})
+        assert race_id is not None
+        cconn.commit()
+        raced = db.claim_next(cconn, "cli-cancel-race")
+        assert raced is not None and raced["id"] == race_id
+        assert _cancel_pending(cconn, race_id) is False, \
+            "DELETE 少了 status='pending'，会把正在跑的行删掉"
+        assert cconn.execute("SELECT status FROM events WHERE id=?",
+                             (race_id,)).fetchone()["status"] == "running"
+        db.finish_event(cconn, race_id, "failed", "cli-cancel-race", raced["attempts"],
+                        "测试收尾")
+
+        # B tier: running is refused without --force, and with it the status must
+        # land failed BEFORE the kill -- reversed, the worker would see the child
+        # die while the row still says running and requeue the cancelled work.
+        # A real process carrying the derived worktree path on its command line
+        # is spawned, so taskkill /F /T is exercised, not stubbed.
+        run_id, _ = db.enqueue(cconn, "manual", "cancel-running",
+                               {"title": "跑一半要停",
+                                "repo_dir": str(Path(td) / "cancel-repo")})
+        assert run_id is not None
+        cconn.commit()
+        crow = db.claim_next(cconn, "cli-cancel")
+        assert crow is not None and crow["id"] == run_id
+        wt = _event_worktree(crow)
+        fake = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                                 str(wt)])
+        try:
+            deadline = time.time() + 30
+            while fake.pid not in _pids_matching(str(wt)):
+                if time.time() > deadline:
+                    raise AssertionError(f"假进程的命令行里找不到 {wt}")
+                time.sleep(0.5)
+            rc, out = run_cancel(run_id)
+            assert rc == 1 and "--force" in out, out
+            assert cconn.execute("SELECT status FROM events WHERE id=?",
+                                 (run_id,)).fetchone()["status"] == "running", \
+                "拒绝取消时不能动 running 事件"
+            # Pin the order the ticket calls out: the row must already be failed
+            # when the kill happens. Reversed, the worker would see the child die
+            # while the row still says running and requeue the cancelled work;
+            # the final state alone would not catch that.
+            global _kill_process_tree
+            real_kill = _kill_process_tree
+            seen_at_kill = []
+
+            def spy_kill(pid):
+                seen_at_kill.append(tuple(cconn.execute(
+                    "SELECT status, error FROM events WHERE id=?", (run_id,)).fetchone()))
+                return real_kill(pid)
+
+            _kill_process_tree = spy_kill
+            try:
+                rc, out = run_cancel(run_id, force=True)
+            finally:
+                _kill_process_tree = real_kill
+            assert rc == 0 and CANCEL_ERROR in out and "杀掉进程" in out, out
+            assert seen_at_kill and all(s == ("failed", CANCEL_ERROR) for s in seen_at_kill), \
+                f"杀进程时状态还不是 failed：{seen_at_kill}"
+            row = cconn.execute("SELECT status, error FROM events WHERE id=?",
+                                (run_id,)).fetchone()
+            assert row["status"] == "failed" and row["error"] == CANCEL_ERROR, dict(row)
+            assert db.requeue_stale(cconn) == 0, "取消的事件被 requeue 了"
+            assert cconn.execute("SELECT status FROM events WHERE id=?",
+                                 (run_id,)).fetchone()["status"] == "failed"
+            fake.wait(timeout=20)
+            assert fake.poll() is not None, "进程树没被杀掉"
+            # done/failed are terminal: force does not change that.
+            rc, out = run_cancel(run_id, force=True)
+            assert rc == 1 and "没有取消的意义" in out, out
+        finally:
+            if fake.poll() is None:
+                fake.kill()
+                fake.wait(timeout=10)
+        cconn.close()
+
     if original_daily is None:
         os.environ.pop("WICK_DAILY_BUDGET", None)
     else:
         os.environ["WICK_DAILY_BUDGET"] = original_daily
     print("cli.py selftest OK: 状态计数 / worker 心跳 alive 与 STALE 显示 / 待批准列表 / "
           "批准一次且只一次 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
+          "cancel 删 pending、拒绝 running 除非 --force、--force 先标 failed 再杀进程树且不 requeue / "
           "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / "
           "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜")
     return 0
@@ -850,6 +1155,11 @@ def main() -> int:
     p = sub.add_parser("retry", help="把 done/failed 事件重新排回 pending（保留 attempts）")
     p.add_argument("id", type=int, help="事件 id（src/cli.py status 里能看到）")
     p.set_defaults(func=cmd_retry)
+    p = sub.add_parser("cancel", help="取消一条事件：pending 直接删，running 用 --force 标 failed 并杀进程树")
+    p.add_argument("event_id", type=int, help="事件 id（src/cli.py status 里能看到）")
+    p.add_argument("--force", action="store_true",
+                   help="正在运行的也取消：先标 failed（error=人工取消），再杀进程树")
+    p.set_defaults(func=cmd_cancel)
     p = sub.add_parser("schedule", help="给未来的自己排一个 followup")
     p.add_argument("when", help="ISO 时间，如 2026-11-23T09:00:00+08:00（不带偏移按本机时区）")
     p.add_argument("what", help="到时候做什么")
