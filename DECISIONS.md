@@ -29,6 +29,7 @@
 | 17 | **降级的是「3 分钟」，不是整个机制** | 「3 分钟」区分不了「慢」和「死」（要进度信号），口径降级为已知上限；但「独立线程 + 超时 kill + attempts 上限」很便宜，作为 #26 第一步 |
 | 18 | **闭环 = 两段串联，不是一次 run** | a 段：run 产出 `waiting` approval + 自检绿；b 段：人批准后 `executed_at` 非空 **且 `detail.execution_error` 为空** 且 `deliveries` 有 PR URL 行。两段在同一时刻不可能同时成立（互斥），所以必须串联判，写成一次 run 会恒为 0。无自动重试，人跑 `retry` 或解冲突都算失败 |
 | 19 | **成本计量分两步，第一步只记账不拦** | 出口是 `hermes -z --usage-file` 写的 JSON（失败也写，失败的 run 也花钱）；`cost_usd` / `api_calls` / `total_tokens` 落 `events` 三个新列，`cli.py status` 显示今日与近 7 天；`cost_status=unknown` 存 NULL、不渲染成美元。日预算 + 超限拒收留到有真实分布之后 |
+| 20 | **主动找活 = 提议，不是任务** | 四类信号（`ci-failure` / `issue` / `dep` / `todo`）先进 `approvals`（`event_id` NULL、`action=发现可做`），人批准才转 `discovered` 事件；`WICK_TRUSTED_AUTHORS`（默认 repo owner）的 issue 免批；CI 每 tick、其余每天；一次最多 3 条，按 `ci-failure > issue > dep > todo`；按 `detail.key` 去重；误报率分母 = 提议总数 |
 
 ---
 
@@ -242,6 +243,35 @@ D9 的验收原本有一条「制造卡死的 handler，看门狗 3 分钟内放
 **三，未定价不等于免费。** 模型没有价格表时 hermes 给的是 `cost_status: "unknown"`，此时 `cost_usd` 存 NULL 而不是 0.0（`agent.py:174`）；`status` 在没有任何已定价行时渲染 `0`，不是 `$0.00`（`cli.py:143`）。`$0.00` 是一句「这个窗口花了零元」的断言，而实际只是不知道 —— 把「不知道」画成「$0.00」是谎报。
 
 **四，第二步留到有数据之后。** 日预算 + 超限拒收（入队或领取时按当日 spend 拒）不在这一步。等 `status` 的今日数字能稳定读出来、积累出真实分布，再定阈值和拒绝的位置（拒新任务，还是拒重试）—— 那时才知道该定多少。
+
+### 20. 为什么「主动找活」是提议，不是任务
+
+**问题不是样本不够，是被测对象不存在。** D9 第六条的误报率（「wick 认为该做、我认为不该做」）一直测不出来：库里 82 条投递全是人先想清楚再 `enqueue` 的任务，被派的任务本来就该做，所以误报率**结构性等于 0**，补到 200 条也是 0。分母里没有「wick 的自主判断」，这个数字就不是测量。发现层要补的正是这个输入：四类信号扫到东西，先以**提议**的形式摆到人面前（#33 的评论里记了当时的 8 条有效样本和 `github_issue` 源未开）。
+
+**一，提议落在 `approvals`，不进 `events`。** `events.pending` 会被 worker 直接领走（`claim_next` 只领 pending，`src/db.py:259-289`），一条提议写成 pending 等于「不用批准直接干」，而且会占住一个 handler 槽（`MAX_HANDLERS = 3`，`src/worker.py:54`）几天。`approvals` 本来就是「等人点头」的地方：`event_id` 可为 NULL、`action` 是自由文本、`status` 有 `waiting`（`src/db.py:117-128`），**表结构零改动**。行的形状是 `action="发现可做"`、`event_id=NULL`、`status="waiting"`，`detail` 六个字段 `signal` / `key` / `title` / `why` / `repo` / `ref`（`src/discover.py:52`、`src/discover.py:431-443`）。批准后由 worker 把 `detail` 转成一条 `events` 行（`source_type='discovered'`），走现有 claim / run 流程（#114；当前未合入 `main`，见下面「落地状态」）。
+
+否决的方案：给 `events` 加 `status='proposed'` 或一个 `needs_approval` 列。那要动 `status` 的 CHECK 约束和 `claim_next` 的领取语义，而「等人点头」在 `approvals` 里已经有现成的状态机——两套表述迟早不一致。
+
+**二，免批名单 `WICK_TRUSTED_AUTHORS`，默认取 `WICK_REPO` 的 owner。** 判据是 **issue 是谁开的**，不是内容。名单内作者开的 issue 直接 `enqueue`（`source_type='discovered'`、`allow_code=True`），名单外作者的 issue 和所有扫出来的信号都先提议（`src/discover.py:335-347`、`src/discover.py:410-428`）。默认 owner 的理由很直接：已经拥有这个仓库的人开 issue，就是在说「做这个」，再问一次是多余。否决「按 label / 正文关键词判免批」——两者都能被伪造或误判，作者登录名是 API 给的客观字段。
+
+**三，频率拆两个独立节奏。** `ci-failure` 每 tick 扫（一次 API 调用，时效强）；`issue` / `dep` / `todo` 每天一次，用 `meta` 表记 watermark `discover:<repo>:last_scan`（`src/discover.py:55-56`、`src/discover.py:401-406`）。watermark 写的是本轮**开始**时间，和 `github.py` 的 poll 同一个口径：一个源失败也成本天一次，崩在中间则下一 tick 重来。另三类按人的尺度变，每 tick 扫只是烧网络和额度。整段发现层挂在 `serve()` 的 `if repo:` 下（`src/worker.py:858-868`）：worker 不带 `--repo owner/name` 就不扫。
+
+**四，一次最多 3 条，按 signal 优先级排。** `ci-failure > issue > dep > todo`（`src/discover.py:60-62`），超出的直接丢弃、不排队等下次（`src/discover.py:88-118`）。上限**直接决定误报率的分母**：放宽上限就是把分母变成噪音垃圾桶。同级用稳定排序保留输入顺序，调用方的「新 → 旧」不被改写。否决「按分数混排」——没有可校准的权重，先验排序只是不带数字的猜测。
+
+**五，去重用 `detail.key`，不动表结构。** key 形如 `ci-failure:<repo>:<run id>`、`issue:<repo>:<number>`、`dep:<pkg>:<old>-<new>`、`todo:<path>:<line>`（`src/discover.py:147-308`）。批内先在 `scan_once` 去重，跨轮用 `detail LIKE '%"key":"<key>"%'` 查 `waiting` / `approved` / `rejected`（`src/discover.py:361-377`）。**rejected 也算见过**——被拒的提议不能每 tick 回来重问一遍。为什么不上索引列：`approvals` 现在几百行，LIKE 够用；真到万级再加列，不在没有数据时猜。
+
+**六，误报率的分母 = 提议总数。** 不是「我看过并且决定要不要做」的数量。后一种口径把「懒得看」排除在分母之外，噪音多的系统反而显得准。这与决策 10 的三条硬指标是一条线：数字必须能测，而且不能挑分母。
+
+**七，不单独存 tier。** 严重度从 `signal` 派生——`SIGNALS` 元组的顺序就是排序本身（`src/discover.py:60-62`）。多存一个 `tier` 字段就是同一信息写两处，迟早不一致。
+
+**落地状态（2026-12-07）：**
+
+- **已合入**：`scan_once` 纯逻辑（#113 / PR #115）、四类信号源 + `run_scan` + worker tick + 免批名单 + 跨轮去重（#116 / PR #117）。`src/discover.py` 已进 `--checks`（`src/agent.py:59`），13/13 通过。
+- **未合入**：批准「发现可做」后转 `events`、面板显示 `signal` / `why`（#114）。PR #119 仍是 OPEN，`e055be0` 不是 `main` 的祖先。**main 上的现状**：批准一条提议后，`process_approvals` 先过 `_refusal_reason`，`event_id=NULL` 读不到事件，于是 `mark_executed(error="事件不存在")` 并投递「审批 #N 未执行：事件不存在」——提议被批准但不会产生任务。在 PR #119 合入之前，不能把「批准提议就会开始做」当成已具备的能力。
+- **口径已定、数字未标**：误报率本身还没有样本（原票第六条）。得先让发现层真跑几天攒出提议，再按「提议总数」这个分母标。**不写「0% 达成」**——分母是 0 时它是恒真值，不是测量。
+- **与 spec 的已知差距**：信号表里 `issue` 写的是「open issue 里没人认领的」，`signals_issues` 现在取的是所有 open issue（`src/discover.py:171-196`），没有按 assignee 过滤；`dep` 只认 `requirements.txt` 里的 `pkg==version`（`src/discover.py:199-238`），而这个仓库还没有 `requirements.txt`，所以这一路当前产出为空。
+
+**不在本范围**：不做「wick 自己 merge」——开 PR 仍要人批；不改 `events.status` 的 CHECK 约束；不给 `approvals` 加列；不碰 #78 的三件事（能看见 / 能停下 / 能回滚）。
 
 ## 被否决的候选（避免重复讨论）
 
