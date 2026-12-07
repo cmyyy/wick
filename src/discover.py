@@ -444,6 +444,55 @@ def run_scan(conn, repo: str, *, gather=None) -> int:
     return written
 
 
+# ------------------------------------------------- approved proposal -> event
+#
+# A "发现可做" approval is not an action the worker can carry out; it is a
+# decision to turn the proposal into work. The two decide paths (cli approve,
+# panel POST /decide) call this at approval time, and the worker's
+# process_approvals calls it again as a safety net -- db.enqueue dedupes on
+# (discovered, key), so the second call returns the first event instead of a
+# duplicate. It is not an irreversible action: the event is just a queue row.
+
+DISCOVERED_SOURCE = "discovered"
+
+
+def event_payload(detail: dict) -> dict:
+    """The discovered-event payload for one approved proposal detail.
+
+    The keys are the ones worker.handle -> agent's prompt renderer reads. A
+    proposal detail has no author/number of its own, so both stay None rather
+    than being invented. allow_code: a proposal is "go do it" and cannot be a
+    *.md-only task.
+    """
+    return {
+        "repo": _text(detail, "repo"),
+        "number": detail.get("number"),
+        "title": _text(detail, "title"),
+        "author": detail.get("author"),
+        "url": _text(detail, "ref"),
+        "body": "",
+        "state": "open",
+        "why": _text(detail, "why"),
+        "discovered": True,
+        "allow_code": True,
+    }
+
+
+def enqueue_approved(conn, detail: dict) -> tuple[int | None, bool]:
+    """Turn one approved "发现可做" detail into a discovered event.
+
+    Returns (event_id, created), like db.enqueue. `source_id` is the proposal
+    key and db.enqueue derives the dedupe key from (source_type, source_id);
+    approving the same proposal twice therefore cannot create a second event.
+    A detail with no key yields (None, False) -- an event without a stable
+    identity has no business being queued.
+    """
+    key = _text(detail, "key").strip()
+    if not key:
+        return None, False
+    return db.enqueue(conn, DISCOVERED_SOURCE, key, event_payload(detail))
+
+
 def _selftest() -> int:
     """Invariants over random input, plus the examples the ticket names."""
     # 1. Empty in, empty out -- the scan must not invent work.
@@ -738,12 +787,37 @@ def _selftest() -> int:
     finally:
         flaky.close()
 
+    # 16. An approved proposal becomes one discovered event, keyed by detail key.
+    # The second call is what a duplicate approval does: it must return the
+    # same event instead of queueing a second one (db.enqueue's dedupe_key).
+    approved_conn = db.connect(":memory:")
+    try:
+        detail = details[0]  # ci-failure:cmyyy/wick:11 from run_scan above
+        first_id, created = enqueue_approved(approved_conn, detail)
+        assert first_id is not None and created is True, (first_id, created)
+        again_id, created_again = enqueue_approved(approved_conn, detail)
+        assert again_id == first_id and created_again is False, (again_id, created_again)
+        assert approved_conn.execute(
+            "SELECT COUNT(*) c FROM events").fetchone()["c"] == 1
+        row = approved_conn.execute("SELECT * FROM events WHERE id=?",
+                                   (first_id,)).fetchone()
+        assert row["source_type"] == DISCOVERED_SOURCE, dict(row)
+        assert row["source_id"] == detail["key"], dict(row)
+        body = json.loads(row["payload"])
+        assert body["title"] == detail["title"] and body["repo"] == detail["repo"], body
+        assert body["url"] == detail["ref"] and body["why"] == detail["why"], body
+        assert body["allow_code"] is True and body["discovered"] is True, body
+        # A detail without a key cannot be deduped, so it is not queued at all.
+        assert enqueue_approved(approved_conn, {"title": "no key"}) == (None, False)
+    finally:
+        approved_conn.close()
+
     scan_conn.close()
 
     print("discover.py selftest OK: 优先级排序 / 同级保序 / 上限 3 / key 去重留首次 / "
           "信任作者过滤 issue / 随机不变量 / 坏输入不崩 / 四个信号源假数据 / "
           "run_scan 写 waiting 审批并返回新增数 / 同日只扫一次日更源 / 跨轮查重挡 rejected / "
-          "单个信号源失败不影响其他三个")
+          "单个信号源失败不影响其他三个 / 批准转事件按 key 查重")
     return 0
 
 
