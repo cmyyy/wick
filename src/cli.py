@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import db  # noqa: E402
+import discover  # noqa: E402
 
 SELF_ROOT = Path(__file__).resolve().parent.parent
 
@@ -311,7 +312,20 @@ def _decide(args, approved: bool) -> int:
         verb = "已批准" if approved else "已拒绝"
         print(f"{verb} #{args.id}：{row['action']}")
         if approved:
-            print("worker 下一轮会执行它（若 worker 没在跑，启动 `python src/worker.py --repo cmyyy/wick`）")
+            if row["action"] == discover.ACTION:
+                # A proposal is not an action the worker can carry out; it is
+                # work. Turn it into a discovered event now, and the worker's
+                # normal claim path picks it up. source_id = detail key, so a
+                # second approval of the same proposal reuses that event.
+                event_id, created = discover.enqueue_approved(
+                    conn, json.loads(row["detail"] or "{}"))
+                if event_id is None:
+                    print("这条审批的 detail 没有 key，没能转成任务事件", file=sys.stderr)
+                else:
+                    note = "" if created else "（队列里已有同一条，未重复入队）"
+                    print(f"已转成任务事件 #{event_id}{note}")
+            else:
+                print("worker 下一轮会执行它（若 worker 没在跑，启动 `python src/worker.py --repo cmyyy/wick`）")
         return 0
     finally:
         conn.close()
@@ -985,6 +999,35 @@ def _selftest() -> int:
         rc, out = run(cmd_approve, id=aid + 99)
         assert rc == 1, out
 
+        # #114: approving a "发现可做" proposal queues one discovered event and
+        # that event is the work order. A second approval of the same proposal
+        # (same detail key) must reuse it -- the dedupe is db.enqueue's
+        # dedupe_key, not a counter in the caller.
+        dconn = db.connect(path)
+        proposal = {
+            "signal": "ci-failure", "key": "ci-failure:cmyyy/wick:11",
+            "title": "checks #3 失败", "why": "main 上的 CI 跑挂了",
+            "repo": "cmyyy/wick", "ref": "https://x/11",
+        }
+        did1 = db.request_approval(dconn, None, discover.ACTION, proposal)
+        did2 = db.request_approval(dconn, None, discover.ACTION, dict(proposal))
+        assert did1 is not None and did2 is not None
+        dconn.close()
+        rc, out = run(cmd_approve, id=did1)
+        assert rc == 0 and "已转成任务事件" in out and "未重复入队" not in out, out
+        rc, out = run(cmd_approve, id=did2)
+        assert rc == 0 and "未重复入队" in out, out
+        check = db.connect(path)
+        found = check.execute(
+            "SELECT source_id, payload FROM events WHERE source_type=?",
+            (discover.DISCOVERED_SOURCE,)).fetchall()
+        assert len(found) == 1 and found[0]["source_id"] == proposal["key"], \
+            [dict(r) for r in found]
+        body = json.loads(found[0]["payload"])
+        assert body["title"] == proposal["title"] and body["repo"] == proposal["repo"], body
+        assert "number" in body and "author" in body, body
+        check.close()
+
         # Omitting --db (args.db is None) must fall back to db.DEFAULT_DB.
         # db.connect(None) would override the default and crash on Path(None).
         original_default = db.DEFAULT_DB
@@ -1128,7 +1171,7 @@ def _selftest() -> int:
     else:
         os.environ["WICK_DAILY_BUDGET"] = original_daily
     print("cli.py selftest OK: 状态计数 / worker 心跳 alive 与 STALE 显示 / 待批准列表 / "
-          "批准一次且只一次 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
+          "批准一次且只一次 / 批准发现可做转事件且同 key 不重复 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
           "cancel 删 pending、拒绝 running 除非 --force、--force 先标 failed 再杀进程树且不 requeue / "
           "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / "
           "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜")

@@ -371,6 +371,26 @@
 
   // ---- 待批准 ---------------------------------------------------------
 
+  // 「发现可做」的 signal 只有四种，翻成一句人话；why 是提议自己的理由，原样显示。
+  var SIGNAL_LABEL = {
+    "ci-failure": "CI 红了",
+    "issue": "没人认领的 issue",
+    "dep": "依赖过期",
+    "todo": "代码里的 TODO"
+  };
+
+  function approvalSignal(d) {
+    if (!d || !d.signal) return "";
+    return SIGNAL_LABEL[d.signal] || String(d.signal);
+  }
+
+  function approvalWhy(a) {
+    if (!a || a.action !== "发现可做") return "";
+    var d = a.detail || {};
+    var why = d.why ? String(d.why) : "";
+    return [approvalSignal(d), why].filter(Boolean).join(" · ");
+  }
+
   function approvalTitle(a) {
     var d = a.detail || {};
     if (d.title) return String(d.title);
@@ -410,6 +430,8 @@
       var detail = el("div", approvalTitle(a), "action-body");
       detail.title = short(JSON.stringify(a.detail || {}), 800);
       item.appendChild(detail);
+      var why = approvalWhy(a);
+      if (why) item.appendChild(el("div", why, "item-meta"));
       var meta = approvalMeta(a);
       if (meta) item.appendChild(el("div", meta, "item-meta"));
       var foot = el("div", null, "action-foot");
