@@ -40,7 +40,7 @@ import subprocess
 import sys
 import urllib.request
 from dataclasses import dataclass, FrozenInstanceError
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -144,17 +144,42 @@ def _gh_json(args: list[str], timeout: int = 30):
     return json.loads(proc.stdout or "null")
 
 
-def signals_ci(repo: str, api=None) -> list[dict]:
-    """The most recent failing CI runs. Key: `ci-failure:<repo>:<run id>`."""
+def signals_ci(repo: str, api=None, now=None) -> list[dict]:
+    """Failing CI runs on the default branch, younger than seven days.
+
+    A feature branch going red is normal work in progress; only a failure that
+    lands on the default branch is a real problem. Older failures are history --
+    either a later success replaced them or the branch is gone -- and must not
+    hold one of the three proposal slots forever. Key:
+    `ci-failure:<repo>:<run id>`.
+    """
     if api is None:
         api = lambda path: _gh_json(["api", path])  # noqa: E731
-    data = api(f"repos/{repo}/actions/runs?status=failure") or {}
+    meta = api(f"repos/{repo}") or {}
+    branch = meta.get("default_branch")
+    if not branch:
+        raise RuntimeError(f"读不到 {repo} 的默认分支")
+    data = api(f"repos/{repo}/actions/runs?status=failure&branch={branch}&per_page=5") or {}
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=7)
     out: list[dict] = []
     # Newest first is the API's own order; five is enough for a cap of three.
-    for run in (data.get("workflow_runs") or [])[:5]:
+    for run in data.get("workflow_runs") or []:
+        created = run.get("created_at")
+        if not created:
+            continue
+        try:
+            created_at = datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        if created_at <= cutoff:
+            continue
         run_id = run.get("id")
         if run_id is None:
             continue
+        if len(out) >= 5:
+            break
         name = run.get("name") or run.get("display_title") or "CI"
         number = run.get("run_number")
         out.append({
@@ -549,21 +574,45 @@ def _selftest() -> int:
     # 9. Each signal source, against fixed data. No gh, no PyPI, no filesystem
     # scan of this checkout.
     calls: list[str] = []
+    fixed_now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    # main 红 3 天前 / main 红 10 天前 / feature 分支红 1 天前。
+    fake_runs = [
+        {"id": 11, "name": "checks", "run_number": 3, "head_branch": "main",
+         "html_url": "https://x/11", "created_at": "2026-12-04T12:00:00Z"},
+        {"id": 12, "name": "checks", "run_number": 2, "head_branch": "main",
+         "html_url": "https://x/12", "created_at": "2026-11-27T12:00:00Z"},
+        {"id": 13, "name": "lint", "run_number": 1, "head_branch": "feature/x",
+         "html_url": "https://x/13", "created_at": "2026-12-06T12:00:00Z"},
+    ]
 
     def fake_api(path):
         calls.append(path)
-        return {"workflow_runs": [
-            {"id": 11, "name": "checks", "run_number": 3, "head_branch": "main",
-             "html_url": "https://x/11"},
-            {"id": 12, "name": "lint", "run_number": 1, "head_branch": "dev",
-             "html_url": "https://x/12"},
-        ]}
+        if path == "repos/cmyyy/wick":  # default branch comes from the API
+            return {"default_branch": "main"}
+        # The real API filters by branch; mirror that here so dropping the
+        # `branch=` argument lets the feature-branch run survive.
+        assert path == ("repos/cmyyy/wick/actions/runs"
+                        "?status=failure&branch=main&per_page=5"), path
+        return {"workflow_runs": [r for r in fake_runs if r["head_branch"] == "main"]}
 
-    ci = signals_ci("cmyyy/wick", api=fake_api)
-    assert calls == ["repos/cmyyy/wick/actions/runs?status=failure"], calls
-    assert [s["key"] for s in ci] == ["ci-failure:cmyyy/wick:11",
-                                      "ci-failure:cmyyy/wick:12"], ci
+    ci = signals_ci("cmyyy/wick", api=fake_api, now=fixed_now)
+    assert calls == ["repos/cmyyy/wick",
+                     "repos/cmyyy/wick/actions/runs?status=failure&branch=main&per_page=5"], calls
+    # Only the recent default-branch failure: the 10-day-old one is history and
+    # the feature-branch one is work in progress.
+    assert [s["key"] for s in ci] == ["ci-failure:cmyyy/wick:11"], ci
     assert ci[0]["repo"] == "cmyyy/wick" and "checks" in ci[0]["title"], ci[0]
+
+    # The default branch is read, never assumed: answering `trunk` must make the
+    # runs query ask for `trunk`.
+    def trunk_api(path):
+        if path == "repos/cmyyy/wick":
+            return {"default_branch": "trunk"}
+        assert path == ("repos/cmyyy/wick/actions/runs"
+                        "?status=failure&branch=trunk&per_page=5"), path
+        return {"workflow_runs": []}
+
+    assert signals_ci("cmyyy/wick", api=trunk_api, now=fixed_now) == []
 
     issues_raw = signals_issues("cmyyy/wick", gh_list=lambda: [
         {"number": 7, "title": "坏掉的 X", "author": {"login": "alice"}},
