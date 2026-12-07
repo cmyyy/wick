@@ -349,7 +349,7 @@ SELECT
 ```
 wick/
 ├── README.md          项目门面（本文件）
-├── DECISIONS.md       19 条关键决策 + 理由（防止后面改主意）
+├── DECISIONS.md       20 条关键决策 + 理由（防止后面改主意）
 ├── ROADMAP.md         10 个工作日排期
 ├── src/
 │   ├── db.py          四张表 schema（events/deliveries/approvals/meta）+ 去重 + due_at 定时
@@ -438,4 +438,4 @@ agent 自己也能排：fix / analyze 两个模板的输出槽 `下次跟进：<
 
 ## 状态
 
-MVP 已接上自举：这个仓库的开发走自己的 `events` 表。可靠性验收（崩溃恢复 / 重复处理率 / 投递）见 `eval/report.md`，判定方式和样本门槛见上面「验收标准」。排期和里程碑见 [ROADMAP.md](./ROADMAP.md)。
+MVP 已进入自举：从 2026-12-02 起，这个仓库的开发流程走 wick 自己的 `events` / `deliveries`（见上文「边界」与 [#28](https://github.com/cmyyy/wick/issues/28)）。可靠性验收（崩溃恢复 / 重复处理率 / 投递）见 `eval/report.md`，判定方式和样本门槛见上面「验收标准」。排期与各阶段状态见 [ROADMAP.md](./ROADMAP.md)；仍开着的收尾项是 #7（文档与三分钟 demo）。

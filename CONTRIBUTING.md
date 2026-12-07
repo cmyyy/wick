@@ -117,6 +117,14 @@ D8 的 ticket 里写「假死回收次数读 `meta['stats:stale_requeued']`（#1
 
 实现者有对称的义务：**开工前把 ticket 里每条可验证断言各跑一条**；不成立的停下回问，不要替它实现数据源。
 
+### selftest 只许碰进程内的东西和临时目录
+
+selftest 有外部副作用时，副作用本身的失败常被当成「一次投递 / 一次请求失败」吞掉，测试照样绿；只有维护者本机配了真实出口才会看见。
+
+两条都是从事故里补的：一条是真睡了一个本该死等的心跳周期，把自检超时撑爆；一条是替身 handler 造的 `[test] ...` 经 `outbox.drain` 真的发到了飞书（本机设了 `FEISHU_HOME_CHANNEL` 时）。后者现在在 `worker.py` 的 `_selftest()` 入口把 `WICK_SEND_CMD` 换成空操作命令、并临时摘掉平台目标，`finally` 精确还原。
+
+规矩：**替身设在入口，不要逐个调用点打补丁。** 八处造投递的代码各自加隔离，第九处就会忘；入口一处覆盖全部，新增用例自动安全。变异验证：去掉入口的替身，同一个用例必须变红。
+
 ## 分支命名
 
 **人写的分支**：
@@ -141,7 +149,7 @@ wick/issue-<n>-run-<event_id>[-attempt-<k>]
 
 这是它的 worktree 隔离键，承载 `issue + event + attempt` 三段信息，硬套 `<type>/<issue>-<slug>` 会丢掉 attempt 或长得离谱，所以不套。人 review 的是 PR，不是这个分支名。
 
-wick 产出的 **commit 前缀**确实跟类型走（`src/actions.py` 的 `_commit_prefix()`：按 issue 的 `labels` 映射 `docs`/`chore`/`refactor`/`feat`/`fix`），**PR body 固定两节**（改了什么 / 怎么验证的），`## 审了什么` 只在 approval detail 里有 review 结果时才出现（`src/actions.py` 的 `_pr_body()`：没有 review 就整节不输出，不是留个空占位符）。工具的产出必须符合本文档，否则规则只约束人等于没有规则。
+wick 产出的 **commit 前缀**确实跟类型走（`src/actions.py` 的 `_commit_prefix()`：按 issue 的 `labels` 映射 `docs`/`chore`/`refactor`/`feat`/`fix`），**PR body 固定两节**（为什么改 / 怎么验证的：diff 已经说明改了什么，body 只回答 diff 回答不了的「为什么」），`## 审了什么` 只在 approval detail 里有 review 结果时才出现（`src/actions.py` 的 `_pr_body()`：没有 review 就整节不输出，不是留个空占位符）。工具的产出必须符合本文档，否则规则只约束人等于没有规则。
 
 ## Commit 格式
 

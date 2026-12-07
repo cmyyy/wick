@@ -159,36 +159,42 @@ worker 会同时选中同一行；`UPDATE ... WHERE id = (SELECT ... LIMIT 1) ..
 
 ### 2.1 `serve()` 主循环
 
-入口在 `src/worker.py:784-847`。启动时先 `requeue_stale` 一次
-（`src/worker.py:796-798`），然后每一轮按固定顺序做五件事：
+入口在 `src/worker.py:787-880`。启动时先 `requeue_stale` 一次
+（`src/worker.py:799-801`），然后每一轮按固定顺序做这几件事：
 
-1. **写心跳**：`write_heartbeat(conn)`（`src/worker.py:819`，函数在
-   `src/worker.py:240-247`）。只证明「进程还在转」，不证明「事件在动」。
-2. **检查 phase 是否超时**：`warn_if_stalled(conn)`（`src/worker.py:826`）。只记日志，
-   不杀任何东西（`src/worker.py:330-356`）。
-3. **轮询事件源**：到了 `github_interval` 就 `poll_github`（`src/worker.py:830-835`），
+1. **写心跳**：`write_heartbeat(conn)`（`src/worker.py:839`，函数在
+   `src/worker.py:241-248`）。只证明「进程还在转」，不证明「事件在动」。这一拍
+   只覆盖「两轮之间」：`run_once` 在 handler 结束前不返回，长跑期间的补拍由第 6
+   项的 `_tick` 负责（见 7.2）。
+2. **检查 phase 是否超时**：`warn_if_stalled(conn)`（`src/worker.py:846-849`）。只记日志，
+   不杀任何东西（`src/worker.py:331-357`）。
+3. **轮询事件源**：到了 `github_interval` 就 `poll_github`（`src/worker.py:851-856`），
    网络失败只记日志，不终止消费。
-4. **执行已批准动作**：`process_approvals(conn)`（`src/worker.py:837`）。有动作执行过
+4. **发现扫描**：`discover.run_scan(conn, repo)`（`src/worker.py:862-868`），失败只记日志，
+   不影响消费。
+5. **执行已批准动作**：`process_approvals(conn)`（`src/worker.py:870-871`）。有动作执行过
    就 `continue`，让下一轮马上继续；这条路径单独于事件消费。
-5. **消费队列**：`run_once(conn, on_tick=_deliver)`（`src/worker.py:839`），然后
-   `_deliver()` 再 drain 一次 outbox（`src/worker.py:840`）。空闲（`n == 0`）时先
-   `requeue_stale`，没有可回收的才 `sleep(interval)`（`src/worker.py:841-846`）。
+6. **消费队列**：`run_once(conn, on_tick=_tick)`（`src/worker.py:872`），然后
+   `_deliver()` 再 drain 一次 outbox（`src/worker.py:873`）。空闲（`n == 0`）时先
+   `requeue_stale`，没有可回收的才 `sleep(interval)`（`src/worker.py:874-879`）。
 
-`run_once`（`src/worker.py:712-773`）是 `--once` 和常驻循环共用的核心。它每一小圈做：
+`run_once`（`src/worker.py:715-776`）是 `--once` 和常驻循环共用的核心。它每一小圈做：
 
 ```
-_collect(已完成的 handler)        # src/worker.py:751
-_watchdog(超预算的 handler)       # src/worker.py:753
-on_tick()                         # src/worker.py:754-755，drain outbox
-if 有在飞: requeue_stale; 等 0.5s  # src/worker.py:756-760
-读 budget_state; 超预算就停止新领取  # src/worker.py:761-766
-还有槽位就 claim_next; 起 handler   # src/worker.py:767-773
+_collect(已完成的 handler)        # src/worker.py:754
+_watchdog(超预算的 handler)       # src/worker.py:756
+on_tick()                         # src/worker.py:757-758，drain outbox + 补心跳
+if 有在飞: requeue_stale; 等 0.5s  # src/worker.py:759-763
+读 budget_state; 超预算就停止新领取  # src/worker.py:764-769
+还有槽位就 claim_next; 起 handler   # src/worker.py:770-776
 ```
 
-`on_tick` 每一圈都触发，不是只在有 handler 结束时触发（`src/worker.py:725-733`）。
+`on_tick` 每一圈都触发，不是只在有 handler 结束时触发（`src/worker.py:728-736`）。
 原因是：卡住的 handler 永远不会「结束」，若把 drain 挂在「有结果」上，outbox 会陪它
 一起卡住——这正是队头阻塞换了一层。`HANDLER_SETTLE = 0.5`
-（`src/worker.py:55`）限制这一圈最多等多久。
+（`src/worker.py:56`）限制这一圈最多等多久。常驻循环挂上去的不只是 drain：
+`_tick`（`src/worker.py:824-831`）顺手补心跳，理由和 outbox 一样——长跑期间
+`serve()` 的循环体根本转不到，见 7.2。
 
 ### 2.2 `MAX_HANDLERS`：三个槽位，不是线程池
 
@@ -584,7 +590,7 @@ run_checks 全绿 ──► 可以写 waiting 审批（有改动时）──► 
 
 | 问题 | 信号 | 谁写 / 存在哪 | 谁读 / 阈值 | 超时/异常意味着什么 |
 |---|---|---|---|---|
-| **进程活着吗** | `worker:heartbeat` | `write_heartbeat()`，每个常驻循环写一次，`meta` 表；值是 `worker_id\|mode\|时间`（`src/worker.py:240-247`、`src/worker.py:66`） | `cli.py status` 的 `_worker_line`（`src/cli.py:108-125`）；`HEARTBEAT_STALE = 60`s（`src/worker.py:70`） | 超过 60s 没更新显示 `STALE`，措辞是「可能已死」——没有进程检查，挂起的机器和被杀进程看起来一样 |
+| **进程活着吗** | `worker:heartbeat` | `write_heartbeat()`，常驻循环每轮开头写一次，长跑期间由 `_tick` 补拍（`HEARTBEAT_INTERVAL / 2` = 15s 一拍），`meta` 表；值是 `worker_id\|mode\|时间`（`src/worker.py:241-248`、`src/worker.py:67`、`src/worker.py:824-831`） | `cli.py status` 的 `_worker_line`（`src/cli.py:108-125`）；`HEARTBEAT_STALE = 60`s（`src/worker.py:71`） | 超过 60s 没更新显示 `STALE`，措辞是「可能已死」——没有进程检查，挂起的机器和被杀进程看起来一样 |
 | **它在动吗** | `worker:phase` | `set_phase()`；fix 路径按 claim/prompt/checks/approval/done 依次写（跳过的阶段不写），analyze 路径只有 claim/prompt/done；`meta` 表（`src/worker.py:274-287`、`src/worker.py:78`、`src/db.py:131`） | `cli.py` 的 `_phase_line`（`src/cli.py:128-151`）；`warn_if_stalled`（`src/worker.py:330-356`）；阈值 `PHASE_TIMEOUT`（`src/worker.py:86`），prompt 取 `FIX_TIMEOUT/2`（`src/worker.py:359-369`） | 只记一条 warning，**不杀、不降级**；代码注释记录过 22 分钟仍在编辑的真实 run，半自动判死会误杀 |
 | **今天还能不能干** | `budget_state()` | 不新增键，按需从 `events.cost_usd` 汇总（只算 done/failed 行）；`db.spend_since` + `db.day_cutoff`（`src/worker.py:205-219`、`src/db.py:348-375`） | `run_once` 在 `claim_next` 前读（`src/worker.py:761-768`）；默认上限 2 USD（`src/worker.py:93`），可用 `WICK_DAILY_BUDGET` 改 | 只停止**新领取**；已开始的 run 继续跑完并记账，所以当天总额可能超过上限；本地零点自动恢复 |
 
@@ -595,10 +601,12 @@ run_checks 全绿 ──► 可以写 waiting 审批（有改动时）──► 
 （`meta` vs `events`），失败后果也不同：前者只是显示 stale，后者会让事件被另一个
 worker 接手。
 
-一个实现细节：`write_heartbeat()` 只在 `serve()` 外层每轮开头调用（`src/worker.py:819`），
-而 `run_once()` 在还有 handler 时不会返回（`src/worker.py:750-773`）。所以一个跑超过
-60s 的 handler 会让 `worker:heartbeat` 显示 STALE，尽管进程还在；这时 `worker:phase`
-和 `events.heartbeat_at`（租约）才是它在动的证据。
+一个实现细节：`write_heartbeat()` 在 `serve()` 外层每轮开头调用（`src/worker.py:839`），
+而 `run_once()` 在还有 handler 时不会返回（`src/worker.py:753-776`）。所以长跑期间的
+补拍不能靠外层循环：`_tick` 挂在 `on_tick` 上（`src/worker.py:824-831`、`src/worker.py:872`），
+按 `HEARTBEAT_INTERVAL / 2`（15s）节流，所以 handler 跑多久都不影响心跳的新鲜度——年龄
+停在 `0..15s` 内，远小于 `HEARTBEAT_STALE`。`worker:phase` 的 `since` 不跟着更新，它的
+年龄照常增长——「进程活着」和「事件在动」因此是两个能分开读的信号（#83）。
 
 ---
 
