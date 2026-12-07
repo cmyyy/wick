@@ -10,6 +10,11 @@ Design notes:
   redundant fetch, which dedupe absorbs.
 - The issues endpoint also returns pull requests. They must be filtered by the
   `pull_request` key or they get processed as issues.
+- `state=all` is deliberate: a closed issue that was opened after the watermark
+  still needs a decision (duplicates get merged and closed). Closing an issue
+  bumps `updated_at`, though, so the 7-day first-run lookback drags in every
+  issue closed in that window. The poll loop drops them and counts them in
+  `skipped_closed` so a mass re-dispatch cannot happen silently.
 """
 from __future__ import annotations
 
@@ -141,11 +146,15 @@ def poll(conn, repo: str, fetch=None, token: str | None = None,
         fetch = lambda **kw: fetch_issues(token=token, **kw)  # noqa: E731
 
     raw = fetch(repo=repo, since=since)
-    stats = {"fetched": len(raw), "skipped_pr": 0, "created": 0, "duplicate": 0}
+    stats = {"fetched": len(raw), "skipped_pr": 0, "skipped_closed": 0,
+             "created": 0, "duplicate": 0}
 
     for issue in raw:
         if "pull_request" in issue:  # a PR is not an issue event
             stats["skipped_pr"] += 1
+            continue
+        if issue.get("state") != "open":  # a closed issue is history, not work
+            stats["skipped_closed"] += 1
             continue
         _eid, created = db.enqueue(
             conn, "github_issue", f"{repo}#{issue['number']}", summarize(issue, repo)
@@ -161,7 +170,8 @@ def poll(conn, repo: str, fetch=None, token: str | None = None,
 # ---------------------------------------------------------------- selftest
 
 def _selftest() -> int:
-    """Self-check: PR filtering, dedupe, watermark advance, body truncation. No network."""
+    """Self-check: PR filtering, closed filtering, dedupe, watermark advance,
+    body truncation. No network."""
     conn = db.connect(":memory:")
     repo = "cmyyy/wick"
 
@@ -174,11 +184,14 @@ def _selftest() -> int:
              "pull_request": {"url": "x"}},
             {"number": 3, "title": "长正文", "body": "x" * 5000, "html_url": "u3",
              "state": "open", "labels": [], "user": {"login": "cmyyy"}},
+            {"number": 4, "title": "已经关掉了", "body": "不用做", "html_url": "u4",
+             "state": "closed", "labels": [], "user": {"login": "cmyyy"}},
         ]
 
     s1 = poll(conn, repo, fetch=fake_fetch)
-    assert s1["fetched"] == 3, s1
+    assert s1["fetched"] == 4, s1
     assert s1["skipped_pr"] == 1, s1           # the PR is dropped
+    assert s1["skipped_closed"] == 1, s1       # so is the closed issue
     assert s1["created"] == 2, s1              # only two become events
     assert s1["duplicate"] == 0, s1
 
@@ -189,6 +202,10 @@ def _selftest() -> int:
     long_row = conn.execute("SELECT payload FROM events WHERE source_id=?",
                             (f"{repo}#3",)).fetchone()
     assert "已截断" in json.loads(long_row["payload"])["body"]
+
+    # The closed issue never became an event.
+    assert conn.execute("SELECT COUNT(*) c FROM events WHERE source_id=?",
+                        (f"{repo}#4",)).fetchone()["c"] == 0
 
     # A second poll over the same batch creates nothing new.
     s2 = poll(conn, repo, fetch=fake_fetch)
@@ -207,7 +224,7 @@ def _selftest() -> int:
     assert captured["since"].endswith("Z"), captured
 
     conn.close()
-    print("github.py selftest OK: PR 过滤 / 去重 / 水位推进 / 正文截断")
+    print("github.py selftest OK: PR 过滤 / 关闭过滤 / 去重 / 水位推进 / 正文截断")
     return 0
 
 
