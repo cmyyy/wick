@@ -21,7 +21,7 @@ wick 是一个常驻进程加一个 SQLite 库。四张表（`events`、`deliver
 | `src/agent.py` | 一次 run：拼 prompt、起 `hermes -z`、跑自检、写审批行 | 不提交、不 push、不开 PR |
 | `src/sandbox.py` | 每条 attempt 的独立 worktree 与 diff | 不判断改动好坏 |
 | `src/actions.py` | 批准之后的不可逆动作：commit / push / `gh pr create` | 不判断该不该做，调用者负责闸门 |
-| `src/outbox.py` | 把 `deliveries` 行真正发出去：节流、退避、终态 | 不生产内容 |
+| `src/outbox.py` | 把 `deliveries` 行真正发出去：原子占位、退避、终态 | 不生产内容 |
 | `src/cli.py` | 人这一侧：status / approvals / approve / reject / retry / enqueue | 不替 worker 干活 |
 | `src/discover.py` | 扫四类信号（CI / issue / dep / TODO）、排序去重、把提议写进 `approvals` | 不执行动作；免批作者的 issue 例外，直接 `enqueue` 成 `discovered` 事件 |
 | `src/sources/github.py` | 轮询 GitHub issue，转成事件 | 不处理事件 |
@@ -29,6 +29,33 @@ wick 是一个常驻进程加一个 SQLite 库。四张表（`events`、`deliver
 
 一句话：**`db.py` 定义状态，`worker.py` 推进状态，`agent.py` 产生结果，`actions.py`
 执行不可逆动作，`outbox.py` 把结果送出去。**
+
+### 0.1 五个原语 → 代码
+
+README 里的「五个原语」在这份文档里的落点：
+
+| 原语 | 代码入口 | 落盘 | 本文 |
+|---|---|---|---|
+| **事件收件箱** | `db.enqueue` / `db.claim_next` / `worker.run_once` | `events` 表 | §1、§2 |
+| **定时器** | `events.due_at` + `db.claim_next`；`cli.cmd_schedule` / `agent._queue_followup` | `events.due_at` | §1.1、§1.2、§8.1 |
+| **记忆** | `progress.load` / `progress.append`（`WICK_PROGRESS_DIR`） | `~/.wick/progress/index.md` + `<task>.md` | §8.2 |
+| **权限** | `db.request_approval` / `worker.process_approvals` / `actions.execute_approval` | `approvals` 表 | §4 |
+| **投递队列** | `db.add_delivery` / `outbox.drain` | `deliveries` 表 | §5 |
+
+```
+GitHub / 手动 / 定时器
+          │ db.enqueue
+          ▼
+   events（事件收件箱） ──claim_next──▶ worker ──▶ sandbox + agent（一次 run）
+          ▲                              │
+   progress（记忆） ◀────────────────────┤
+                                         ├──▶ approvals（权限）──人批准──▶ actions → PR
+                                         └──▶ deliveries（投递）──▶ outbox → 飞书 / 面板
+```
+
+`src/sandbox.py` 和 `src/worker.py` 不是第六、第七个原语：sandbox 是「一次 run 在哪个
+目录里改」，worker 是把前四个原语串起来的循环。`src/server.py` + `src/panel.html` 是
+权限原语的人机界面，不是独立状态机。
 
 ---
 
@@ -133,41 +160,47 @@ worker 会同时选中同一行；`UPDATE ... WHERE id = (SELECT ... LIMIT 1) ..
 
 ### 2.1 `serve()` 主循环
 
-入口在 `src/worker.py:784-847`。启动时先 `requeue_stale` 一次
-（`src/worker.py:796-798`），然后每一轮按固定顺序做五件事：
+入口在 `src/worker.py:787-880`。启动时先 `requeue_stale` 一次
+（`src/worker.py:799-801`），然后每一轮按固定顺序做这几件事：
 
-1. **写心跳**：`write_heartbeat(conn)`（`src/worker.py:819`，函数在
-   `src/worker.py:240-247`）。只证明「进程还在转」，不证明「事件在动」。
-2. **检查 phase 是否超时**：`warn_if_stalled(conn)`（`src/worker.py:826`）。只记日志，
-   不杀任何东西（`src/worker.py:330-356`）。
-3. **轮询事件源**：到了 `github_interval` 就 `poll_github`（`src/worker.py:830-835`），
+1. **写心跳**：`write_heartbeat(conn)`（`src/worker.py:839`，函数在
+   `src/worker.py:241-248`）。只证明「进程还在转」，不证明「事件在动」。这一拍
+   只覆盖「两轮之间」：`run_once` 在 handler 结束前不返回，长跑期间的补拍由第 6
+   项的 `_tick` 负责（见 7.2）。
+2. **检查 phase 是否超时**：`warn_if_stalled(conn)`（`src/worker.py:846-849`）。只记日志，
+   不杀任何东西（`src/worker.py:331-357`）。
+3. **轮询事件源**：到了 `github_interval` 就 `poll_github`（`src/worker.py:851-856`），
    网络失败只记日志，不终止消费。
-4. **执行已批准动作**：`process_approvals(conn)`（`src/worker.py:837`）。有动作执行过
+4. **发现扫描**：`discover.run_scan(conn, repo)`（`src/worker.py:862-868`），失败只记日志，
+   不影响消费。
+5. **执行已批准动作**：`process_approvals(conn)`（`src/worker.py:870-871`）。有动作执行过
    就 `continue`，让下一轮马上继续；这条路径单独于事件消费。
-5. **消费队列**：`run_once(conn, on_tick=_deliver)`（`src/worker.py:839`），然后
-   `_deliver()` 再 drain 一次 outbox（`src/worker.py:840`）。空闲（`n == 0`）时先
-   `requeue_stale`，没有可回收的才 `sleep(interval)`（`src/worker.py:841-846`）。
+6. **消费队列**：`run_once(conn, on_tick=_tick)`（`src/worker.py:872`），然后
+   `_deliver()` 再 drain 一次 outbox（`src/worker.py:873`）。空闲（`n == 0`）时先
+   `requeue_stale`，没有可回收的才 `sleep(interval)`（`src/worker.py:874-879`）。
 
-`run_once`（`src/worker.py:712-773`）是 `--once` 和常驻循环共用的核心。它每一小圈做：
+`run_once`（`src/worker.py:715-776`）是 `--once` 和常驻循环共用的核心。它每一小圈做：
 
 ```
-_collect(已完成的 handler)        # src/worker.py:751
-_watchdog(超预算的 handler)       # src/worker.py:753
-on_tick()                         # src/worker.py:754-755，drain outbox
-if 有在飞: requeue_stale; 等 0.5s  # src/worker.py:756-760
-读 budget_state; 超预算就停止新领取  # src/worker.py:761-766
-还有槽位就 claim_next; 起 handler   # src/worker.py:767-773
+_collect(已完成的 handler)        # src/worker.py:754
+_watchdog(超预算的 handler)       # src/worker.py:756
+on_tick()                         # src/worker.py:757-758，drain outbox + 补心跳
+if 有在飞: requeue_stale; 等 0.5s  # src/worker.py:759-763
+读 budget_state; 超预算就停止新领取  # src/worker.py:764-769
+还有槽位就 claim_next; 起 handler   # src/worker.py:770-776
 ```
 
-`on_tick` 每一圈都触发，不是只在有 handler 结束时触发（`src/worker.py:725-733`）。
+`on_tick` 每一圈都触发，不是只在有 handler 结束时触发（`src/worker.py:728-736`）。
 原因是：卡住的 handler 永远不会「结束」，若把 drain 挂在「有结果」上，outbox 会陪它
 一起卡住——这正是队头阻塞换了一层。`HANDLER_SETTLE = 0.5`
-（`src/worker.py:55`）限制这一圈最多等多久。
+（`src/worker.py:56`）限制这一圈最多等多久。常驻循环挂上去的不只是 drain：
+`_tick`（`src/worker.py:824-831`）顺手补心跳，理由和 outbox 一样——长跑期间
+`serve()` 的循环体根本转不到，见 7.2。
 
 ### 2.2 `MAX_HANDLERS`：三个槽位，不是线程池
 
 `MAX_HANDLERS = 3`（`src/worker.py:53`）。一个槽位的成本是「一个 worktree + 一个
-hermes 子进程 + 最多 12 项自检」，所以上限是资源闸门，不是吞吐旋钮。队列再长，
+hermes 子进程 + 最多 13 项自检」，所以上限是资源闸门，不是吞吐旋钮。队列再长，
 worker 同时跟踪（`inflight`）的 attempt 也不会超过三个（`src/worker.py:767-768`）；
 被看门狗放弃的僵尸线程不占槽位，但仍会短暂存在，见 2.4。
 
@@ -193,7 +226,7 @@ agent.FIX_TIMEOUT + len(agent.CHECKS) * agent.CHECK_TIMEOUT + WATCHDOG_SLACK
 = 5160s（约 86 分钟）
 ```
 
-`FIX_TIMEOUT` / `CHECK_TIMEOUT` 在 `src/agent.py:39-40`，`CHECKS` 的 12 项在
+`FIX_TIMEOUT` / `CHECK_TIMEOUT` 在 `src/agent.py:39-40`，`CHECKS` 的 13 项在
 `src/agent.py:46-59`。数字从 agent 的常量推导而不是抄一份，所以改超时会同步改预算
 （`src/worker.py:520-521`）。超过这个时间还在跑，不可能用「它只是慢」解释。
 
@@ -346,7 +379,7 @@ diff 逻辑算出两个答案。这份 patch 会进 progress 记录，也会成�
 ### 4.5 为什么「自检绿」不等于「直接开 PR」
 
 `run_checks` 全绿（`src/agent.py:283-324`，`all_ok` 在
-`src/agent.py:322-324`）只说明「这次改动没把现有 12 项自检弄红」。它**不**说明：
+`src/agent.py:322-324`）只说明「这次改动没把现有 13 项自检弄红」。它**不**说明：
 
 - 改动方向对不对（自检只测已有行为，不测需求）；
 - 这个分支该不该进 main（那是人的判断）；
@@ -482,7 +515,7 @@ flowchart TD
 ```
 
 目标是别的 checkout 时，`run_checks` 返回 `skipped`、`all_ok` 仍为真（`src/agent.py:294-297`），
-所以走「是」分支；但审批 detail 会写「未跑」而不是 12/12（`src/agent.py:327-337`）。
+所以走「是」分支；但审批 detail 会写「未跑」而不是 13/13（`src/agent.py:327-337`）。
 `run_prompt` 自己抛错时，`_handle_issue_fix` 会记 `run_error`、仍跑 checks/diff 落 progress，
 然后 `raise`（`src/agent.py:587-627`）；`_collect` 对非超时的 `run_error` 标 failed 并投递
 失败报告，超时则交给 `_settle_timeout`（第一次重排，第二次 failed；`src/worker.py:650-658`）。
@@ -546,8 +579,8 @@ run_checks 全绿 ──► 可以写 waiting 审批（有改动时）──► 
 4. **即使批准了，执行前还要过 `_refusal_reason`**（`src/worker.py:398-425`），防止
    旧 attempt 的审批在新 attempt 上执行。
 
-所以「12/12」只说明第 1 步通过。把第 1 步直接接到 `actions`，等于让人工批准这一步
-消失；这不是效率优化，是拆掉闸门。另一个容易忽略的点：12 项自检是**本仓库**的清单
+所以「13/13」只说明第 1 步通过。把第 1 步直接接到 `actions`，等于让人工批准这一步
+消失；这不是效率优化，是拆掉闸门。另一个容易忽略的点：13 项自检是**本仓库**的清单
 （`src/agent.py:46-59`）；如果 run 的目标是别的 checkout，`run_checks` 会返回
 `skipped` 并在审批 detail 里写「未跑」，而不是假装 0/0 通过
 （`src/agent.py:294-297`、`src/agent.py:327-337`）。
@@ -558,7 +591,7 @@ run_checks 全绿 ──► 可以写 waiting 审批（有改动时）──► 
 
 | 问题 | 信号 | 谁写 / 存在哪 | 谁读 / 阈值 | 超时/异常意味着什么 |
 |---|---|---|---|---|
-| **进程活着吗** | `worker:heartbeat` | `write_heartbeat()`，每个常驻循环写一次，`meta` 表；值是 `worker_id\|mode\|时间`（`src/worker.py:240-247`、`src/worker.py:66`） | `cli.py status` 的 `_worker_line`（`src/cli.py:108-125`）；`HEARTBEAT_STALE = 60`s（`src/worker.py:70`） | 超过 60s 没更新显示 `STALE`，措辞是「可能已死」——没有进程检查，挂起的机器和被杀进程看起来一样 |
+| **进程活着吗** | `worker:heartbeat` | `write_heartbeat()`，常驻循环每轮开头写一次，长跑期间由 `_tick` 补拍（`HEARTBEAT_INTERVAL / 2` = 15s 一拍），`meta` 表；值是 `worker_id\|mode\|时间`（`src/worker.py:241-248`、`src/worker.py:67`、`src/worker.py:824-831`） | `cli.py status` 的 `_worker_line`（`src/cli.py:108-125`）；`HEARTBEAT_STALE = 60`s（`src/worker.py:71`） | 超过 60s 没更新显示 `STALE`，措辞是「可能已死」——没有进程检查，挂起的机器和被杀进程看起来一样 |
 | **它在动吗** | `worker:phase` | `set_phase()`；fix 路径按 claim/prompt/checks/approval/done 依次写（跳过的阶段不写），analyze 路径只有 claim/prompt/done；`meta` 表（`src/worker.py:274-287`、`src/worker.py:78`、`src/db.py:131`） | `cli.py` 的 `_phase_line`（`src/cli.py:128-151`）；`warn_if_stalled`（`src/worker.py:330-356`）；阈值 `PHASE_TIMEOUT`（`src/worker.py:86`），prompt 取 `FIX_TIMEOUT/2`（`src/worker.py:359-369`） | 只记一条 warning，**不杀、不降级**；代码注释记录过 22 分钟仍在编辑的真实 run，半自动判死会误杀 |
 | **今天还能不能干** | `budget_state()` | 不新增键，按需从 `events.cost_usd` 汇总（只算 done/failed 行）；`db.spend_since` + `db.day_cutoff`（`src/worker.py:205-219`、`src/db.py:348-375`） | `run_once` 在 `claim_next` 前读（`src/worker.py:761-768`）；默认上限 2 USD（`src/worker.py:93`），可用 `WICK_DAILY_BUDGET` 改 | 只停止**新领取**；已开始的 run 继续跑完并记账，所以当天总额可能超过上限；本地零点自动恢复 |
 
@@ -569,10 +602,50 @@ run_checks 全绿 ──► 可以写 waiting 审批（有改动时）──► 
 （`meta` vs `events`），失败后果也不同：前者只是显示 stale，后者会让事件被另一个
 worker 接手。
 
-一个实现细节：`write_heartbeat()` 只在 `serve()` 外层每轮开头调用（`src/worker.py:819`），
-而 `run_once()` 在还有 handler 时不会返回（`src/worker.py:750-773`）。所以一个跑超过
-60s 的 handler 会让 `worker:heartbeat` 显示 STALE，尽管进程还在；这时 `worker:phase`
-和 `events.heartbeat_at`（租约）才是它在动的证据。
+一个实现细节：`write_heartbeat()` 在 `serve()` 外层每轮开头调用（`src/worker.py:839`），
+而 `run_once()` 在还有 handler 时不会返回（`src/worker.py:753-776`）。所以长跑期间的
+补拍不能靠外层循环：`_tick` 挂在 `on_tick` 上（`src/worker.py:824-831`、`src/worker.py:872`），
+按 `HEARTBEAT_INTERVAL / 2`（15s）节流，所以 handler 跑多久都不影响心跳的新鲜度——年龄
+停在 `0..15s` 内，远小于 `HEARTBEAT_STALE`。`worker:phase` 的 `since` 不跟着更新，它的
+年龄照常增长——「进程活着」和「事件在动」因此是两个能分开读的信号（#83）。
+
+---
+
+## 8. 定时器与记忆：另外两个原语
+
+前五节按运行顺序讲了事件、worker、sandbox、审批、投递。定时器和记忆没有单独的模块，
+它们是 `events` 表和 `progress.py` 上的两小块；这里补上，五原语才算都落到代码。
+
+### 8.1 定时器：`due_at`，不是 cron
+
+- **字段**：`events.due_at`（`src/db.py:82-86`），与 `db.now()` 同一种 UTC、秒精度、
+  `+00:00` 布局；`NULL` = 立即到期（老行全是 NULL，行为不变）。
+- **领取**：`claim_next` 的 WHERE 是
+  `status='pending' AND (due_at IS NULL OR due_at <= ?)`（`src/db.py:272`）。到点前
+  这条事件对 worker 不可见，所以「两小时后回来」就是一条普通事件，不是另一个调度器。
+- **人**：`python src/cli.py schedule <ISO 时间> <做什么>`（`src/cli.py:365-372`），
+  写一条 `source_type='followup'` 的事件；同一时间 + 同一说明靠去重只入一条。
+- **agent**：fix / analyze 模板的输出槽 `下次跟进：<ISO 时间> <做什么>`，run 结束后
+  `agent._queue_followup` 解析并调用 `db.schedule_followup`（`src/agent.py:490-506`）。
+  时间非法或已过期只记 warning，不会让一次成功的 run 失败。
+- **边界**：没有 cron、时区表、优先级。要周期任务，就在每次执行时再排下一次。
+
+### 8.2 记忆：`progress.py` 把上一轮带到下一轮
+
+- **目录**：`WICK_PROGRESS_DIR` 或 `~/.wick/progress`（`src/progress.py:78`），在仓库
+  和 worktree 之外。原因是 worktree 是一次性的，写进去的记忆会随 attempt 一起消失
+  （`DECISIONS.md` #14）。
+- **两个文件**：`index.md` 一行一个在途任务；`<task_id>.md` 是 append-only 的轮次
+  记录（verdict / files / checks / leftover / patch / report）。任务结束后它从索引里
+  消失，文件保留。
+- **注入**：`progress.load(task)` 返回索引和本任务最近 `TASK_BLOCKS = 6` 轮
+  （`src/progress.py:250`、`src/progress.py:67`）；fix 路径在
+  `src/agent.py:615-616` 把它交给 prompt。
+- **落盘**：run 结束时 `progress.append(...)`（`src/progress.py:201`，调用点
+  `src/agent.py:650`）。写带 claim fence：租约换了就拒绝写，旧 attempt 的结论不会
+  覆盖新 attempt 的。
+- **恢复点**：上一轮**已完成**的记录。`kill -9` 丢掉的是那一轮还没 append 的部分，
+  不是整个任务历史。
 
 ---
 

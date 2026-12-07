@@ -64,6 +64,13 @@ VERDICTS_ANALYZE = ("可处理", "需补充信息", "不处理")
 # Injected when the task has no history: the prompt must still render, and the
 # agent should know a first run is a first run.
 NO_PROGRESS = "（没有历史进度：这是这个任务的第一次运行）"
+# "No history" is not the same as "first run": a killed attempt writes nothing
+# (progress.py records on RETURN), so a retry after a kill sees an empty task log
+# too. `attempts` is the only signal that survives that kill (#50).
+NO_PROGRESS_RETRY = (
+    "（没有历史进度：这是本任务的第 {attempt} 次尝试。上一次尝试没有留下记录——它可能中途"
+    "被杀或超时；先自己确认当前状态，不要假设上一轮什么都没做。）"
+)
 # The only irreversible action this version asks permission for.
 _ACTION_LABEL = "提 PR"
 
@@ -81,13 +88,30 @@ def _issue_number(payload: dict):
     return None if number in (None, "", "?") else number
 
 
+def _no_progress(attempts: int) -> str:
+    """The "no history" marker, honest about retries.
+
+    An empty task log cannot distinguish a first run from a retry whose
+    predecessor was killed before it could record anything, so the attempt
+    number decides which sentence the prompt gets (#50).
+    """
+    if attempts and attempts > 1:
+        return NO_PROGRESS_RETRY.format(attempt=attempts)
+    return NO_PROGRESS
+
+
 def _render(template: str, payload: dict,
-            progress: tuple[str, str] = ("", ""), **extra) -> str:
+            progress: tuple[str, str] = ("", ""), attempts: int = 1,
+            **extra) -> str:
     """Fill one template. `progress` is (index_text, task_text) from progress.load.
 
     Two slots, not one: the index describes OTHER in-flight tasks and must not
     be mistaken for this task's history. When task_text is empty the template's
     "first run" marker goes in -- a new task is never told it is a continuation.
+
+    `attempts` comes from the claimed event and is what keeps that marker from
+    lying after a killed attempt: attempt 2 with no notes is a retry, not a
+    first run.
 
     `issue_ref` carries the honest reference: "#12" for an issue, a plain label for
     a hand-queued task that has no number -- never "#?" (#38 F3).
@@ -109,14 +133,15 @@ def _render(template: str, payload: dict,
         state=payload.get("state") or "(未知)",
         body=payload.get("body") or "(正文为空)",
         progress_index=index_text or "（没有其他进行中的任务）",
-        progress_task=task_text or NO_PROGRESS,
+        progress_task=task_text or _no_progress(attempts),
         **extra,
     )
 
 
-def render_issue_prompt(payload: dict, progress: tuple[str, str] = ("", "")) -> str:
+def render_issue_prompt(payload: dict, progress: tuple[str, str] = ("", ""),
+                        attempts: int = 1) -> str:
     """Read-only analysis prompt (D3)."""
-    return _render("issue.md", payload, progress)
+    return _render("issue.md", payload, progress, attempts=attempts)
 
 
 def _scope_text(payload: dict) -> str:
@@ -134,10 +159,12 @@ def _scope_text(payload: dict) -> str:
 
 
 def render_fix_prompt(payload: dict, worktree: Path, branch: str,
-                      progress: tuple[str, str] = ("", "")) -> str:
+                      progress: tuple[str, str] = ("", ""),
+                      attempts: int = 1) -> str:
     """Fix prompt pointing the agent at its own worktree (D4)."""
-    return _render("issue_fix.md", payload, progress, worktree=str(worktree),
-                   branch=branch, scope=_scope_text(payload))
+    return _render("issue_fix.md", payload, progress, attempts=attempts,
+                   worktree=str(worktree), branch=branch,
+                   scope=_scope_text(payload))
 
 
 def _read_usage_file(path: Path) -> dict:
@@ -545,7 +572,9 @@ def _handle_event(conn, event) -> str:
     usage: dict = {}
     try:
         _set_phase(conn, event, "prompt")
-        text = run_prompt(render_issue_prompt(payload, learned), usage=usage)
+        text = run_prompt(render_issue_prompt(payload, learned,
+                                              attempts=event["attempts"]),
+                          usage=usage)
     except Exception as exc:
         # Same asymmetry as the fix path: a failed round is exactly what the
         # next round needs to know about. No report -- there is none.
@@ -613,7 +642,8 @@ def _handle_issue_fix(conn, event) -> str:
     try:
         _set_phase(conn, event, "prompt")
         text = run_prompt(render_fix_prompt(payload, worktree, branch,
-                                            progressmod.load(task)),
+                                            progressmod.load(task),
+                                            attempts=event["attempts"]),
                           cwd=worktree, timeout=FIX_TIMEOUT, usage=usage)
     except Exception as exc:  # still collect the diff before failing
         run_error = exc
@@ -820,6 +850,17 @@ def _selftest() -> int:
     assert "issue-100" in fresh, "别的任务的索引行应该可见"
     for banned in ("之前处理过", "后续一轮"):
         assert banned not in fresh, banned
+
+    # #50: an empty log is not proof of a first run. A retry whose previous
+    # attempt was killed leaves nothing, so attempts is the only surviving
+    # signal -- and both templates must use it instead of claiming "first run".
+    retry = render_issue_prompt(payload, (index, ""), attempts=2)
+    assert "第 2 次尝试" in retry and "第一次运行" not in retry, retry[:400]
+    retry_fix = render_fix_prompt(payload, wt_path, "wick/issue-7-run-3-attempt-3",
+                                  (index, ""), attempts=3)
+    assert "第 3 次尝试" in retry_fix and "第一次运行" not in retry_fix, retry_fix[:400]
+    # A real history still wins over the attempt number: nothing to warn about.
+    assert "次尝试" not in render_issue_prompt(payload, (index, own), attempts=4)
 
     # The check list must actually run the new modules (else they rot unseen).
     assert ["src/progress.py"] in CHECKS, CHECKS

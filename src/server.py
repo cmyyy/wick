@@ -15,8 +15,10 @@ arrive with the Host we bound — see ``Handler._post_refusal``. Reads use a
 ``mode=ro`` connection, so opening the panel never creates a database, and a
 missing table degrades to ``null`` ("cannot read") instead of an error page.
 Approving only writes ``approvals.status``/``decided_at`` via
-``db.decide_approval``; the one path that acts on an approval is
-``worker.process_approvals`` (DECISIONS #7). This module never imports actions.
+``db.decide_approval``, except for a "发现可做" proposal: that one is turned
+into a queued ``discovered`` event (the decision IS the work order). The one
+path that acts on a PR approval is ``worker.process_approvals`` (DECISIONS #7).
+This module never imports actions.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).parent))
 import cli  # noqa: E402
 import db  # noqa: E402
+import discover  # noqa: E402
 import worker  # noqa: E402
 
 PANEL = Path(__file__).with_name("panel.html")
@@ -524,7 +527,13 @@ def health(db_path) -> dict:
 # ---------------------------------------------------------------- 两个 POST
 
 def decide(db_path, approval_id: int, approved: bool) -> dict:
-    """Flip one waiting approval. Nothing is executed here, by design.
+    """Flip one waiting approval.
+
+    A PR approval only records the decision; worker.process_approvals acts on
+    it. A "发现可做" proposal is the exception: approving it turns the detail
+    into a queued ``discovered`` event here, because that event is what the
+    worker claims. Enqueue failure does not undo the decision -- process_approvals
+    retries the same conversion and the dedupe key keeps it to one event.
 
     Own connection instead of db.connect(): that one mkdirs, runs the schema
     script and flips journal_mode=WAL, so approving against an empty file would
@@ -534,11 +543,28 @@ def decide(db_path, approval_id: int, approved: bool) -> dict:
     if not path.exists():
         return {"updated": 0, "id": approval_id}
     conn = sqlite3.connect(str(path), timeout=30)
+    # db.enqueue (the 发现可做 conversion below) reads its duplicate row by
+    # column name; sqlite3's default factory would hand it a tuple.
+    conn.row_factory = sqlite3.Row
     try:
-        db.decide_approval(conn, approval_id, approved)  # raises when not waiting
-        return {"updated": 1, "id": approval_id}
-    except Exception:
-        return {"updated": 0, "id": approval_id}
+        try:
+            row = conn.execute("SELECT action, detail FROM approvals WHERE id=?",
+                               (approval_id,)).fetchone()
+            db.decide_approval(conn, approval_id, approved)  # raises when not waiting
+        except Exception:
+            return {"updated": 0, "id": approval_id}
+        result: dict[str, Any] = {"updated": 1, "id": approval_id}
+        if approved and row is not None and row["action"] == discover.ACTION:
+            try:
+                event_id, created = discover.enqueue_approved(
+                    conn, json.loads(row["detail"] or "{}"))
+            except Exception as exc:
+                event_id, created = None, False
+                result["event_error"] = str(exc)
+            if event_id is not None:
+                result["event_id"] = event_id
+                result["event_created"] = created
+        return result
     finally:
         conn.close()
 
@@ -809,6 +835,14 @@ def _selftest() -> int:
             for word in ("需要你", "建议", "可以", "一切正常", "租约", "合并", "去重"):
                 assert word not in html, f"面板文案里还留着「{word}」"
 
+            # ---- #114 「发现可做」卡片：signal 翻成中文，why 原样显示 ----
+            for label in ("CI 红了", "没人认领的 issue", "依赖过期", "代码里的 TODO"):
+                assert label in html, f"面板缺信号文案「{label}」"
+            assert "SIGNAL_LABEL" in html and "function approvalWhy(a)" in html, \
+                "「发现可做」卡片要按 signal 出中文并显示 why"
+            assert 'a.action !== "发现可做"' in html, "signal/why 只该加在「发现可做」上"
+            assert "var why = approvalWhy(a)" in html, "渲染路径必须真的用到 approvalWhy"
+
             # ---- #92 页面高度预算：每页 8 + 5 行，展开默认值会让页面重新变 4 屏 ----
             import re
             ev_default = re.search(r"var DEFAULT_EVENTS = (\d+);", html)
@@ -1070,6 +1104,40 @@ def _selftest() -> int:
             conn.close()
             assert status_rej == "rejected", status_rej
             assert post(base, "/approvals/999/reject")["updated"] == 0, "不存在的 id 不该更新"
+
+            # ---- #114 批准「发现可做」：detail 变成一条 discovered 事件 ----
+            # Two approvals carry the same detail key, which is what a proposal
+            # seen and approved twice looks like. The second must reuse the
+            # first event (db.enqueue dedupes on (discovered, key)), not add one.
+            conn = db.connect(path)
+            proposal = {"signal": "ci-failure", "key": "ci-failure:cmyyy/wick:11",
+                        "title": "checks #3 失败", "why": "main 上的 CI 跑挂了",
+                        "repo": "cmyyy/wick", "ref": "https://x/11"}
+            da1 = db.request_approval(conn, None, discover.ACTION, proposal)
+            da2 = db.request_approval(conn, None, discover.ACTION, dict(proposal))
+            da3 = db.request_approval(conn, None, discover.ACTION, {
+                "signal": "dep", "key": "dep:requests:2.0.0-2.31.0",
+                "title": "升级 requests", "why": "requirements.txt 钉在 2.0.0",
+                "repo": "cmyyy/wick", "ref": "requirements.txt"})
+            conn.close()
+            assert da1 is not None and da2 is not None and da3 is not None
+            first = post(base, f"/approvals/{da1}/approve")
+            assert first["updated"] == 1 and first["event_created"] is True, first
+            assert first.get("event_id") is not None, first
+            second = post(base, f"/approvals/{da2}/approve")
+            assert second["updated"] == 1 and second["event_created"] is False, second
+            assert second["event_id"] == first["event_id"], (first, second)
+            conn = sqlite3.connect(path)
+            discovered = conn.execute(
+                "SELECT source_id, payload FROM events WHERE source_type=?",
+                (discover.DISCOVERED_SOURCE,)).fetchall()
+            conn.close()
+            assert len(discovered) == 1 and discovered[0][0] == proposal["key"], discovered
+            assert json.loads(discovered[0][1])["title"] == proposal["title"], discovered
+            # The waiting card carries signal + why, which is what the page renders.
+            card = next(a for a in get(base, "/approvals") if a["id"] == da3)
+            assert card["action"] == discover.ACTION, card
+            assert card["detail"]["signal"] == "dep" and card["detail"]["why"], card
 
             # 没有重复处理时：0，不是 NaN，也不是抛异常
             conn = db.connect(path)

@@ -40,7 +40,7 @@ import subprocess
 import sys
 import urllib.request
 from dataclasses import dataclass, FrozenInstanceError
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -144,17 +144,42 @@ def _gh_json(args: list[str], timeout: int = 30):
     return json.loads(proc.stdout or "null")
 
 
-def signals_ci(repo: str, api=None) -> list[dict]:
-    """The most recent failing CI runs. Key: `ci-failure:<repo>:<run id>`."""
+def signals_ci(repo: str, api=None, now=None) -> list[dict]:
+    """Failing CI runs on the default branch, younger than seven days.
+
+    A feature branch going red is normal work in progress; only a failure that
+    lands on the default branch is a real problem. Older failures are history --
+    either a later success replaced them or the branch is gone -- and must not
+    hold one of the three proposal slots forever. Key:
+    `ci-failure:<repo>:<run id>`.
+    """
     if api is None:
         api = lambda path: _gh_json(["api", path])  # noqa: E731
-    data = api(f"repos/{repo}/actions/runs?status=failure") or {}
+    meta = api(f"repos/{repo}") or {}
+    branch = meta.get("default_branch")
+    if not branch:
+        raise RuntimeError(f"读不到 {repo} 的默认分支")
+    data = api(f"repos/{repo}/actions/runs?status=failure&branch={branch}&per_page=5") or {}
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=7)
     out: list[dict] = []
     # Newest first is the API's own order; five is enough for a cap of three.
-    for run in (data.get("workflow_runs") or [])[:5]:
+    for run in data.get("workflow_runs") or []:
+        created = run.get("created_at")
+        if not created:
+            continue
+        try:
+            created_at = datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        if created_at <= cutoff:
+            continue
         run_id = run.get("id")
         if run_id is None:
             continue
+        if len(out) >= 5:
+            break
         name = run.get("name") or run.get("display_title") or "CI"
         number = run.get("run_number")
         out.append({
@@ -444,6 +469,55 @@ def run_scan(conn, repo: str, *, gather=None) -> int:
     return written
 
 
+# ------------------------------------------------- approved proposal -> event
+#
+# A "发现可做" approval is not an action the worker can carry out; it is a
+# decision to turn the proposal into work. The two decide paths (cli approve,
+# panel POST /decide) call this at approval time, and the worker's
+# process_approvals calls it again as a safety net -- db.enqueue dedupes on
+# (discovered, key), so the second call returns the first event instead of a
+# duplicate. It is not an irreversible action: the event is just a queue row.
+
+DISCOVERED_SOURCE = "discovered"
+
+
+def event_payload(detail: dict) -> dict:
+    """The discovered-event payload for one approved proposal detail.
+
+    The keys are the ones worker.handle -> agent's prompt renderer reads. A
+    proposal detail has no author/number of its own, so both stay None rather
+    than being invented. allow_code: a proposal is "go do it" and cannot be a
+    *.md-only task.
+    """
+    return {
+        "repo": _text(detail, "repo"),
+        "number": detail.get("number"),
+        "title": _text(detail, "title"),
+        "author": detail.get("author"),
+        "url": _text(detail, "ref"),
+        "body": "",
+        "state": "open",
+        "why": _text(detail, "why"),
+        "discovered": True,
+        "allow_code": True,
+    }
+
+
+def enqueue_approved(conn, detail: dict) -> tuple[int | None, bool]:
+    """Turn one approved "发现可做" detail into a discovered event.
+
+    Returns (event_id, created), like db.enqueue. `source_id` is the proposal
+    key and db.enqueue derives the dedupe key from (source_type, source_id);
+    approving the same proposal twice therefore cannot create a second event.
+    A detail with no key yields (None, False) -- an event without a stable
+    identity has no business being queued.
+    """
+    key = _text(detail, "key").strip()
+    if not key:
+        return None, False
+    return db.enqueue(conn, DISCOVERED_SOURCE, key, event_payload(detail))
+
+
 def _selftest() -> int:
     """Invariants over random input, plus the examples the ticket names."""
     # 1. Empty in, empty out -- the scan must not invent work.
@@ -549,21 +623,45 @@ def _selftest() -> int:
     # 9. Each signal source, against fixed data. No gh, no PyPI, no filesystem
     # scan of this checkout.
     calls: list[str] = []
+    fixed_now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    # main 红 3 天前 / main 红 10 天前 / feature 分支红 1 天前。
+    fake_runs = [
+        {"id": 11, "name": "checks", "run_number": 3, "head_branch": "main",
+         "html_url": "https://x/11", "created_at": "2026-12-04T12:00:00Z"},
+        {"id": 12, "name": "checks", "run_number": 2, "head_branch": "main",
+         "html_url": "https://x/12", "created_at": "2026-11-27T12:00:00Z"},
+        {"id": 13, "name": "lint", "run_number": 1, "head_branch": "feature/x",
+         "html_url": "https://x/13", "created_at": "2026-12-06T12:00:00Z"},
+    ]
 
     def fake_api(path):
         calls.append(path)
-        return {"workflow_runs": [
-            {"id": 11, "name": "checks", "run_number": 3, "head_branch": "main",
-             "html_url": "https://x/11"},
-            {"id": 12, "name": "lint", "run_number": 1, "head_branch": "dev",
-             "html_url": "https://x/12"},
-        ]}
+        if path == "repos/cmyyy/wick":  # default branch comes from the API
+            return {"default_branch": "main"}
+        # The real API filters by branch; mirror that here so dropping the
+        # `branch=` argument lets the feature-branch run survive.
+        assert path == ("repos/cmyyy/wick/actions/runs"
+                        "?status=failure&branch=main&per_page=5"), path
+        return {"workflow_runs": [r for r in fake_runs if r["head_branch"] == "main"]}
 
-    ci = signals_ci("cmyyy/wick", api=fake_api)
-    assert calls == ["repos/cmyyy/wick/actions/runs?status=failure"], calls
-    assert [s["key"] for s in ci] == ["ci-failure:cmyyy/wick:11",
-                                      "ci-failure:cmyyy/wick:12"], ci
+    ci = signals_ci("cmyyy/wick", api=fake_api, now=fixed_now)
+    assert calls == ["repos/cmyyy/wick",
+                     "repos/cmyyy/wick/actions/runs?status=failure&branch=main&per_page=5"], calls
+    # Only the recent default-branch failure: the 10-day-old one is history and
+    # the feature-branch one is work in progress.
+    assert [s["key"] for s in ci] == ["ci-failure:cmyyy/wick:11"], ci
     assert ci[0]["repo"] == "cmyyy/wick" and "checks" in ci[0]["title"], ci[0]
+
+    # The default branch is read, never assumed: answering `trunk` must make the
+    # runs query ask for `trunk`.
+    def trunk_api(path):
+        if path == "repos/cmyyy/wick":
+            return {"default_branch": "trunk"}
+        assert path == ("repos/cmyyy/wick/actions/runs"
+                        "?status=failure&branch=trunk&per_page=5"), path
+        return {"workflow_runs": []}
+
+    assert signals_ci("cmyyy/wick", api=trunk_api, now=fixed_now) == []
 
     issues_raw = signals_issues("cmyyy/wick", gh_list=lambda: [
         {"number": 7, "title": "坏掉的 X", "author": {"login": "alice"}},
@@ -738,12 +836,37 @@ def _selftest() -> int:
     finally:
         flaky.close()
 
+    # 16. An approved proposal becomes one discovered event, keyed by detail key.
+    # The second call is what a duplicate approval does: it must return the
+    # same event instead of queueing a second one (db.enqueue's dedupe_key).
+    approved_conn = db.connect(":memory:")
+    try:
+        detail = details[0]  # ci-failure:cmyyy/wick:11 from run_scan above
+        first_id, created = enqueue_approved(approved_conn, detail)
+        assert first_id is not None and created is True, (first_id, created)
+        again_id, created_again = enqueue_approved(approved_conn, detail)
+        assert again_id == first_id and created_again is False, (again_id, created_again)
+        assert approved_conn.execute(
+            "SELECT COUNT(*) c FROM events").fetchone()["c"] == 1
+        row = approved_conn.execute("SELECT * FROM events WHERE id=?",
+                                   (first_id,)).fetchone()
+        assert row["source_type"] == DISCOVERED_SOURCE, dict(row)
+        assert row["source_id"] == detail["key"], dict(row)
+        body = json.loads(row["payload"])
+        assert body["title"] == detail["title"] and body["repo"] == detail["repo"], body
+        assert body["url"] == detail["ref"] and body["why"] == detail["why"], body
+        assert body["allow_code"] is True and body["discovered"] is True, body
+        # A detail without a key cannot be deduped, so it is not queued at all.
+        assert enqueue_approved(approved_conn, {"title": "no key"}) == (None, False)
+    finally:
+        approved_conn.close()
+
     scan_conn.close()
 
     print("discover.py selftest OK: 优先级排序 / 同级保序 / 上限 3 / key 去重留首次 / "
           "信任作者过滤 issue / 随机不变量 / 坏输入不崩 / 四个信号源假数据 / "
           "run_scan 写 waiting 审批并返回新增数 / 同日只扫一次日更源 / 跨轮查重挡 rejected / "
-          "单个信号源失败不影响其他三个")
+          "单个信号源失败不影响其他三个 / 批准转事件按 key 查重")
     return 0
 
 

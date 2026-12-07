@@ -26,10 +26,11 @@
 | 14 | **进度文件位置** | `~/.wick/progress/`，在仓库之外。写在 worktree 里会随 attempt 一起被销毁 |
 | 15 | **定时器只做一次性绝对时间** | 不做 cron / 时区 / 优先级；要周期就每次执行时再排一次 |
 | 16 | **派活走固定 Bot Chat** | 不用 `-z`（无记忆）、不用 `--continue`（接最近会话会错）；issue 是唯一事实源 |
-| 17 | **降级的是「3 分钟」，不是整个机制** | 「3 分钟」区分不了「慢」和「死」（要进度信号），口径降级为已知上限；但「独立线程 + 超时 kill + attempts 上限」很便宜，作为 #26 第一步 |
+| 17 | **降级的是「3 分钟」，不是整个机制** | 「3 分钟」区分不了「慢」和「死」（要进度信号），口径降级为已知上限；但「独立线程 + 超时 kill + attempts 上限」很便宜，作为 #26 第一步。phase 现状与 #32 收尾见决策 20 |
 | 18 | **闭环 = 两段串联，不是一次 run** | a 段：run 产出 `waiting` approval + 自检绿；b 段：人批准后 `executed_at` 非空 **且 `detail.execution_error` 为空** 且 `deliveries` 有 PR URL 行。两段在同一时刻不可能同时成立（互斥），所以必须串联判，写成一次 run 会恒为 0。无自动重试，人跑 `retry` 或解冲突都算失败 |
 | 19 | **成本计量分两步，第一步只记账不拦** | 出口是 `hermes -z --usage-file` 写的 JSON（失败也写，失败的 run 也花钱）；`cost_usd` / `api_calls` / `total_tokens` 落 `events` 三个新列，`cli.py status` 显示今日与近 7 天；`cost_status=unknown` 存 NULL、不渲染成美元。日预算 + 超限拒收留到有真实分布之后 |
-| 20 | **主动找活 = 提议，不是任务** | 四类信号（`ci-failure` / `issue` / `dep` / `todo`）先进 `approvals`（`event_id` NULL、`action=发现可做`），人批准才转 `discovered` 事件；`WICK_TRUSTED_AUTHORS`（默认 repo owner）的 issue 免批；CI 每 tick、其余每天；一次最多 3 条，按 `ci-failure > issue > dep > todo`；按 `detail.key` 去重；误报率分母 = 提议总数 |
+| 20 | **可靠性收尾的顺序是依赖关系，不是排期** | 队头阻塞先做且已做完（#26 第一步）；进度心跳不是可选项，是 #52 判据的前置，也已做完，但只显示不动作，所以「3 分钟」降级不撤回 |
+| 21 | **主动找活 = 提议，不是任务** | 四类信号（`ci-failure` / `issue` / `dep` / `todo`）先进 `approvals`（`event_id` NULL、`action=发现可做`），人批准才转 `discovered` 事件；`WICK_TRUSTED_AUTHORS`（默认 repo owner）的 issue 免批；CI 每 tick、其余每天；一次最多 3 条，按 `ci-failure > issue > dep > todo`；按 `detail.key` 去重；误报率分母 = 提议总数 |
 
 ---
 
@@ -244,7 +245,36 @@ D9 的验收原本有一条「制造卡死的 handler，看门狗 3 分钟内放
 
 **四，第二步留到有数据之后。** 日预算 + 超限拒收（入队或领取时按当日 spend 拒）不在这一步。等 `status` 的今日数字能稳定读出来、积累出真实分布，再定阈值和拒绝的位置（拒新任务，还是拒重试）—— 那时才知道该定多少。
 
-### 20. 为什么「主动找活」是提议，不是任务
+### 20. 为什么可靠性收尾的顺序是依赖关系，不是排期
+
+#32 问的时候，三件事都还没做：队头阻塞、进度心跳、假死口径。今天回看，顺序不是讨论出来的，是被依赖关系和成本推出来的。
+
+**一，队头阻塞先做，而且「等自举之后」是错的。** #26 第一步（PR #47）落了三样：handler 跑独立线程，`MAX_HANDLERS=3`（`worker.py:54`）；超时第一次回 `pending`、第二次才 `failed`，判据是 `MAX_ATTEMPTS=2`（`worker.py:55`）和 `_settle_timeout`（`worker.py:569`）；`_watchdog` 到预算后停续租、释放槽位（`worker.py:665`）。一条卡死只占一个槽位，后两条事件仍会被领走。
+
+否决「等自举之后」的理由是具体的：自举意味着 worker 连续消费真实任务，一条卡死就把整条队列停住 —— 等不起。而这一步的成本只是 worker 循环里加一个线程，`finish_event` 的 fence 和 attempt 级 worktree 隔离都是现成的。
+
+**二，进度心跳不能永远不做，但它解决的是「看得见」，不是「自动杀」。** #52 落了 `phase` / `since`（存 `meta['worker:phase']`；`set_phase` `worker.py:275`、`read_phase` `worker.py:290`），五个阶段 `claim → prompt → checks → approval → done`（`PHASES` `worker.py:79`），阈值按阶段取（`phase_timeout` `worker.py:360`，`prompt` 是 `agent.FIX_TIMEOUT / 2`）。`cli.py status` 因此能同时说两件事：心跳证明进程活着，phase 证明事件在动。
+
+但它是**只显示、不动作**：`warn_if_stalled` 的 docstring 写死「Display only: never kills」（`worker.py:332`），终止仍然只由 `_handler_budget()`（`worker.py:506`，当前 5460s = 1500 + 13×300 + 60）和 `MAX_ATTEMPTS` 决定。这是刻意的 —— #25 那次 run 跑了 22 分钟，第 21 分钟还在改 `cli.py`；半自动判死会误杀真实工作。
+
+外部 supervisor 不能替代它：#26 的「不做」已经把外部 supervisor（计划任务 / systemd）划成部署问题，不是 wick 能提供的信号。要 24×7 无人值守，phase 是前置件，不是可选项。
+
+**三，`#26` 拆成第一步 / 第二步是对的，而且已经拆完。** 第一步（槽位、attempts、watchdog）便宜，且有自己的断言：卡死那条还在跑时，后两条必须已经完成（`worker.py:1509-1510`），并发峰值不得超过 `MAX_HANDLERS`（`worker.py:1507`）；第二步（`phase` 进度信号，落成 `meta['worker:phase']` 的 `since`，不是 `events` 新列）贵，并进了 #52 一起做，因为 `phase` 同时是 Looping 和 Stalled 两个判据的同一份信号。两张票都已关闭（#52 于 2026-12-02，#26 于 2026-12-05）。
+
+**依赖链，不是优先级表：**
+
+```
+队头阻塞（已完成，#26 第一步 / PR #47）
+    └─→ phase 进度信号（已完成，#52 / PR #80）←── 同时是 Looping 判据的前置
+            └─→ 「3 分钟」口径才可能重新成立（未做，且刻意不做）
+假死口径（仍是已知上限，DECISIONS 17）
+```
+
+**决策 17 的残留限制 (d) 要按这句读。** 原文写「没有 `phase` 进度信号（#26 第二步）」—— 那是 #52 合入前的状态。现在 phase 有了（`worker.py:275`），但它是只读信号，不驱动终止。所以准确的说法是：**「慢」和「死」现在能被人看见（`status` 标 `STALLED`），但仍不能由 wick 自动区分并处置**；watchdog 的预算仍是 `_handler_budget()` 的 5460s。降级不撤回。
+
+**一句话：顺序问题已经不存在。** 能便宜做完的（队头阻塞）先做完了；剩下的（phase）被别人依赖着，所以它不是排序问题，是前置条件问题。而 phase 做完也没有把「3 分钟」变回来 —— 让进度信号去杀进程会误杀真实的长 run，代价比重启一条卡死的事件大。
+
+### 21. 为什么「主动找活」是提议，不是任务
 
 **问题不是样本不够，是被测对象不存在。** D9 第六条的误报率（「wick 认为该做、我认为不该做」）一直测不出来：库里 82 条投递全是人先想清楚再 `enqueue` 的任务，被派的任务本来就该做，所以误报率**结构性等于 0**，补到 200 条也是 0。分母里没有「wick 的自主判断」，这个数字就不是测量。发现层要补的正是这个输入：四类信号扫到东西，先以**提议**的形式摆到人面前（#33 的评论里记了当时的 8 条有效样本和 `github_issue` 源未开）。
 
