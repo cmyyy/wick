@@ -16,7 +16,7 @@ GitHub 上有一批同赛道项目（这类工具里好几个都叫 nightshift�
 |---|---|
 | CLI 脚本直调 agent，一条命令跑一次 | **事件队列**：去重、状态机、崩溃后重跑 |
 | 跑一晚的一次性长任务 | **持续常驻**：事件驱动，随时可进入 |
-| 结果直接落到分支 / PR | **投递队列**：节流、失败重投、防刷屏 |
+| 结果直接落到分支 / PR | **投递队列**：失败重投、指数退避、防刷屏 |
 | 没有人工介入点 | **待批准面板**：不可逆动作停下来等你点 |
 | 跑到一半卡住看不出来 | **phase 进度心跳**：run 内分段报进度，超过阈值标 `STALLED`——区分「在忙」和「卡住」 |
 | 花费没有闸门 | **日预算闸门**：按美元或常见币种设上限，领取新任务前检查；已经开跑的任务不打断 |
@@ -58,7 +58,7 @@ GitHub 上有一批同赛道项目（这类工具里好几个都叫 nightshift�
 | **定时器** | 到点叫醒 | `events.due_at`（ISO 时间）；`claim_next` 只领 `due_at IS NULL OR due_at <= now` 的行。agent 用「下次跟进」槽自排，人用 `cli.py schedule`。**只产生事件，不直接执行** |
 | **记忆** | 跨 run 的连续性 | `~/.wick/progress/<task>.md` + `index.md`（**在仓库之外**，见决策 14）；注入最近几轮 + 一行索引（只列在途任务）；恢复点是上一轮**已完成**的记录 |
 | **权限** | 无人值守的风险边界 | `approvals` 表：不可逆动作 → run 结束 → 等你批准 → 起新 run |
-| **投递队列** | 结果怎么到你手上 | `deliveries` 表 + 节流 + 失败重投 |
+| **投递队列** | 结果怎么到你手上 | `deliveries` 表 + 失败重投 + 指数退避 |
 
 ---
 
@@ -93,13 +93,13 @@ hermes --version
 - `gh auth status` 不是 `✓ Logged in` 的话，最后一步「批准 → 提 PR」一定失败。
 - `hermes` 也必须在 PATH 上；worker 默认用 `wick-dev` profile（`agent.py:37`），可用 `WICK_HERMES_PROFILE` 换。
 
-装完先跑一次全量自检（12 项，约 30 秒，无网络）：
+装完先跑一次全量自检（13 项，约 30 秒，无网络）：
 
 ```bash
 python src/agent.py --checks
 # OK   src/db.py
 # ...
-# 12/12 通过
+# 13/13 通过
 ```
 
 ### 2. 配投递目标
@@ -157,7 +157,7 @@ python src/cli.py status
 
 | 值 | 行为 |
 |---|---|
-| `fix`（默认） | 在一次性 worktree 里改文件、跑 12 项自检，有改动就问「提 PR」 |
+| `fix`（默认） | 在一次性 worktree 里改文件、跑 13 项自检，有改动就问「提 PR」 |
 | `analyze` | 只读分析，不建 worktree、不改文件、不产生审批，只投递报告 |
 
 ```bash
@@ -184,7 +184,7 @@ python src/cli.py status
 # deliveries   queued=1         ← 结果已进投递队列
 ```
 
-第一次 run 要起一个模型进程再跑 12 项自检，本机实测 85 秒；期间 `phase` 行会变，出现 `STALLED` 才说明卡住。失败会是 `events failed=1`，用 `python src/cli.py retry <id>` 重排——系统没有自动重试。
+第一次 run 要起一个模型进程再跑 13 项自检，本机实测 85 秒；期间 `phase` 行会变，出现 `STALLED` 才说明卡住。失败会是 `events failed=1`，用 `python src/cli.py retry <id>` 重排——系统没有自动重试。
 
 ### 6. 看审批、批准
 
@@ -245,14 +245,14 @@ python src/cli.py panel
           ▼               ▼               ▼
    ┌────────────┐  ┌────────────┐  ┌────────────┐
    │progress/*.md│  │approvals 表│  │deliveries 表│
-   │  记忆/进度  │  │  等你批准  │  │  节流/重投  │
+   │  记忆/进度  │  │  等你批准  │  │  重投/退避  │
    └────────────┘  └─────┬──────┘  └──────┬─────┘
                          │ 你点批准       │
                          ▼               ▼
-                    起新 run 执行     飞书 / 桌面面板
+                    起新 run 执行     飞书 / 本机面板
 ```
 
-**桌面面板**（Hermes 桌面插件，`~/.hermes/desktop-plugins/wick/`）展示：事件流、运行中任务、待批准动作、投递记录、健康度。
+面板（本机 HTTP，src/server.py 加 src/panel.html；python src/cli.py panel 启动）展示事件流、运行中任务、待批准动作、投递记录、健康度。单文件前端，无构建步骤，断网可用。
 
 ---
 
@@ -275,7 +275,7 @@ python src/cli.py panel
 
 > 为什么必须分两段：`handle_issue_fix` 的 docstring 写得很清楚——「A green suite is evidence, not permission: this never commits, pushes or opens a PR」。一次 run 只写 `waiting` 行，PR 是批准后 `process_approvals`（`db.py:366` 只捞 `status='approved' AND executed_at IS NULL`）才开。所以「PR 已开」和「行还 waiting」在同一时刻不可能同时成立——**两段是串联的，不是互斥的选项**，写成三条同时成立会让自动判据恒为 0。
 >
-> a 段为什么不能写 `status='waiting'`：b 段成功之后，那一行已经变成 `approved`。照字面写进 SQL，会把成功的那条判成没过 a 段——**又是一次恒为 0**。判「这一行存在」就够了，因为 `agent.py` 的 `if not checks["all_ok"]: raise` 在 `request_approval` 之前，所以**行存在 ≡ 自检没红**（本仓库目标的 run 就是 12/12；目标是别的仓库时没有可用的自检清单，`run_checks` 返回 `skipped` 且 `all_ok` 为真、detail 写「未跑」，见 #56），不必去解析 `checks` 里的 "12/12" 字符串。
+> a 段为什么不能写 `status='waiting'`：b 段成功之后，那一行已经变成 `approved`。照字面写进 SQL，会把成功的那条判成没过 a 段——**又是一次恒为 0**。判「这一行存在」就够了，因为 `agent.py` 的 `if not checks["all_ok"]: raise` 在 `request_approval` 之前，所以**行存在 ≡ 自检没红**（本仓库目标的 run 就是 13/13；目标是别的仓库时没有可用的自检清单，`run_checks` 返回 `skipped` 且 `all_ok` 为真、detail 写「未跑」，见 #56），不必去解析 `checks` 里的 "13/13" 字符串。
 >
 > b 段为什么不能只看 `executed_at`：`mark_executed` 在**执行失败时也写它**（`db.py:372-377`，同时把错误塞进 `detail.execution_error`）。所以只看非空会把失败算成成功，必须加 `execution_error` 为空。PR URL 只进 `deliveries` 文本（`worker.py:129-131`），没有列可查，所以第三项要查 `deliveries` 的行。
 
@@ -313,7 +313,7 @@ SELECT
 
 **为什么先报 n/N 而不写 ≥90%**：4/4 全通过的 95% 置信区间约 40%–100%（`awk 'BEGIN{printf "%.4f", exp(log(0.025)/4)}'` → 0.3976，Clopper-Pearson 下界），宣称 ≥90% 是过度解读。样本够了再写百分比。
 
-外加三条可靠性验收：崩溃恢复（kill worker 后同一条事件能重跑、不重复投递）、去重（同一事件灌两次只处理一次）、节流（超限自动压到次日）。
+外加三条可靠性验收：崩溃恢复（kill worker 后同一条事件能重跑、不重复投递）、去重（同一事件灌两次只处理一次）、预算闸门（超出当日预算只停新领取，已开跑的不打断）。
 
 ---
 
@@ -343,13 +343,13 @@ wick/
 │   ├── agent.py       一次 run：起 hermes 子进程、判定、写审批
 │   ├── sandbox.py     一次性 worktree 的创建与 diff
 │   ├── actions.py     审批通过后的真实动作（commit / push / 提 PR）
-│   ├── outbox.py      投递队列（指数退避重投 / 真实发消息，无日条数上限）
+│   ├── outbox.py      投递队列（指数退避重投 / 真实发消息，只受预算闸门限制）
 │   ├── cli.py         status / approvals / approve / reject / retry / schedule
+│   ├── discover.py    发现可做任务的信号扫描（CI / issue / 依赖 / TODO）
+│   ├── server.py      本机 HTTP 面板（只读查询 + approve/reject）
+│   ├── panel.html     面板单文件前端（无构建步骤，断网可用）
 │   ├── sources/       事件源（github.py = since 增量轮询）
 │   └── prompts/       起 run 用的提示词
-├── desktop/
-│   ├── plugin.js      桌面面板
-│   └── plugin_api.py  /api/plugins/wick/*
 ├── eval/
 │   ├── cases.md       评测用例
 │   └── run.py         硬指标评分器（已自检通过）
@@ -368,7 +368,7 @@ python src/outbox.py --drain   # 发一轮，打印 {"sent":n,"failed":n,"retryi
 python src/outbox.py           # 自检
 ```
 
-状态机：`queued → sent`（送达）、`queued → queued`（失败，退避后重试）、`→ failed`（重试用尽，终态不再发）。**投递没有每日条数上限**：花钱这一步只由 `WICK_DAILY_BUDGET` 在领任务前卡一次，投递数由事件数决定（一个事件最多产生两三条结果通知）。`throttled` 保留在状态机和 `deliveries.status` 的 CHECK 约束里，只是为了让历史行还能读出，drain 不再产生也不会自动复活它。
+状态机：`queued → sent`（送达）、`queued → queued`（失败，退避后重试）、`→ failed`（重试用尽，终态不再发）。**投递只受预算闸门限制**：花钱这一步由 `WICK_DAILY_BUDGET` 在领任务前卡一次，投递数由事件数决定（一个事件最多产生两三条结果通知），投递这一步不再另设上限。`throttled` 保留在状态机和 `deliveries.status` 的 CHECK 约束里，只是为了让历史行还能读出，drain 不再产生也不会自动复活它。
 
 并发安全：发送前先用一条 `UPDATE ... WHERE status='queued' AND next_attempt_at <= <now> RETURNING *` **原子占位**，占位后的行 10 分钟内对其他 drain 不可见。所以常驻 worker 和手动 `--drain` 同时跑不会重复发送；万一 drain 发到一半崩了，租约到期后这行会自己回来重发。
 
@@ -394,7 +394,7 @@ python src/outbox.py           # 自检
 事件可以带一个到期时间：`events.due_at`，与 `db.now()` 同一种 ISO 格式，NULL = 立即到期（老行全是 NULL，行为不变）。`claim_next` 只领 `due_at IS NULL OR due_at <= now` 的行，所以「两小时后回来做」就是一条普通事件——没有 cron、时区处理、优先级。
 
 ```
-python src/cli.py schedule 2026-11-23T09:00:00+08:00 "复查 outbox 节流"
+python src/cli.py schedule 2026-11-23T09:00:00+08:00 "复查 outbox 投递"
 ```
 
 agent 自己也能排：fix / analyze 两个模板的输出槽 `下次跟进：<ISO 时间> <做什么>`，run 结束后解析成 `source_type='followup'` 的事件。同一时间 + 同一说明靠去重只入一条（retry 重跑重复解析挡得住）；时间非法或已过期只记 warning，不会搞挂一次成功的 run。不带时区偏移的输入按本机时区解释，入库前统一成 UTC。

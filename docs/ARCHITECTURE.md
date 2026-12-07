@@ -21,7 +21,7 @@ wick 是一个常驻进程加一个 SQLite 库。四张表（`events`、`deliver
 | `src/agent.py` | 一次 run：拼 prompt、起 `hermes -z`、跑自检、写审批行 | 不提交、不 push、不开 PR |
 | `src/sandbox.py` | 每条 attempt 的独立 worktree 与 diff | 不判断改动好坏 |
 | `src/actions.py` | 批准之后的不可逆动作：commit / push / `gh pr create` | 不判断该不该做，调用者负责闸门 |
-| `src/outbox.py` | 把 `deliveries` 行真正发出去：节流、退避、终态 | 不生产内容 |
+| `src/outbox.py` | 把 `deliveries` 行真正发出去：退避、终态 | 不生产内容 |
 | `src/cli.py` | 人这一侧：status / approvals / approve / reject / retry / enqueue | 不替 worker 干活 |
 | `src/sources/github.py` | 轮询 GitHub issue，转成事件 | 不处理事件 |
 | `src/server.py` + `src/panel.html` | 面板与 HTTP API：读状态，以及 approve/reject（只写 `approvals` 行，不执行动作） | 不执行不可逆动作 |
@@ -166,7 +166,7 @@ if 有在飞: requeue_stale; 等 0.5s  # src/worker.py:756-760
 ### 2.2 `MAX_HANDLERS`：三个槽位，不是线程池
 
 `MAX_HANDLERS = 3`（`src/worker.py:53`）。一个槽位的成本是「一个 worktree + 一个
-hermes 子进程 + 最多 12 项自检」，所以上限是资源闸门，不是吞吐旋钮。队列再长，
+hermes 子进程 + 最多 13 项自检」，所以上限是资源闸门，不是吞吐旋钮。队列再长，
 worker 同时跟踪（`inflight`）的 attempt 也不会超过三个（`src/worker.py:767-768`）；
 被看门狗放弃的僵尸线程不占槽位，但仍会短暂存在，见 2.4。
 
@@ -188,12 +188,12 @@ done/failed。
 
 ```
 agent.FIX_TIMEOUT + len(agent.CHECKS) * agent.CHECK_TIMEOUT + WATCHDOG_SLACK
-= 1500s + 12 * 300s + 60s
-= 5160s（约 86 分钟）
+= 1500s + 13 * 300s + 60s
+= 5460s（约 91 分钟）
 ```
 
-`FIX_TIMEOUT` / `CHECK_TIMEOUT` 在 `src/agent.py:39-40`，`CHECKS` 的 12 项在
-`src/agent.py:46-59`。数字从 agent 的常量推导而不是抄一份，所以改超时会同步改预算
+`FIX_TIMEOUT` / `CHECK_TIMEOUT` 在 `src/agent.py:39-40`，`CHECKS` 的 13 项在
+`src/agent.py:46-60`。数字从 agent 的常量推导而不是抄一份，所以改超时会同步改预算
 （`src/worker.py:520-521`）。超过这个时间还在跑，不可能用「它只是慢」解释。
 
 ### 2.4 `_watchdog`：放弃等待，不是杀进程
@@ -345,7 +345,7 @@ diff 逻辑算出两个答案。这份 patch 会进 progress 记录，也会成�
 ### 4.5 为什么「自检绿」不等于「直接开 PR」
 
 `run_checks` 全绿（`src/agent.py:283-324`，`all_ok` 在
-`src/agent.py:322-324`）只说明「这次改动没把现有 12 项自检弄红」。它**不**说明：
+`src/agent.py:322-324`）只说明「这次改动没把现有 13 项自检弄红」。它**不**说明：
 
 - 改动方向对不对（自检只测已有行为，不测需求）；
 - 这个分支该不该进 main（那是人的判断）；
@@ -428,7 +428,7 @@ sent / failed          没有出边
 
 投递没有每日条数上限（#104）。防刷屏靠事件数：投递由事件结果产生，一个事件最多
 两三行（完成通知、已开 PR 等），而事件本身由 `WICK_DAILY_BUDGET` 在领取前卡住。
-早先的 `DAILY_LIMIT`（默认 20 条/天）和预算作用在不同东西上，用户看到的症状却都是
+早先的每日条数上限（默认 20 条/天）和预算作用在不同东西上，用户看到的症状却都是
 「通知没送到」，所以删掉了。`throttled` 仍保留在 `ALLOWED`（`src/outbox.py:51-56`）
 和 `deliveries.status` 的 CHECK 约束（`src/db.py:113`）里：库里已有的历史行还能读出，
 要处理也能手改；只是 drain 不再产生它，也不再把它自动放回队列。
@@ -481,7 +481,7 @@ flowchart TD
 ```
 
 目标是别的 checkout 时，`run_checks` 返回 `skipped`、`all_ok` 仍为真（`src/agent.py:294-297`），
-所以走「是」分支；但审批 detail 会写「未跑」而不是 12/12（`src/agent.py:327-337`）。
+所以走「是」分支；但审批 detail 会写「未跑」而不是全绿计数（`src/agent.py:327-337`）。
 `run_prompt` 自己抛错时，`_handle_issue_fix` 会记 `run_error`、仍跑 checks/diff 落 progress，
 然后 `raise`（`src/agent.py:587-627`）；`_collect` 对非超时的 `run_error` 标 failed 并投递
 失败报告，超时则交给 `_settle_timeout`（第一次重排，第二次 failed；`src/worker.py:650-658`）。
@@ -545,9 +545,9 @@ run_checks 全绿 ──► 可以写 waiting 审批（有改动时）──► 
 4. **即使批准了，执行前还要过 `_refusal_reason`**（`src/worker.py:398-425`），防止
    旧 attempt 的审批在新 attempt 上执行。
 
-所以「12/12」只说明第 1 步通过。把第 1 步直接接到 `actions`，等于让人工批准这一步
-消失；这不是效率优化，是拆掉闸门。另一个容易忽略的点：12 项自检是**本仓库**的清单
-（`src/agent.py:46-59`）；如果 run 的目标是别的 checkout，`run_checks` 会返回
+所以「自检全绿」只说明第 1 步通过。把第 1 步直接接到 `actions`，等于让人工批准这一步
+消失；这不是效率优化，是拆掉闸门。另一个容易忽略的点：13 项自检是**本仓库**的清单
+（`src/agent.py:46-60`）；如果 run 的目标是别的 checkout，`run_checks` 会返回
 `skipped` 并在审批 detail 里写「未跑」，而不是假装 0/0 通过
 （`src/agent.py:294-297`、`src/agent.py:327-337`）。
 
