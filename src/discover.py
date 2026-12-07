@@ -408,8 +408,10 @@ def run_scan(conn, repo: str, *, gather=None) -> int:
     A proposal is an approvals row with action "发现可做", event_id NULL and
     status waiting; detail has six fields (signal/key/title/why/repo/ref). An
     issue from a trusted author is not proposed -- it is enqueued as a
-    `discovered` event so the worker just does it, which is the whole point of
-    the trust list.
+    `github_issue` event so the worker just does it, which is the whole point of
+    the trust list. `github_issue` is the issue's identity, the same one
+    sources/github.py's poll uses (#124): two names for one GitHub issue would
+    mean two dedupe keys and two runs.
 
     The daily watermark is stamped with the START of the daily pass and written
     once the pass returns, matching github.py's poll: a source that fails still
@@ -434,12 +436,17 @@ def run_scan(conn, repo: str, *, gather=None) -> int:
 
     # Trusted issues bypass the proposal flow entirely: enqueue and let the
     # worker do the work. `allow_code` because "go do it" cannot be a task that
-    # only touches .md files; enqueue dedupes on (discovered, key).
+    # only touches .md files. The identity is `github_issue` + `<repo>#<number>`,
+    # exactly what sources/github.py's poll enqueues (#124): the issue's own
+    # identity, not a second one, so whichever path sees it first wins and the
+    # other is a duplicate.
     for raw in signals:
         if raw.get("signal") != "issue" or raw.get("author") not in trusted:
             continue
         number = raw.get("number")
-        db.enqueue(conn, "discovered", raw.get("key") or f"issue:{repo}:{number}", {
+        if number is None:  # no number = no identity to dedupe on
+            continue
+        db.enqueue(conn, "github_issue", f"{repo}#{number}", {
             "repo": repo,
             "number": number,
             "title": raw.get("title") or "",
@@ -749,11 +756,12 @@ def _selftest() -> int:
         "ci-failure:cmyyy/wick:11", "issue:cmyyy/wick:8",
         "dep:requests:2.0.0-2.31.0"], details
 
-    # 信任作者的 issue 不进 approvals，直接进 events 等 worker 去做。
+    # 信任作者的 issue 不进 approvals，直接进 events 等 worker 去做。身份是
+    # github_issue + <repo>#<number>，和 poll 同一条（#124）。
     events = scan_conn.execute("SELECT * FROM events").fetchall()
-    assert len(events) == 1 and events[0]["source_type"] == "discovered", \
+    assert len(events) == 1 and events[0]["source_type"] == "github_issue", \
         [dict(e) for e in events]
-    assert events[0]["source_id"] == "issue:cmyyy/wick:7", dict(events[0])
+    assert events[0]["source_id"] == "cmyyy/wick#7", dict(events[0])
     payload = json.loads(events[0]["payload"])
     assert payload["number"] == 7 and payload["author"] == "alice", payload
 
@@ -861,12 +869,43 @@ def _selftest() -> int:
     finally:
         approved_conn.close()
 
+    # 17. Poll and the trusted path must be ONE identity for one issue (#124).
+    # poll 先派一条 issue，免批路径随后扫到同一条：db.enqueue 必须判成重复，
+    # 库里只能有一行，且 poll 那条（带正文）原样保留。mutation：把 run_scan 里
+    # 免批入队的 source_type 改回 "discovered"，这里立刻变成两行。
+    from sources import github as github_source  # poll 的真实现，只换掉网络层
+
+    both = db.connect(":memory:")
+    try:
+        def one_issue(repo, since):
+            return [{"number": 7, "title": "坏掉的 X", "body": "正文来自 poll",
+                     "html_url": "https://x/7", "state": "open", "labels": [],
+                     "user": {"login": "alice"}}]
+
+        stats = github_source.poll(both, "cmyyy/wick", fetch=one_issue)
+        assert stats["created"] == 1, stats
+        try:
+            os.environ[TRUSTED_ENV] = "alice"  # same trusted author as the issue
+            run_scan(both, "cmyyy/wick", gather=fake_gather)
+        finally:
+            os.environ.pop(TRUSTED_ENV, None)
+
+        rows = both.execute("SELECT source_type, source_id, payload FROM events").fetchall()
+        assert len(rows) == 1, [dict(r) for r in rows]
+        assert rows[0]["source_type"] == "github_issue", dict(rows[0])
+        assert rows[0]["source_id"] == "cmyyy/wick#7", dict(rows[0])
+        assert json.loads(rows[0]["payload"])["body"] == "正文来自 poll", \
+            "poll 先到的那条不能被免批路径顶掉"
+    finally:
+        both.close()
+
     scan_conn.close()
 
     print("discover.py selftest OK: 优先级排序 / 同级保序 / 上限 3 / key 去重留首次 / "
           "信任作者过滤 issue / 随机不变量 / 坏输入不崩 / 四个信号源假数据 / "
           "run_scan 写 waiting 审批并返回新增数 / 同日只扫一次日更源 / 跨轮查重挡 rejected / "
-          "单个信号源失败不影响其他三个 / 批准转事件按 key 查重")
+          "单个信号源失败不影响其他三个 / 批准转事件按 key 查重 / "
+          "免批路径与 poll 共用 github_issue 身份")
     return 0
 
 

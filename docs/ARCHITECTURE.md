@@ -23,7 +23,7 @@ wick 是一个常驻进程加一个 SQLite 库。四张表（`events`、`deliver
 | `src/actions.py` | 批准之后的不可逆动作：commit / push / `gh pr create` | 不判断该不该做，调用者负责闸门 |
 | `src/outbox.py` | 把 `deliveries` 行真正发出去：原子占位、退避、终态 | 不生产内容 |
 | `src/cli.py` | 人这一侧：status / approvals / approve / reject / retry / enqueue | 不替 worker 干活 |
-| `src/discover.py` | 扫四类信号（CI / issue / dep / TODO）、排序去重、把提议写进 `approvals` | 不执行动作；免批作者的 issue 例外，直接 `enqueue` 成 `discovered` 事件 |
+| `src/discover.py` | 扫四类信号（CI / issue / dep / TODO）、排序去重、把提议写进 `approvals` | 不执行动作；免批作者的 issue 例外，直接 `enqueue` 成 `github_issue` 事件（和 poll 同一身份） |
 | `src/sources/github.py` | 轮询 GitHub issue，转成事件 | 不处理事件 |
 | `src/server.py` + `src/panel.html` | 面板与 HTTP API：读状态，以及 approve/reject（只写 `approvals` 行，不执行动作） | 不执行不可逆动作 |
 

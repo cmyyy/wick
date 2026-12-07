@@ -282,7 +282,7 @@ D9 的验收原本有一条「制造卡死的 handler，看门狗 3 分钟内放
 
 否决的方案：给 `events` 加 `status='proposed'` 或一个 `needs_approval` 列。那要动 `status` 的 CHECK 约束和 `claim_next` 的领取语义，而「等人点头」在 `approvals` 里已经有现成的状态机——两套表述迟早不一致。
 
-**二，免批名单 `WICK_TRUSTED_AUTHORS`，默认取 `WICK_REPO` 的 owner。** 判据是 **issue 是谁开的**，不是内容。名单内作者开的 issue 直接 `enqueue`（`source_type='discovered'`、`allow_code=True`），名单外作者的 issue 和所有扫出来的信号都先提议（`src/discover.py:335-347`、`src/discover.py:410-428`）。默认 owner 的理由很直接：已经拥有这个仓库的人开 issue，就是在说「做这个」，再问一次是多余。否决「按 label / 正文关键词判免批」——两者都能被伪造或误判，作者登录名是 API 给的客观字段。
+**二，免批名单 `WICK_TRUSTED_AUTHORS`，默认取 `WICK_REPO` 的 owner。** 判据是 **issue 是谁开的**，不是内容。名单内作者开的 issue 直接 `enqueue`（`source_type='github_issue'`、`source_id='<repo>#<number>'`、`allow_code=True`）——身份和 `sources/github.py` 的 poll 同一条，否则同一个 issue 会有两套 `dedupe_key`、被两条路径各派一次（`src/discover.py` 的 `run_scan`，#124）。名单外作者的 issue 和所有扫出来的信号都先提议（`src/discover.py:335-347`、`src/discover.py:410-428`）。默认 owner 的理由很直接：已经拥有这个仓库的人开 issue，就是在说「做这个」，再问一次是多余。否决「按 label / 正文关键词判免批」——两者都能被伪造或误判，作者登录名是 API 给的客观字段。
 
 **三，频率拆两个独立节奏。** `ci-failure` 每 tick 扫（一次 API 调用，时效强）；`issue` / `dep` / `todo` 每天一次，用 `meta` 表记 watermark `discover:<repo>:last_scan`（`src/discover.py:55-56`、`src/discover.py:401-406`）。watermark 写的是本轮**开始**时间，和 `github.py` 的 poll 同一个口径：一个源失败也成本天一次，崩在中间则下一 tick 重来。另三类按人的尺度变，每 tick 扫只是烧网络和额度。整段发现层挂在 `serve()` 的 `if repo:` 下（`src/worker.py:858-868`）：worker 不带 `--repo owner/name` 就不扫。
 
