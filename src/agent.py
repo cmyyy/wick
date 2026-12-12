@@ -71,6 +71,10 @@ NO_PROGRESS_RETRY = (
     "（没有历史进度：这是本任务的第 {attempt} 次尝试。上一次尝试没有留下记录——它可能中途"
     "被杀或超时；先自己确认当前状态，不要假设上一轮什么都没做。）"
 )
+# #148: the other half of "what has already happened". A task log says what this
+# task did; the delivered messages say what the USER already read -- and a second
+# run that sends the same receipt again is the duplicate the ticket is about.
+NO_DELIVERIES = "（没有最近投递记录）"
 # The only irreversible action this version asks permission for.
 _ACTION_LABEL = "提 PR"
 
@@ -100,14 +104,29 @@ def _no_progress(attempts: int) -> str:
     return NO_PROGRESS
 
 
+def _past_text(rows) -> str:
+    """One bullet per already-delivered message: `- 12-07 15:40 已提 PR #121`.
+
+    Rows come from progress.past_deliveries, which already clipped each body to
+    its first line. The bullets are the template's slot; an empty list renders
+    the "nothing sent yet" marker instead of a blank line.
+    """
+    return "\n".join(f"- {r.get('at', '')} {r.get('line', '')}".rstrip()
+                     for r in (rows or []) if r.get("line"))
+
+
 def _render(template: str, payload: dict,
-            progress: tuple[str, str] = ("", ""), attempts: int = 1,
-            **extra) -> str:
+            progress: tuple[str, str] = ("", ""), past=None,
+            attempts: int = 1, **extra) -> str:
     """Fill one template. `progress` is (index_text, task_text) from progress.load.
 
     Two slots, not one: the index describes OTHER in-flight tasks and must not
     be mistaken for this task's history. When task_text is empty the template's
     "first run" marker goes in -- a new task is never told it is a continuation.
+
+    `past` is progress.past_deliveries' rows: what the user already read. It is
+    a third slot rather than part of `progress` because it is not per-task and
+    not per-round -- it is one global "don't repeat this" list (#148).
 
     `attempts` comes from the claimed event and is what keeps that marker from
     lying after a killed attempt: attempt 2 with no notes is a retry, not a
@@ -134,14 +153,15 @@ def _render(template: str, payload: dict,
         body=payload.get("body") or "(正文为空)",
         progress_index=index_text or "（没有其他进行中的任务）",
         progress_task=task_text or _no_progress(attempts),
+        past_deliveries=_past_text(past) or NO_DELIVERIES,
         **extra,
     )
 
 
 def render_issue_prompt(payload: dict, progress: tuple[str, str] = ("", ""),
-                        attempts: int = 1) -> str:
+                        attempts: int = 1, past=None) -> str:
     """Read-only analysis prompt (D3)."""
-    return _render("issue.md", payload, progress, attempts=attempts)
+    return _render("issue.md", payload, progress, past, attempts=attempts)
 
 
 def _scope_text(payload: dict) -> str:
@@ -160,9 +180,9 @@ def _scope_text(payload: dict) -> str:
 
 def render_fix_prompt(payload: dict, worktree: Path, branch: str,
                       progress: tuple[str, str] = ("", ""),
-                      attempts: int = 1) -> str:
+                      attempts: int = 1, past=None) -> str:
     """Fix prompt pointing the agent at its own worktree (D4)."""
-    return _render("issue_fix.md", payload, progress, attempts=attempts,
+    return _render("issue_fix.md", payload, progress, past, attempts=attempts,
                    worktree=str(worktree), branch=branch,
                    scope=_scope_text(payload))
 
@@ -623,11 +643,14 @@ def _handle_event(conn, events) -> str:
     event = events[0]
     payload = _batch_payload(events)
     learned = progressmod.load(progressmod.task_id(event))
+    # #148: the run also needs to know what the user already read, or a retry of
+    # this very event sends the same receipt a second time.
+    past = progressmod.past_deliveries(conn)
     usage: dict = {}
     try:
         _set_phase(conn, event, "prompt")
         text = run_prompt(render_issue_prompt(payload, learned,
-                                              attempts=event["attempts"]),
+                                              attempts=event["attempts"], past=past),
                           usage=usage)
     except Exception as exc:
         # Same asymmetry as the fix path: a failed round is exactly what the
@@ -712,7 +735,8 @@ def _handle_issue_fix(conn, events) -> str:
         _set_phase(conn, event, "prompt")
         text = run_prompt(render_fix_prompt(payload, worktree, branch,
                                             progressmod.load(task),
-                                            attempts=event["attempts"]),
+                                            attempts=event["attempts"],
+                                            past=progressmod.past_deliveries(conn)),
                           cwd=worktree, timeout=FIX_TIMEOUT, usage=usage)
     except Exception as exc:  # still collect the diff before failing
         run_error = exc
@@ -941,6 +965,18 @@ def _selftest() -> int:
     # A real history still wins over the attempt number: nothing to warn about.
     assert "次尝试" not in render_issue_prompt(payload, (index, own), attempts=4)
 
+    # #148: the prompt must carry what the user was already told, and an empty
+    # list must render a marker rather than a blank slot. Both templates: the
+    # fix path is what actually opens PRs, so it needs the same guard.
+    pastrow = [{"at": "12-07 15:40", "line": "已提 PR #121（cancel 子命令）"}]
+    for rendered in (render_issue_prompt(payload, past=pastrow),
+                     render_fix_prompt(payload, wt_path, "b", past=pastrow)):
+        assert "## 最近已经告诉过用户的事（别重复报）" in rendered, rendered[:400]
+        assert "- 12-07 15:40 已提 PR #121（cancel 子命令）" in rendered, rendered[:400]
+    for rendered in (render_issue_prompt(payload),
+                     render_fix_prompt(payload, wt_path, "b")):
+        assert NO_DELIVERIES in rendered, "没有投递时该渲染标记，不该留空行"
+
     # The check list must actually run the new modules (else they rot unseen).
     assert ["src/progress.py"] in CHECKS, CHECKS
     assert ["src/discover.py"] in CHECKS, CHECKS
@@ -1074,6 +1110,72 @@ def _selftest() -> int:
             worker_mod.set_phase = real_set_phase
     conn.close()
 
+    # ---- #148: a retry must see that it already sent this receipt, and not
+    # send it again. Round 1's text becomes a delivery through the SAME call
+    # worker._collect makes (db.add_delivery, then the send marks it `sent`);
+    # round 2's prompt has to carry it. Drive the real handle_event so deleting
+    # the past_deliveries() call site (not just the formatter) goes red.
+    pconn = dbmod.connect(":memory:")
+    dbmod.enqueue(pconn, "github_issue", "cmyyy/wick#148",
+                  {"repo": "cmyyy/wick", "number": 148, "title": "别重复报"})
+    pevent = dbmod.claim_next(pconn, "w-past")
+    assert pevent is not None
+
+    receipt = ("已提 PR #121（cancel 子命令）\n\n判定：可处理\n\n"
+               "原因：...\n\n遗留 / 下一步：等 review")
+    fresh_text = "已处理，上一轮的结论已经发过，这次只说新增的部分。\n\n判定：可处理"
+
+    with tempfile.TemporaryDirectory() as td:
+        saved = (progressmod.PROGRESS_DIR, run_prompt, progressmod.past_deliveries)
+        progressmod.PROGRESS_DIR = Path(td) / "progress"
+        seen: list[str] = []
+
+        def recent_section(prompt: str) -> str:
+            """The「最近已经告诉过用户的事」block only -- not the task log.
+
+            Round 1's own report is in history too (it says the same thing), so a
+            substring test over the whole prompt would pass even with the
+            deliveries list empty and the mutation check would prove nothing.
+            """
+            _, sep, tail = prompt.partition("## 最近已经告诉过用户的事")
+            return tail.split("\n## ")[0] if sep else ""
+
+        def fake_past_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
+            seen.append(prompt)
+            # What the model is asked to do, and all this test stands in for: a
+            # run that reads "you already sent this" does not send it again.
+            if "已提 PR #121" in recent_section(prompt):
+                return fresh_text
+            return receipt
+
+        run_prompt = fake_past_run
+        try:
+            first = handle_event(pconn, pevent)
+            assert first == receipt, first[:200]
+            assert NO_DELIVERIES in seen[0], "第一次投递之前就有了历史"
+
+            did = dbmod.add_delivery(pconn, pevent["id"], first)
+            pconn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
+                          (dbmod.now(), did))
+            pconn.commit()
+
+            second = handle_event(pconn, pevent)   # what `cli.py retry` + a run does
+            assert "- " in seen[1] and "已提 PR #121（cancel 子命令）" in seen[1], \
+                f"第二轮看不到第一轮已经发过什么：{seen[1][:600]}"
+            assert second != first, "同一个事件跑了两次，第二次又发了一条一样的回执"
+
+            # Mutation, as the ticket asks for it: make past_deliveries return []
+            # and this very check must fail. No source edit needed -- the handler
+            # reads the function off the module.
+            progressmod.past_deliveries = lambda *a, **k: []
+            third = handle_event(pconn, pevent)
+            assert NO_DELIVERIES in seen[2], f"空历史没渲染出来：{seen[2][:400]}"
+            assert third == first, "past_deliveries 失效了，回执却没重复 —— 这条检查没测到东西"
+        finally:
+            (progressmod.PROGRESS_DIR, run_prompt,
+             progressmod.past_deliveries) = saved
+    pconn.close()
+
     # ---- fix path: through handle_issue_fix itself, because that is the default
     # WICK_MODE and therefore the main D7 path. The old test built its own render
     # call, so deleting the load() inside handle_issue_fix stayed green. Revert
@@ -1189,12 +1291,22 @@ def _selftest() -> int:
             assert NO_PROGRESS in fix_prompts[0], "第一轮不该有历史"
 
             trail.clear()
+            # #148: the fix path threads it too. Insert what round 1's notice
+            # would have become (worker._collect's add_delivery + the send), and
+            # the second prompt must show it -- without the call site in
+            # _handle_issue_fix, no bullet ever reaches it.
+            dbmod.add_delivery(fconn, fevent["id"],
+                               "针对 cmyyy/wick#12 outbox 重复投递\n判定：部分修复")
+            fconn.execute("UPDATE deliveries SET status='sent', sent_at=? "
+                          "WHERE body LIKE '针对 cmyyy/wick#12%'", (dbmod.now(),))
+            fconn.commit()
             handle_issue_fix(fconn, fevent)                 # round 2, same task
             assert trail == ["claim", "prompt", "checks", "approval", "done"], \
                 f"第二轮 fix 轨迹错了：{trail}"
             second = fix_prompts[1]
             for must in ("src/outbox.py", checks_line, "eval 用例还没补",
-                         "部分修复", "标记 sent 再提交"):
+                         "部分修复", "标记 sent 再提交",
+                         "针对 cmyyy/wick#12 outbox 重复投递"):
                 assert must in second, (must, second[:600])
             assert NO_PROGRESS not in second, "第二轮还说这是第一次运行"
 
@@ -1689,7 +1801,8 @@ def _selftest() -> int:
             "provider key 被一起剥掉了，hermes 会因为缺 key 起不来"
 
     print("agent.py selftest OK: 模板渲染 / 判定解析 / 进度两槽且不是权威 / 下次跟进入队与去重 / 自检真能失败 / "
-          "分析路径两轮看到上一轮报告 / fix 路径经 handle_issue_fix 注入上一轮文件·自检·遗留·patch / "
+          "分析路径两轮看到上一轮报告 / 已投递的事进 prompt 且同一事件两次不重发（past_deliveries 返回 [] 就重复）/ "
+          "fix 路径经 handle_issue_fix 注入上一轮文件·自检·遗留·patch / "
           "无编号不渲染 #? / number 为 null 时分支名与 prompt 里都没有 None / "
           "0 改动不写审批 / 闸门：只准 .md，.md 放行、非 md 拒绝、--allow-code 放行任意 / "
           "payload 的 repo_dir 真被传给了 sandbox.create / "
