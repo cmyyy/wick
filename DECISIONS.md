@@ -278,7 +278,7 @@ D9 的验收原本有一条「制造卡死的 handler，看门狗 3 分钟内放
 
 **问题不是样本不够，是被测对象不存在。** D9 第六条的误报率（「wick 认为该做、我认为不该做」）一直测不出来：库里 82 条投递全是人先想清楚再 `enqueue` 的任务，被派的任务本来就该做，所以误报率**结构性等于 0**，补到 200 条也是 0。分母里没有「wick 的自主判断」，这个数字就不是测量。发现层要补的正是这个输入：四类信号扫到东西，先以**提议**的形式摆到人面前（#33 的评论里记了当时的 8 条有效样本和 `github_issue` 源未开）。
 
-**一，提议落在 `approvals`，不进 `events`。** `events.pending` 会被 worker 直接领走（`claim_next` 只领 pending，`src/db.py:259-289`），一条提议写成 pending 等于「不用批准直接干」，而且会占住一个 handler 槽（`MAX_HANDLERS = 3`，`src/worker.py:54`）几天。`approvals` 本来就是「等人点头」的地方：`event_id` 可为 NULL、`action` 是自由文本、`status` 有 `waiting`（`src/db.py:117-128`），**表结构零改动**。行的形状是 `action="发现可做"`、`event_id=NULL`、`status="waiting"`，`detail` 六个字段 `signal` / `key` / `title` / `why` / `repo` / `ref`（`src/discover.py:52`、`src/discover.py:431-443`）。批准后由 worker 把 `detail` 转成一条 `events` 行（`source_type='discovered'`），走现有 claim / run 流程（#114；当前未合入 `main`，见下面「落地状态」）。
+**一，提议落在 `approvals`，不进 `events`。** `events.pending` 会被 worker 直接领走（`claim_next` 只领 pending，`src/db.py:259-289`），一条提议写成 pending 等于「不用批准直接干」，而且会占住一个 handler 槽（`MAX_HANDLERS = 3`，`src/worker.py:54`）几天。`approvals` 本来就是「等人点头」的地方：`event_id` 可为 NULL、`action` 是自由文本、`status` 有 `waiting`（`src/db.py:117-128`），**表结构零改动**。行的形状是 `action="发现可做"`、`event_id=NULL`、`status="waiting"`，`detail` 六个字段 `signal` / `key` / `title` / `why` / `repo` / `ref`（`src/discover.py:52`、`src/discover.py:431-443`）。批准后把 `detail` 转成一条 `events` 行（`source_type='discovered'`），走现有 claim / run 流程（#114 / PR #119，已合入 `main`，见下面「落地状态」）。
 
 否决的方案：给 `events` 加 `status='proposed'` 或一个 `needs_approval` 列。那要动 `status` 的 CHECK 约束和 `claim_next` 的领取语义，而「等人点头」在 `approvals` 里已经有现成的状态机——两套表述迟早不一致。
 
@@ -294,10 +294,10 @@ D9 的验收原本有一条「制造卡死的 handler，看门狗 3 分钟内放
 
 **七，不单独存 tier。** 严重度从 `signal` 派生——`SIGNALS` 元组的顺序就是排序本身（`src/discover.py:60-62`）。多存一个 `tier` 字段就是同一信息写两处，迟早不一致。
 
-**落地状态（2026-12-07）：**
+**落地状态（2026-12-08）：**
 
 - **已合入**：`scan_once` 纯逻辑（#113 / PR #115）、四类信号源 + `run_scan` + worker tick + 免批名单 + 跨轮去重（#116 / PR #117）。`src/discover.py` 已进 `--checks`（`src/agent.py:59`），13/13 通过。
-- **未合入**：批准「发现可做」后转 `events`、面板显示 `signal` / `why`（#114）。PR #119 仍是 OPEN，`e055be0` 不是 `main` 的祖先。**main 上的现状**：批准一条提议后，`process_approvals` 先过 `_refusal_reason`，`event_id=NULL` 读不到事件，于是 `mark_executed(error="事件不存在")` 并投递「审批 #N 未执行：事件不存在」——提议被批准但不会产生任务。在 PR #119 合入之前，不能把「批准提议就会开始做」当成已具备的能力。
+- **已合入**：批准「发现可做」后转 `events`、面板显示 `signal` / `why`（#114 / PR #119，merge commit `5699f1d`；`git merge-base --is-ancestor 5699f1d main` 通过）。CLI 的 `_decide`（`src/cli.py:315`）和面板 `POST /decide`（`src/server.py:557`）在批准时调用 `discover.enqueue_approved`（`src/discover.py:513`），`db.enqueue` 按 `(source_type, source_id)` 去重；worker 的 `process_approvals`（`src/worker.py:448`）只在两条 decide 路径都没入队时兜底，不会再落到 `_refusal_reason`。2026-12-08 用真实信号 + 临时库实测：批准一条 `issue:cmyyy/wick:140` 提议后，`events` 出现 `source_type='discovered'`、`source_id='issue:cmyyy/wick:140'` 的行，面板卡片显示「没人认领的 issue · cmyyy 开的 issue 还没关」。
 - **口径已定、数字未标**：误报率本身还没有样本（原票第六条）。得先让发现层真跑几天攒出提议，再按「提议总数」这个分母标。**不写「0% 达成」**——分母是 0 时它是恒真值，不是测量。
 - **与 spec 的已知差距**：信号表里 `issue` 写的是「open issue 里没人认领的」，`signals_issues` 现在取的是所有 open issue（`src/discover.py:171-196`），没有按 assignee 过滤；`dep` 只认 `requirements.txt` 里的 `pkg==version`（`src/discover.py:199-238`），而这个仓库还没有 `requirements.txt`，所以这一路当前产出为空。
 
