@@ -381,14 +381,15 @@ wick/
 
 ## 投递队列（outbox）
 
-事件处理的结果先写进 `deliveries`（`queued`），再由 outbox 真正发出去。**产生投递和发送是两步**：常驻 worker 每轮循环末尾自动 drain 一次，也可以手动发一轮：
+事件处理的结果分两类：**需要你**（要批准的动作、连续失败、预算用完）立刻写进 `deliveries`（`queued`）并发出；**进展**（完成回执、"PR 已开"）先攒在 `meta['outbox:digest_pending']`，每天第一次 drain（本地跨天后）合成一条摘要再发，也可以手动发：`python src/cli.py digest`。**产生投递和发送是两步**：常驻 worker 每轮循环末尾自动 drain 一次。
 
 ```
-python src/outbox.py --drain   # 发一轮，打印 {"sent":n,"failed":n,"retrying":n}
-python src/outbox.py           # 自检
+python src/cli.py digest      # 把攒下的进展立刻合成一条发出
+python src/outbox.py --drain  # 只发已排队的投递，打印 {"sent":n,"failed":n,"retrying":n}
+python src/outbox.py          # 自检
 ```
 
-状态机：`queued → sent`（送达）、`queued → queued`（失败，退避后重试）、`→ failed`（重试用尽，终态不再发）。**投递没有每日条数上限**：花钱这一步只由 `WICK_DAILY_BUDGET` 在领任务前卡一次，投递数由事件数决定（一个事件最多产生两三条结果通知）。`throttled` 保留在状态机和 `deliveries.status` 的 CHECK 约束里，只是为了让历史行还能读出，drain 不再产生也不会自动复活它。
+状态机：`queued → sent`（送达）、`queued → queued`（失败，退避后重试）、`→ failed`（重试用尽，终态不再发）。**投递没有每日条数上限**：花钱这一步只由 `WICK_DAILY_BUDGET` 在领任务前卡一次；进展按天合并，所以早上飞书的未读数由「需要你」的条数决定。`throttled` 保留在状态机和 `deliveries.status` 的 CHECK 约束里，只是为了让历史行还能读出，drain 不再产生也不会自动复活它。
 
 并发安全：发送前先用一条 `UPDATE ... WHERE status='queued' AND next_attempt_at <= <now> RETURNING *` **原子占位**，占位后的行 10 分钟内对其他 drain 不可见。所以常驻 worker 和手动 `--drain` 同时跑不会重复发送；万一 drain 发到一半崩了，租约到期后这行会自己回来重发。
 

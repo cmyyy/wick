@@ -252,8 +252,13 @@ def budget_state(conn) -> dict:
             "rate": spec["rate"], "halted": spent >= spec["usd"]}
 
 
-def _announce_budget_halt(state: dict) -> None:
-    """Log the halt once per day/cap change; repeated ticks stay quiet."""
+def _announce_budget_halt(conn, state: dict) -> None:
+    """Log the halt once per day/cap change, and deliver it as needs_you (#147).
+
+    Repeated ticks stay quiet: the budget is a "stop and look at this" message,
+    not a per-pass receipt, so it must reach the chat exactly once per day/cap.
+    A DB error costs the message, never the loop -- same rule as the heartbeat.
+    """
     global _budget_announced
     key = (state["cutoff"], state["budget"])
     if _budget_announced == key:
@@ -268,6 +273,13 @@ def _announce_budget_halt(state: dict) -> None:
         cap = f"{state['currency']} {state['amount']:g}（≈{approx}）"
     log.warning("今日已用 $%.2f 达到上限 %s（超支 $%.2f），暂停领活；明天零点自动恢复",
                 state["spent"], cap, state["spent"] - state["budget"])
+    try:
+        db.add_delivery(conn, None,
+                        f"[wick] 预算用完：今日已花 ${state['spent']:.2f}，"
+                        f"上限 {cap}。暂停领活，明天零点自动恢复。",
+                        kind="needs_you")
+    except sqlite3.Error as exc:
+        log.warning("预算报警没写进投递（下一轮重试）：%s", exc)
 
 
 def write_heartbeat(conn) -> None:
@@ -570,9 +582,12 @@ def process_approvals(conn) -> int:
             continue
         db.mark_executed(conn, row["id"],
                          extra={"url": result["url"], "commit": result["commit"]})
+        # #147: the human already said yes; "PR is open" is progress, not a
+        # question. It rides the daily digest instead of pinging on every merge.
         db.add_delivery(conn, row["event_id"],
                         f"已{dict(row)['action']}：{result['url']}\n"
-                        f"commit {result['commit']}（审批 #{row['id']} 已执行）")
+                        f"commit {result['commit']}（审批 #{row['id']} 已执行）",
+                        kind="progress")
         log.info("审批 %s 已执行: %s", row["id"], result["url"])
         ran += 1
     return ran
@@ -739,6 +754,24 @@ def _start_handler(conn, events, inflight: dict[int, dict]) -> None:
     threading.Thread(target=run, daemon=True, name=f"handler-{primary['id']}").start()
 
 
+def _result_kind(conn, ev) -> str:
+    """needs_you vs progress for one settled event (#147).
+
+    Two things need the human *now*: a health alarm (its whole purpose is to be
+    seen) and a finished run that queued an approval -- that message is the
+    question "open the PR?", and a daily digest would make it a day late.
+    Everything else (completion receipts, no-change runs, reports) is progress.
+    Coding the rule from what the run produced, not from wording, keeps a
+    rewritten notice from silently landing in the digest.
+    """
+    if ev["source_type"] == SELF_ALARM:
+        return "needs_you"
+    waiting = conn.execute(
+        "SELECT 1 FROM approvals WHERE event_id=? AND status='waiting' "
+        "AND executed_at IS NULL LIMIT 1", (ev["id"],)).fetchone()
+    return "needs_you" if waiting is not None else "progress"
+
+
 def _collect(conn, inflight: dict[int, dict]) -> int:
     """Settle every finished handler. Returns how many ended `done`.
 
@@ -760,7 +793,8 @@ def _collect(conn, inflight: dict[int, dict]) -> int:
                     log.warning("事件 %s 已被回收并转交（attempts=%s），丢弃本次结果",
                                 ev["id"], ev["attempts"])
                     continue
-                db.add_delivery(conn, ev["id"], entry["text"])
+                db.add_delivery(conn, ev["id"], entry["text"],
+                                kind=_result_kind(conn, ev))
                 processed += 1
                 log.info("done #%s %s:%s", ev["id"], ev["source_type"], ev["source_id"])
             continue
@@ -881,7 +915,7 @@ def run_once(conn, on_tick=None) -> int:
             _wait_any(inflight, HANDLER_SETTLE)
         state = budget_state(conn)
         if state["halted"]:
-            _announce_budget_halt(state)
+            _announce_budget_halt(conn, state)
             if not inflight:
                 return processed
             continue
@@ -1193,12 +1227,18 @@ def _selftest() -> int:
         assert {r["status"]: r["c"] for r in rows} == {"done": 2}, rows
 
         deliveries = conn.execute("SELECT body FROM deliveries ORDER BY id").fetchall()
-        assert len(deliveries) == 2, deliveries
-        assert "cmyyy/wick#1" in deliveries[0]["body"], deliveries[0]["body"]
-        # run_once only produces deliveries; outbox.drain is what sends them.
+        # #147: a plain completion is progress, so it is parked in meta instead
+        # of queued one message per event; drain would otherwise send both.
+        assert deliveries == [], deliveries
         assert conn.execute(
             "SELECT COUNT(*) c FROM deliveries WHERE status='queued'"
-        ).fetchone()["c"] == 2
+        ).fetchone()["c"] == 0
+        raw_pending = db.get_meta(conn, db.DIGEST_PENDING)
+        assert raw_pending is not None, "完成回执没进摘要队列"
+        pending = json.loads(raw_pending)
+        assert len(pending) == 2, pending
+        assert "cmyyy/wick#1" in outbox.digest_message(conn, pending), \
+            outbox.digest_message(conn, pending)
 
         # An empty queue does nothing.
         assert run_once(conn) == 0
@@ -1330,6 +1370,12 @@ def _selftest() -> int:
             f"被预算挡下的事件必须仍是 pending 且没被领取: {dict(row)}"
         halts = [r for r in caught if "暂停领活" in r.getMessage()]
         assert len(halts) == 1, f"预算日志该只打一次，实际打了 {len(halts)} 次"
+        # #147: a halt is needs_you, so it becomes a delivery row at once --
+        # once per day/cap, not once per tick.
+        budget_rows = conn.execute(
+            "SELECT body FROM deliveries WHERE body LIKE '%预算用完%'").fetchall()
+        assert len(budget_rows) == 1, [dict(r) for r in budget_rows]
+        assert "暂停领活" in budget_rows[0]["body"], budget_rows[0]["body"]
         # It is the parked row the test is about; leaving it pending would let
         # the rest of the selftest drain it once the cap is raised again.
         conn.execute("DELETE FROM events WHERE source_id='budget-blocked'")
@@ -1441,7 +1487,11 @@ def _selftest() -> int:
             got = (tmp / "got.txt").resolve()
             e2e = db.connect(tmp / "e2e.db")
             try:
-                db.enqueue(e2e, "manual", "e2e-1", {"title": "端到端"})
+                # #147: a completion is progress and stays parked, so the one
+                # delivery this test must see sent has to be a needs_you event.
+                # A health alarm is exactly that: it is meant to interrupt.
+                db.enqueue(e2e, SELF_ALARM, "e2e-1",
+                           {"title": "端到端", "text": "[test] 处理了 e2e-1"})
                 saved_cmd = os.environ.get("WICK_SEND_CMD")
                 saved_sleep = time.sleep
                 os.environ["WICK_SEND_CMD"] = (
@@ -1645,10 +1695,10 @@ def _selftest() -> int:
             agentmod.handle_event, agentmod.handle_issue_fix = real_agent_event, real_agent_fix
         row = conn.execute("SELECT status FROM events WHERE source_id='fu-1'").fetchone()
         assert row["status"] == "done", dict(row)
-        fu_body = conn.execute(
-            "SELECT body FROM deliveries WHERE event_id="
-            "(SELECT id FROM events WHERE source_id='fu-1')").fetchone()
-        assert fu_body is not None and fu_body["body"].startswith("[替身]"), fu_body
+        # #147: a completion is progress now, so the text is parked, not queued.
+        parked = json.loads(db.get_meta(conn, db.DIGEST_PENDING) or "[]")
+        fu_entry = [e for e in parked if e.get("body", "").startswith("[替身]")]
+        assert fu_entry, parked
         want_path = f"{'analyze' if FIX_MODE == 'analyze' else 'fix'}:fu-1"
         assert seen_run == [want_path], f"followup 没走到 agent 的 {want_path} 路径: {seen_run}"
 
@@ -2179,8 +2229,14 @@ def _selftest() -> int:
     assert len(batch_calls) == 1 and len(batch_calls[0]) == 3, batch_calls
     rows = bconn.execute("SELECT status FROM events").fetchall()
     assert {r["status"] for r in rows} == {"done"}, [dict(r) for r in rows]
-    assert bconn.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"] == 3, \
-        "批量里每条事件都该有投递"
+    # #147: three completions are three digest entries and zero chat messages --
+    # one receipt per event is exactly the pile this ticket removes.
+    assert bconn.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"] == 0, \
+        "批量完成不该逐条投递"
+    batch_parked = json.loads(db.get_meta(bconn, db.DIGEST_PENDING) or "[]")
+    assert len(batch_parked) == 3, batch_parked
+    assert [e["event_id"] for e in batch_parked] == batch_calls[0], \
+        (batch_parked, batch_calls)
     bconn.close()
 
     # One failed run fails every row it claimed: they share that one result.
