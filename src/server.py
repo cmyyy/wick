@@ -836,7 +836,8 @@ def _selftest() -> int:
                 assert word not in html, f"面板文案里还留着「{word}」"
 
             # ---- #114 「发现可做」卡片：signal 翻成中文，why 原样显示 ----
-            for label in ("CI 红了", "没人认领的 issue", "依赖过期", "代码里的 TODO"):
+            # 两种 signal 是 #146 之后剩下的全部（issue / todo 已砍掉）。
+            for label in ("CI 红了", "依赖过期"):
                 assert label in html, f"面板缺信号文案「{label}」"
             assert "SIGNAL_LABEL" in html and "function approvalWhy(a)" in html, \
                 "「发现可做」卡片要按 signal 出中文并显示 why"
