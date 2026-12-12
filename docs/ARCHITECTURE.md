@@ -11,8 +11,8 @@
 
 ## 0. 一张地图
 
-wick 是一个常驻进程加一个 SQLite 库。四张表（`events`、`deliveries`、`approvals`、
-`meta`）加几个模块各自负责一段，边界由「谁能写什么状态」划开，而不是由目录划开。
+wick 是一个常驻进程加一个 SQLite 库。五张表（`events`、`deliveries`、`approvals`、
+`meta`、`worker_leases`）加几个模块各自负责一段，边界由「谁能写什么状态」划开，而不是由目录划开。
 
 | 文件 | 负责什么 | 不负责什么 |
 |---|---|---|
@@ -36,7 +36,7 @@ README 里的「五个原语」在这份文档里的落点：
 
 | 原语 | 代码入口 | 落盘 | 本文 |
 |---|---|---|---|
-| **事件收件箱** | `db.enqueue` / `db.claim_next` / `worker.run_once` | `events` 表 | §1、§2 |
+| **事件收件箱** | `db.enqueue` / `db.claim_next` / `db.claim_batch` / `worker.run_once` | `events` 表 | §1、§2 |
 | **定时器** | `events.due_at` + `db.claim_next`；`cli.cmd_schedule` / `agent._queue_followup` | `events.due_at` | §1.1、§1.2、§8.1 |
 | **记忆** | `progress.load` / `progress.append`（`WICK_PROGRESS_DIR`） | `~/.wick/progress/index.md` + `<task>.md` | §8.2 |
 | **权限** | `db.request_approval` / `worker.process_approvals` / `actions.execute_approval` | `approvals` 表 | §4 |

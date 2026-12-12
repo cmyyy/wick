@@ -352,7 +352,7 @@ wick/
 ├── DECISIONS.md       20 条关键决策 + 理由（防止后面改主意）
 ├── ROADMAP.md         10 个工作日排期
 ├── src/
-│   ├── db.py          四张表 schema（events/deliveries/approvals/meta）+ 去重 + due_at 定时
+│   ├── db.py          五张表 schema（events/deliveries/approvals/meta/worker_leases）+ 去重 + due_at 定时
 │   ├── worker.py      inbox 消费者（独立进程）+ 租约（崩溃恢复 ≤90s）+ 看门狗 + 发现扫描
 │   ├── agent.py       一次 run：起 hermes 子进程、判定、写审批
 │   ├── sandbox.py     一次性 worktree 的创建与 diff
