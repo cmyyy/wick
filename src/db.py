@@ -440,7 +440,10 @@ def claim_batch(conn: sqlite3.Connection, worker_id: str, limit: int, *,
     if head is None:
         return []
     group = head["source_type"]
-    n = 1 if group == "manual" else max(1, limit)
+    # manual is one intention; a self_alarm (#144) is one fact whose text is the
+    # message. Merging either would run the wrong prompt, or deliver one joined
+    # sentence N times.
+    n = 1 if group in ("manual", "self_alarm") else max(1, limit)
     rows = conn.execute(
         "UPDATE events SET status='running', worker_id=?, heartbeat_at=?, "
         "attempts=attempts+1, updated_at=? "

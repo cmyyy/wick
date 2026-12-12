@@ -254,12 +254,19 @@ def _default_gather(name: str, repo: str) -> list[dict]:
     return []
 
 
-def _gather_one(gather, name: str, repo: str) -> list[dict]:
-    """One source, isolated: a dead network costs a stderr line, not the scan."""
+def _gather_one(gather, name: str, repo: str, on_error=None) -> list[dict]:
+    """One source, isolated: a dead network costs a stderr line, not the scan.
+
+    `on_error(name, exc)` exists because isolation is this function's job (#146):
+    the exception must not travel up to the resident loop, so a caller that wants
+    to count consecutive failures (#144) needs a callback rather than a raise.
+    """
     try:
         batch = gather(name, repo) or []
     except Exception as exc:  # noqa: BLE001 - unattended loop: log and move on
         print(f"discover: {name} 信号源失败，本轮跳过：{exc}", file=sys.stderr)
+        if on_error is not None:
+            on_error(name, exc)
         return []
     return [raw for raw in batch if isinstance(raw, dict)]
 
@@ -309,7 +316,7 @@ def _approval_seen(conn, key: str) -> bool:
     return row is not None
 
 
-def run_scan(conn, repo: str, *, gather=None) -> int:
+def run_scan(conn, repo: str, *, gather=None, on_error=None) -> int:
     """Gather real signals and record the new proposals. Returns how many.
 
     A proposal is an approvals row with action "发现可做", event_id NULL and
@@ -324,19 +331,21 @@ def run_scan(conn, repo: str, *, gather=None) -> int:
     once the pass returns, matching github.py's poll: a source that fails still
     costs one attempt per day, not one attempt per tick, and a crash mid-pass
     retries next tick. `gather` is injectable so the self-check never runs gh or
-    hits PyPI.
+    hits PyPI; `on_error(name, exc)` reports each failed source without touching
+    the return value, which is how the resident worker counts consecutive
+    failures (#144) that isolation deliberately keeps from raising.
     """
     gather = gather or _default_gather
 
     signals: list[dict] = []
     for name in EVERY_TICK_SIGNALS:
-        signals.extend(_gather_one(gather, name, repo))
+        signals.extend(_gather_one(gather, name, repo, on_error))
 
     watermark_key = f"discover:{repo}:last_scan"
     if _daily_due(conn, watermark_key):
         started = db.now()  # poll-start, like github.py: no gap, at most one redundant day
         for name in DAILY_SIGNALS:
-            signals.extend(_gather_one(gather, name, repo))
+            signals.extend(_gather_one(gather, name, repo, on_error))
         db.set_meta(conn, watermark_key, started)
 
     trusted = trusted_authors(repo)
@@ -670,10 +679,15 @@ def _selftest() -> int:
     flaky = db.connect(":memory:")
     try:
         err = io.StringIO()
+        reported: list[tuple[str, str]] = []
         with contextlib.redirect_stderr(err):
-            n4 = run_scan(flaky, "cmyyy/wick", gather=flaky_gather)
+            n4 = run_scan(flaky, "cmyyy/wick", gather=flaky_gather,
+                          on_error=lambda name, exc: reported.append((name, str(exc))))
         assert n4 == 1, n4  # ci only
         assert "dep" in err.getvalue() and "网断了" in err.getvalue(), err.getvalue()
+        # #144: the same failure is reported to the caller, so the resident
+        # worker can count it -- isolation stays here, the counting is upward.
+        assert reported == [("dep", "网断了")], reported
         keys = {json.loads(r["detail"])["key"] for r in
                 flaky.execute("SELECT detail FROM approvals").fetchall()}
         assert keys == {"ci-failure:cmyyy/wick:11"}, keys

@@ -83,6 +83,25 @@ HEARTBEAT_KEY = "worker:heartbeat"
 # look the same from here, so the display says "可能已死" rather than "已死".
 HEARTBEAT_STALE = 60
 
+# #144: a failure that only reaches the log is invisible -- nobody reads the log
+# at 7am. GitHub polling, discovery and the worker's own absence each get one
+# visible event instead, with the same weight in the queue as real work.
+SELF_ALARM = "self_alarm"
+# Three consecutive failures, not one: a single hiccup is a hiccup, the third is
+# an outage. Counted in memory only -- a restart starts over, because a fresh
+# process has no evidence of what the last one saw.
+FAIL_ALARM_THRESHOLD = 3
+# How old the previous beat must be before the next start calls that worker dead.
+# The pulse is every HEARTBEAT_INTERVAL (30s), so an hour is 120 missed beats: a
+# normal restart takes seconds and must stay quiet, a taskkill or a power cut is
+# measured in hours.
+DEAD_ALARM_GAP = 3600
+# Last time each external source came back with an answer. Written on success so
+# `status` can say how stale the readout is, and the recovery alarm can say what
+# the outage covered.
+POLL_OK_KEY = "poll:last_ok"
+SCAN_OK_KEY = "scan:last_ok"
+
 # #52: which phase the one running event is in. The heartbeat only proves the
 # process is alive; the phase proves it is moving. One meta key, overwritten at
 # every transition -- no events column, because a phase describes only the event
@@ -396,6 +415,13 @@ def handle(conn, event) -> str:
     same prompt fields, so they take the same path. Anything else raises: a
     returned placeholder string used to be read as success and delivered (#76).
     """
+    if event["source_type"] == SELF_ALARM:
+        # The alarm IS the message (#144): no model run, no worktree, no spend.
+        # Routing it through SUPPORTED_SOURCES would hand a health notice to the
+        # agent as if it were a task -- the opposite of a visible alarm.
+        payload = json.loads(event["payload"] or "{}")
+        return payload.get("text") or payload.get("title") or SELF_ALARM
+
     if event["source_type"] in SUPPORTED_SOURCES:
         # manual is a task I queued by hand (cli.py enqueue, #30); followup is
         # just an event with a due time (#14), its payload title being the task.
@@ -870,6 +896,119 @@ def run_once(conn, on_tick=None) -> int:
         _start_handler(conn, evs, inflight)
 
 
+def _parse_stamp(raw: str | None) -> datetime | None:
+    """A stored meta timestamp as a tz-aware datetime; None when unreadable."""
+    if not raw:
+        return None
+    try:
+        at = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def read_last_ok(conn, key: str) -> datetime | None:
+    """When one external source last succeeded (#144), or None if never."""
+    return _parse_stamp(db.get_meta(conn, key))
+
+
+def _alarm(conn, source_id: str, title: str) -> int | None:
+    """Queue one visible self_alarm event; None when that alarm already exists.
+
+    It rides the ordinary queue instead of a direct delivery on purpose: the
+    outbox, its retries and its "gave up" state are what already make a message
+    arrive. No `kind` field exists yet (the C ticket), so none is invented here:
+    the alarm is a normal event whose payload is its own text.
+    """
+    event_id, created = db.enqueue(conn, SELF_ALARM, source_id,
+                                   {"title": title, "text": title})
+    if created:
+        log.warning("self_alarm 入队：%s", title)
+    return event_id if created else None
+
+
+class SourceHealth:
+    """Consecutive failures of one external source, and the alarm that shows them.
+
+    #144: poll_github and run_scan used to fail into log.exception, which nobody
+    reads in the morning. Three failures in a row queue a self_alarm event; the
+    first success after that queues the recovery, because "how much did I miss"
+    is the other half of an outage.
+
+    The counter lives in memory. A restart starts over, and that is the honest
+    reading: a new process has no evidence of what the last one saw.
+    """
+
+    def __init__(self, conn, name: str, ok_key: str):
+        self.conn = conn
+        self.name = name
+        self.ok_key = ok_key
+        self.fails = 0
+        self.alarmed = False
+        self.since: str | None = None   # stamp of the first failure in this run
+
+    def record(self, exc: BaseException | None) -> None:
+        """Feed one pass: an exception means it failed, None means it answered.
+
+        A DB error inside this bookkeeping costs the alarm, never the worker --
+        the same rule write_heartbeat follows, because a locked DB must not turn
+        a health readout into a crash loop.
+        """
+        try:
+            if exc is None:
+                self._succeeded()
+            else:
+                self._failed(exc)
+        except sqlite3.Error as db_exc:
+            log.warning("%s 的健康状态没写进去（下一轮重试）：%s", self.name, db_exc)
+
+    def _succeeded(self) -> None:
+        previous = read_last_ok(self.conn, self.ok_key)
+        db.set_meta(self.conn, self.ok_key, db.now())
+        if self.alarmed:
+            base = previous or _parse_stamp(self.since)
+            missed = 0.0 if base is None else (
+                datetime.now(timezone.utc) - base).total_seconds()
+            _alarm(self.conn, f"{self.name}:recovered:{db.now()}",
+                   f"{self.name} 恢复了：断线期间漏了 {missed / 3600:.1f} 小时")
+        self.fails = 0
+        self.alarmed = False
+        self.since = None
+
+    def _failed(self, exc: BaseException) -> None:
+        self.fails += 1
+        if self.since is None:
+            self.since = db.now()
+        if self.alarmed or self.fails < FAIL_ALARM_THRESHOLD:
+            return
+        self.alarmed = True
+        summary = " ".join(str(exc).split())[:200] or exc.__class__.__name__
+        _alarm(self.conn, f"{self.name}:down:{self.since}",
+               f"{self.name} 连续失败 {self.fails} 次：{summary}")
+
+
+def _check_previous_worker(conn) -> int | None:
+    """Report the previous worker's death, if it died (#144).
+
+    Nothing can run inside a process that gets taskkilled or loses power, so the
+    only code that can notice its death is the next start: this runs once, before
+    the loop's first beat overwrites the evidence. Returns the alarm's event id,
+    or None when the last beat is recent enough to be a normal restart.
+    """
+    beat = read_heartbeat(conn)
+    if beat is None:
+        return None
+    gap = (datetime.now(timezone.utc) - beat["at"]).total_seconds()
+    if gap <= DEAD_ALARM_GAP:
+        return None
+    waiting = conn.execute(
+        "SELECT COUNT(*) c FROM events WHERE status='pending'").fetchone()["c"]
+    title = (f"worker 断了 {gap / 3600:.1f} 小时（上次心跳 "
+             f"{beat['at'].strftime('%Y-%m-%d %H:%M:%S')} UTC），"
+             f"期间队列里 {waiting} 条没人接")
+    return _alarm(conn, f"dead:{beat['at'].isoformat()}", title)
+
+
 def poll_github(conn, repo: str) -> dict:
     """One GitHub poll, isolated so a network failure cannot kill the worker."""
     from sources import github
@@ -894,8 +1033,20 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
     if n:
         log.warning("回收了 %s 条心跳超时的事件", n)
 
+    # #144: the previous worker's silence is the one thing only the next start
+    # can see. Deliberately before the loop's first beat, which erases it.
+    try:
+        _check_previous_worker(conn)
+    except sqlite3.Error as exc:
+        log.warning("检查上次 worker 心跳失败：%s", exc)
+
     log.info("worker 启动 worker=%s，轮询间隔 %ss，库=%s，仓库=%s",
              WORKER_ID, interval, db.DEFAULT_DB, repo or "(不轮询)")
+
+    # #144: one counter per external source, memory only, so an outage becomes
+    # one visible event instead of a log line nobody reads.
+    poll_health = SourceHealth(conn, "GitHub 轮询", POLL_OK_KEY)
+    scan_health = SourceHealth(conn, "发现扫描", SCAN_OK_KEY)
 
     def _deliver() -> None:
         """One outbox drain: producing a delivery is not sending it, and a lost
@@ -947,21 +1098,34 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
         if repo and time.time() >= next_poll:
             try:
                 poll_github(conn, repo)
-            except Exception:  # a flaky network must not stop event consumption
+            except Exception as exc:  # a flaky network must not stop event consumption
                 log.exception("GitHub 轮询失败，%ss 后重试", github_interval)
+                poll_health.record(exc)
+            else:
+                poll_health.record(None)
             next_poll = time.time() + github_interval
 
         # #116: discovery rides the resident tick. run_scan isolates each signal
         # source itself; this guard is only for DB errors, which must cost a tick
         # rather than the worker. CI is gathered every pass, the other three are
-        # gated by run_scan's daily watermark.
+        # gated by run_scan's daily watermark. #144: the per-source exceptions
+        # cannot reach this frame -- isolation is run_scan's job -- so on_error
+        # is what feeds the consecutive-failure counter.
         if repo:
+            found = 0
+            errors: list[str] = []
+
+            def _scan_error(name, exc, _errors=errors):
+                _errors.append(f"{name}: {exc}")
+
             try:
-                found = discover.run_scan(conn, repo)
-                if found:
-                    log.info("发现 %s 条可做提议（approvals 里等待决定）", found)
-            except Exception:
+                found = discover.run_scan(conn, repo, on_error=_scan_error)
+            except Exception as exc:
                 log.exception("发现扫描失败，下一轮重试")
+                errors.append(str(exc) or exc.__class__.__name__)
+            scan_health.record(RuntimeError("; ".join(errors)) if errors else None)
+            if found:
+                log.info("发现 %s 条可做提议（approvals 里等待决定）", found)
 
         if process_approvals(conn):
             continue  # an approved action just produced deliveries; drain the queue too
@@ -2042,6 +2206,70 @@ def _selftest() -> int:
     assert len(batch_calls) == 3 and all(len(ids) == 1 for ids in batch_calls), batch_calls
     mbc.close()
 
+    # #144: a failure that reaches no human is the bug. One and two consecutive
+    # failures stay quiet, the third queues a visible self_alarm event; the next
+    # success queues the recovery and says how much time the outage covered.
+    hc = db.connect(":memory:")
+    health = SourceHealth(hc, "GitHub 轮询", POLL_OK_KEY)
+    poll_exc = RuntimeError("HTTP_PROXY 指向死端口 127.0.0.1:1")
+    health.record(poll_exc)
+    health.record(poll_exc)
+    assert hc.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 0, \
+        "只失败 1、2 次不该报警"
+    health.record(poll_exc)
+    alarms = hc.execute("SELECT id, source_type, payload FROM events ORDER BY id").fetchall()
+    assert len(alarms) == 1 and alarms[0]["source_type"] == SELF_ALARM, \
+        [dict(a) for a in alarms]
+    alarm_text = json.loads(alarms[0]["payload"])["title"]
+    assert "连续失败 3 次" in alarm_text and "127.0.0.1:1" in alarm_text, alarm_text
+    # One outage, one alarm: the fourth and fifth failures must not re-alarm.
+    health.record(poll_exc)
+    health.record(poll_exc)
+    assert hc.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 1
+    # Recovery names the gap. The last success is backdated two hours first, so
+    # the hour count is a measurement rather than a zero.
+    old_ok = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec="seconds")
+    db.set_meta(hc, POLL_OK_KEY, old_ok)
+    health.record(None)
+    rows = hc.execute("SELECT source_type, payload FROM events ORDER BY id").fetchall()
+    assert len(rows) == 2 and {r["source_type"] for r in rows} == {SELF_ALARM}, rows
+    recovered = json.loads(rows[1]["payload"])["text"]
+    assert "恢复" in recovered and "2.0 小时" in recovered, recovered
+    assert read_last_ok(hc, POLL_OK_KEY) is not None, "成功没有写 last_ok"
+    # The alarm is its own message: handle() must not hand a health notice to the
+    # agent as a task (the selftest's stub would answer "[test] ...").
+    alarm_event = hc.execute("SELECT * FROM events WHERE id=?", (alarms[0]["id"],)).fetchone()
+    assert handle(hc, alarm_event) == alarm_text, handle(hc, alarm_event)
+    # Two due self_alarms must not be merged into one claim either: the joined
+    # text would then be delivered once per event.
+    pair = db.connect(":memory:")
+    db.enqueue(pair, SELF_ALARM, "pair-1", {"title": "甲"})
+    db.enqueue(pair, SELF_ALARM, "pair-2", {"title": "乙"})
+    assert len(db.claim_batch(pair, "w-alarm", 3)) == 1, "两条 self_alarm 被并成了一次领取"
+    pair.close()
+    hc.close()
+
+    # #144: nothing can record its own kill, so the NEXT start reports the gap:
+    # two hours of silence with one pending event, versus the 30s of a restart.
+    dead = db.connect(":memory:")
+    beat_stamp = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec="seconds")
+    db.set_meta(dead, HEARTBEAT_KEY, f"old#1|fix|{beat_stamp}")
+    db.enqueue(dead, "manual", "left-behind", {"title": "没人接的票"})
+    assert _check_previous_worker(dead) is not None, "2 小时前的心跳应该报 worker 断了"
+    dead_title = json.loads(dead.execute(
+        "SELECT payload FROM events WHERE source_type=?",
+        (SELF_ALARM,)).fetchone()["payload"])["title"]
+    assert "worker 断了 2.0 小时" in dead_title, dead_title
+    assert "1 条没人接" in dead_title, dead_title
+    dead.close()
+
+    fresh = db.connect(":memory:")
+    fresh_stamp = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(timespec="seconds")
+    db.set_meta(fresh, HEARTBEAT_KEY, f"old#2|fix|{fresh_stamp}")
+    assert _check_previous_worker(fresh) is None, "正常重启（心跳 30s 前）不该报警"
+    assert fresh.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 0
+    fresh.close()
+
     print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / "
           "预算币种解析与 ≈ 换算、未知币种报错、WICK_FX 覆盖 / "
           "日预算低于照常领、达到即停且仍 pending、在跑的跑完仍记账、0 硬停、日志只一次 / "
@@ -2052,7 +2280,8 @@ def _selftest() -> int:
           "卡死期间排队的投递照常发出 / "
           "超时首次回 pending、二次 failed / 看门狗让出槽位 / 超时原因链两种包装 / "
           "--once 回收且暂停真挡住 / 审批三道门 / 审批成功后 url 与 commit 回流 detail / "
-          "常驻循环真发出投递 / 常驻循环真写心跳 / 长跑期间心跳不停（0.15s 内 ≥2 次且受节流）")
+          "常驻循环真发出投递 / 常驻循环真写心跳 / 长跑期间心跳不停（0.15s 内 ≥2 次且受节流）/ "
+          "#144 连续失败第三次才报警、恢复报断线时长、1/2 次不打扰、上次心跳 2 小时才报 worker 断了")
 
 
     return 0
