@@ -25,9 +25,17 @@ GH_CANDIDATES = [
 # both, hence a per-program NO_PROXY instead of a global one.
 # Empty string means "leave the env alone".
 PROXY = os.environ.get("WICK_GITHUB_PROXY", "http://127.0.0.1:7890")
-# The one host `gh` must bypass the proxy for. Only `gh` gets it: git needs the
+# The host `gh` must bypass the proxy for. Only `gh` gets it: git needs the
 # proxy for github.com, and excluding both would break the push instead.
 GH_DIRECT_HOST = "api.github.com"
+# What a child that runs the agent must not inherit (#149). wick's own use of
+# these is here -- the API token for issue polling, the webhook HMAC key, the
+# delivery target -- and the agent needs none of them. Names, not a pattern:
+# see `_child_env` for why a TOKEN|KEY|SECRET rule is wrong in both directions.
+AGENT_SECRET_NAMES = frozenset({
+    "GITHUB_TOKEN", "GH_TOKEN", "WICK_GITHUB_TOKEN",
+    "WICK_HOOK_SECRET", "FEISHU_HOME_CHANNEL",
+})
 
 
 def _gh_bin() -> str:
@@ -45,15 +53,35 @@ def _is_gh(argv0: str) -> bool:
     return Path(argv0).name.lower().removesuffix(".exe") == "gh"
 
 
-def _child_env(argv0: str) -> dict:
+def _child_env(argv0: str | None = None, *, strip_agent_secrets: bool = False) -> dict:
     """Env for one child process, keyed on the program it runs.
 
     `git push` keeps the proxy (github.com is only reachable through it); `gh`
     gets NO_PROXY=api.github.com so it talks to the API directly (#40 T1). Both
-    keep HTTPS_PROXY -- the fix is an exemption, not a removal.
+    keep HTTPS_PROXY -- the fix is an exemption, not a removal. `argv0=None`
+    means "no program-specific proxy rule": used by callers that only want the
+    scrubbed env.
+
+    `strip_agent_secrets=True` is for children that run the agent (#149):
+    the host agent (`hermes -z`) and the self-checks. It removes exactly the
+    names in `AGENT_SECRET_NAMES` and nothing else -- an allowlist of names to
+    drop, not a pattern, because provider keys are spelled DEEPSEEK_API_KEY,
+    ANTHROPIC_API_KEY, LLM_API_KEY, ... so any TOKEN|KEY|SECRET rule is either
+    leaky (misses the next provider) or takes the host's model key away and
+    stops every run from starting. The agent never needs wick's own five.
+    `_run` leaves the default on purpose: `git push` / `gh pr create` are the
+    main process spending its own credentials, not the agent's.
+
+    env 剥离降低的是顺手拿到，不是拿不到——agent 与主进程同用户，仍然可以读
+    ~/.wick/、profile 配置和主树里的 .env，真隔离要换用户或容器，本票不做。
     """
     env = {**os.environ}
-    if not PROXY:
+    if strip_agent_secrets:
+        # Case-insensitive: Windows treats gh_token and GH_TOKEN as one name,
+        # so a lowercase spelling would otherwise walk straight through.
+        for key in [k for k in env if k.upper() in AGENT_SECRET_NAMES]:
+            del env[key]
+    if argv0 is None or not PROXY:
         return env
     env.setdefault("HTTPS_PROXY", PROXY)
     env.setdefault("HTTP_PROXY", PROXY)
@@ -667,6 +695,21 @@ def _selftest() -> int:
         # Both still see the proxy: T1 is an exemption for one host, not "drop it".
         assert gh_env.get("HTTPS_PROXY") and git_env.get("HTTPS_PROXY"), (
             f"两边都应该拿到代理：gh={gh_env.get('HTTPS_PROXY')!r} git={git_env.get('HTTPS_PROXY')!r}")
+        # #149: the agent's scrub must NOT apply here. `gh pr create` is the main
+        # process spending its own token, not the agent -- taking GH_TOKEN away
+        # would break the approval path silently, only on machines that export it.
+        with tempfile.TemporaryDirectory() as td2:
+            prior_token = os.environ.get("GH_TOKEN")
+            os.environ["GH_TOKEN"] = "probe-token"
+            try:
+                kept = _env_of(_run([_stub_program(Path(td2), "gh")], td2))
+            finally:
+                if prior_token is None:
+                    os.environ.pop("GH_TOKEN", None)
+                else:
+                    os.environ["GH_TOKEN"] = prior_token
+        assert kept.get("GH_TOKEN") == "probe-token", (
+            f"_run 不该给自己剥凭据（gh pr create 要用），却拿到 GH_TOKEN={kept.get('GH_TOKEN')!r}")
     finally:
         PROXY = saved_proxy
         os.environ.update(saved_np)
@@ -676,7 +719,8 @@ def _selftest() -> int:
           "body 只讲为什么改、不带文件清单和 diff 统计 / "
           "无编号时不写 Closes #? / "
           "半成功后重跑能恢复（干净且真没改动仍拒绝） / 标题短化与老审批无 pr_title 也能执行 / "
-          "gh 的 NO_PROXY 含 api.github.com 而 git 不含")
+          "gh 的 NO_PROXY 含 api.github.com 而 git 不含 / "
+          "主进程的 git·gh 子进程仍带自己的凭据（剥的是 agent 那一侧）")
     return 0
 
 

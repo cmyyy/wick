@@ -246,6 +246,11 @@ def run_prompt(prompt: str, cwd: str | Path | None = None,
     usage_path.unlink(missing_ok=True)
     try:
         try:
+            # #149: the host agent gets a scrubbed env -- wick's own credentials
+            # are not its business, its provider key still is (it calls the
+            # model). Same definition as the self-check children below; one
+            # `_child_env`, not a second copy that drifts.
+            import actions
             p = subprocess.run(
                 # --usage-file must precede -z: the flag takes no positional
                 # argument, and -z's PROMPT is the value after it.
@@ -257,6 +262,7 @@ def run_prompt(prompt: str, cwd: str | Path | None = None,
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
+                env=actions._child_env(strip_agent_secrets=True),
             )
         except FileNotFoundError as e:
             raise RuntimeError(f"找不到 hermes 可执行文件（{HERMES_BIN}）") from e
@@ -363,7 +369,15 @@ def run_checks(worktree: Path, timeout: int = CHECK_TIMEOUT, *,
     # below, so only one spelling of the variable may reach the child -- on Windows
     # PYTHONIOENCODING and pythonioencoding are the same variable, and a duplicate
     # pair in the env block would contradict itself.
-    child_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONIOENCODING"}
+    #
+    # #149: the same scrub as the host agent. A check script is code from the
+    # worktree, i.e. code the agent just wrote -- inheriting the whole environment
+    # made "print os.environ['GITHUB_TOKEN']" a one-line exfiltration. Provider
+    # keys stay; wick's own names go (see actions.AGENT_SECRET_NAMES).
+    import actions
+    child_env = actions._child_env(strip_agent_secrets=True)
+    for key in [k for k in child_env if k.upper() == "PYTHONIOENCODING"]:
+        del child_env[key]
     child_env["PYTHONIOENCODING"] = "utf-8"
     results = []
     for args in CHECKS:
@@ -1511,6 +1525,47 @@ def _selftest() -> int:
         assert keys == ["PYTHONIOENCODING"], f"env 里这个键有 {keys} 份"
         assert child_env["PYTHONIOENCODING"] == "utf-8", child_env["PYTHONIOENCODING"]
 
+    # #149: both agent-run children (the host agent and the self-checks) must be
+    # handed a scrubbed env -- and it must still carry the provider key, or
+    # `hermes -z` cannot call a model and every run dies at startup. The probe
+    # runs the REAL run_prompt/run_checks with a fake subprocess, so what it
+    # inspects is the env that would actually cross the process boundary; a
+    # `{**os.environ}` regression here turns the first assertion red.
+    probe_secrets = ["GITHUB_TOKEN", "GH_TOKEN", "WICK_GITHUB_TOKEN",
+                     "WICK_HOOK_SECRET", "FEISHU_HOME_CHANNEL"]
+    stashed = {k: os.environ.get(k) for k in probe_secrets + ["DEEPSEEK_API_KEY"]}
+    os.environ.update({k: "probe-value" for k in stashed})
+    agent_envs = []
+
+    class _ProbeProc:
+        returncode, stdout, stderr = 0, "ok", ""
+
+    def _probe_run(cmd, **kw):
+        agent_envs.append(kw.get("env"))
+        return _ProbeProc()
+
+    subprocess.run = _probe_run
+    try:
+        assert run_prompt("hello") == "ok"
+        with tempfile.TemporaryDirectory() as td3:
+            probe_checks = run_checks(Path(td3))
+    finally:
+        subprocess.run = real_run
+        for k, v in stashed.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    assert probe_checks["all_ok"], probe_checks
+    assert len(agent_envs) == 1 + len(CHECKS), \
+        f"探针只接到了 {len(agent_envs)} 次子进程（应为 1 次 hermes + {len(CHECKS)} 次自检）"
+    for child_env in agent_envs:
+        assert child_env is not None, "子进程没拿到 env，等于继承了整份 os.environ"
+        leaked = sorted(k for k in child_env if k.upper() in probe_secrets)
+        assert not leaked, f"子进程 env 里还有 wick 自己的凭据：{leaked}"
+        assert child_env.get("DEEPSEEK_API_KEY") == "probe-value", \
+            "provider key 被一起剥掉了，hermes 会因为缺 key 起不来"
+
     print("agent.py selftest OK: 模板渲染 / 判定解析 / 进度两槽且不是权威 / 下次跟进入队与去重 / 自检真能失败 / "
           "分析路径两轮看到上一轮报告 / fix 路径经 handle_issue_fix 注入上一轮文件·自检·遗留·patch / "
           "无编号不渲染 #? / number 为 null 时分支名与 prompt 里都没有 None / "
@@ -1518,7 +1573,8 @@ def _selftest() -> int:
           "payload 的 repo_dir 真被传给了 sandbox.create / "
           "审批 detail 的 repo 回退与短 pr_title / "
           "完成通知四行以内且 approval summary 仍是完整报告 / "
-          "run_checks 自己给子进程设 PYTHONIOENCODING=utf-8")
+          "run_checks 自己给子进程设 PYTHONIOENCODING=utf-8 / "
+          "hermes 与自检子进程都不带 wick 的凭据、但仍带 provider key")
     return 0
 
 
