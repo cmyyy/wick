@@ -547,28 +547,68 @@ def _set_phase(conn, event, phase: str) -> None:
         log.warning("阶段没写成（%s, 事件 #%s）：%s", phase, event["id"], exc)
 
 
-def handle_event(conn, event) -> str:
-    """D3 path: read-only analysis, no worktree, no file changes.
+def _batch_payload(events) -> dict:
+    """One payload for a batch of same-source events, or the event's own payload.
 
-    The claim is threaded through to the progress write: an attempt that lost
+    The batch is a set of dispatch copies of one kind of work, so the run gets
+    every title and body in one prompt (#145). The first event keeps its identity
+    fields (repo, number, labels) -- branch naming and the approval are anchored
+    there -- while title/body become the merged list the model reads. A single
+    event returns its payload untouched, which is why every pre-#145 path keeps
+    rendering exactly the same prompt.
+    """
+    payloads = []
+    for ev in events:
+        try:
+            payloads.append(json.loads(ev["payload"] or "{}"))
+        except (TypeError, ValueError):
+            payloads.append({})
+    first = dict(payloads[0]) if payloads else {}
+    if len(payloads) <= 1:
+        return first
+
+    blocks = []
+    for i, (ev, p) in enumerate(zip(events, payloads), 1):
+        ref = f"#{p['number']}" if p.get("number") not in (None, "", "?") else ev["source_id"]
+        blocks.append(f"### {i}. {ref} {p.get('title') or '(无标题)'}\n\n"
+                      f"{p.get('body') or '(正文为空)'}")
+    first["title"] = f"{len(payloads)} 条同源任务：" + "；".join(
+        p.get("title") or "(无标题)" for p in payloads)
+    first["body"] = (f"（本次 run 合并了 {len(payloads)} 条同源事件，逐条列在下面；"
+                     "它们共享同一次运行结果。）\n\n") + "\n\n".join(blocks)
+    # The scope gate must hold for the whole batch: one task queued without
+    # --allow-code is enough to forbid code edits in this shared run.
+    first["allow_code"] = all(bool(p.get("allow_code")) for p in payloads)
+    return first
+
+
+def handle_event(conn, event) -> str:
+    """D3 path: read-only analysis, no worktree, no file changes."""
+    return handle_event_batch(conn, [event])
+
+
+def handle_event_batch(conn, events) -> str:
+    """D3 analysis for one event or a same-source batch: one run, one report.
+
+    The claim is threaded through to every progress write: an attempt that lost
     its lease must not append its verdict after the winner's. Phase trail is
     claim -> prompt -> done: this path runs no checks, and a phase that never
     happens must not look like a phase that is stuck (#52).
     """
+    event = events[0]
     _set_phase(conn, event, "claim")
     try:
-        return _handle_event(conn, event)
+        return _handle_event(conn, events)
     finally:
         _set_phase(conn, event, "done")
 
 
-def _handle_event(conn, event) -> str:
+def _handle_event(conn, events) -> str:
     import progress as progressmod
 
-    payload = json.loads(event["payload"] or "{}")
-    task = progressmod.task_id(event)
-    guard = (event["id"], event["attempts"], event["worker_id"])
-    learned = progressmod.load(task)
+    event = events[0]
+    payload = _batch_payload(events)
+    learned = progressmod.load(progressmod.task_id(event))
     usage: dict = {}
     try:
         _set_phase(conn, event, "prompt")
@@ -579,26 +619,40 @@ def _handle_event(conn, event) -> str:
         # Same asymmetry as the fix path: a failed round is exactly what the
         # next round needs to know about. No report -- there is none.
         _record_usage(conn, event, usage)   # a failed run spends money too (#51)
-        progressmod.append(task, leftover=f"上次运行失败（{exc}）",
-                           conn=conn, guard=guard)
+        for ev in events:
+            progressmod.append(progressmod.task_id(ev),
+                               leftover=f"上次运行失败（{exc}）", conn=conn,
+                               guard=(ev["id"], ev["attempts"], ev["worker_id"]))
         raise
     _record_usage(conn, event, usage)
     # An analysis leaves no diff but does leave a decision and a report. The
     # report body matters: the next round's input is "what did the last round
-    # conclude and ask for", not just the verdict label.
-    progressmod.append(task, verdict=verdict_of(text),
-                       checks="—（只读分析，未改代码）", leftover=leftover_of(text),
-                       report=text, conn=conn, guard=guard)
+    # conclude and ask for", not just the verdict label. Every row in the batch
+    # gets the same report under its own task id.
+    for ev in events:
+        progressmod.append(progressmod.task_id(ev), verdict=verdict_of(text),
+                           checks="—（只读分析，未改代码）", leftover=leftover_of(text),
+                           report=text, conn=conn,
+                           guard=(ev["id"], ev["attempts"], ev["worker_id"]))
     _queue_followup(conn, text)
     return text
 
 
 def handle_issue_fix(conn, event) -> str:
+    """D4/D5 path for one event."""
+    return handle_issue_fix_batch(conn, [event])
+
+
+def handle_issue_fix_batch(conn, events) -> str:
     """D4/D5 path: edit inside a worktree, verify locally, then ask for approval.
 
     A green suite is evidence, not permission: this never commits, pushes or opens
     a PR. On success it writes a `waiting` approval row and returns a report
     telling the user how to approve it.
+
+    One batch is one run in one worktree: all rows share the result, the checks
+    and the approval. `manual` never gets here as a batch (claim_batch claims it
+    alone), so a hand-queued task still runs on its own.
 
     Two exceptions to "always ask" (#38): a run that changed nothing gets a report
     but no approval (a read-only task has nothing to PR -- F4/B), and a run that
@@ -611,25 +665,26 @@ def handle_issue_fix(conn, event) -> str:
     Phase trail (#52): claim -> prompt -> checks -> approval -> done, with done
     written in a finally so a raise still marks the run as ended.
     """
+    event = events[0]
     _set_phase(conn, event, "claim")
     try:
-        return _handle_issue_fix(conn, event)
+        return _handle_issue_fix(conn, events)
     finally:
         _set_phase(conn, event, "done")
 
 
-def _handle_issue_fix(conn, event) -> str:
+def _handle_issue_fix(conn, events) -> str:
     import db as dbmod
     import progress as progressmod
     import sandbox
 
-    payload = json.loads(event["payload"] or "{}")
+    event = events[0]
+    payload = _batch_payload(events)
     number = _issue_number(payload)
     # #55: the event names the checkout it may change; older events (and every
     # github_issue) carry no repo_dir and mean this repo. Read once, use below.
     repo_dir = Path(payload["repo_dir"]) if payload.get("repo_dir") else PROJECT_ROOT
     task = progressmod.task_id(event)
-    guard = (event["id"], event["attempts"], event["worker_id"])
     # sandbox.branch_name sanitizes `?` into `manual`; handing it the raw None
     # f-string'd it into `wick/issue-None-run-3-attempt-2` (#40 T3).
     worktree, branch = sandbox.create(repo_dir, event["id"],
@@ -677,10 +732,13 @@ def _handle_issue_fix(conn, event) -> str:
         leftover = f"闸门：没加 --allow-code 却改了非 .md 文件（{', '.join(blocked[:3])}）；{leftover}"
     if run_error is not None:
         leftover = f"上次运行失败（{run_error}）；{leftover}"
-    progressmod.append(task, verdict=verdict_of(text, "fix") if text else None,
-                       files=changes["files"], checks=_checks_line(checks),
-                       leftover=leftover, patch=changes["patch"],
-                       conn=conn, guard=guard)
+    for ev in events:
+        progressmod.append(progressmod.task_id(ev),
+                           verdict=verdict_of(text, "fix") if text else None,
+                           files=changes["files"], checks=_checks_line(checks),
+                           leftover=leftover, patch=changes["patch"],
+                           conn=conn,
+                           guard=(ev["id"], ev["attempts"], ev["worker_id"]))
 
     if run_error is not None:
         raise RuntimeError(
@@ -709,7 +767,7 @@ def _handle_issue_fix(conn, event) -> str:
     from actions import _short_title
 
     _set_phase(conn, event, "approval")
-    approval_id = dbmod.request_approval(conn, event["id"], _ACTION_LABEL, {
+    detail = {
         "repo": payload.get("repo") or _repo_slug(repo_dir),
         "number": number,
         "branch": branch,
@@ -741,7 +799,14 @@ def _handle_issue_fix(conn, event) -> str:
         "checks": (_checks_line(checks) if checks.get("skipped")
                    else f"{checks['passed']}/{checks['total']}"),
         "checks_skipped": bool(checks.get("skipped")),
-    }, worker_id=event["worker_id"], attempts=event["attempts"])
+    }
+    if len(events) > 1:
+        # The approval is the batch's one PR; name every row it settles so the
+        # human can tell why several events went done at once.
+        detail["batch_event_ids"] = [e["id"] for e in events]
+    approval_id = dbmod.request_approval(conn, event["id"], _ACTION_LABEL, detail,
+                                         worker_id=event["worker_id"],
+                                         attempts=event["attempts"])
     if approval_id is None:
         # The lease was reclaimed while we worked: some other attempt owns the
         # event now. Queue nothing -- the worker drops the whole result.
@@ -968,6 +1033,28 @@ def _selftest() -> int:
             idx, other = progressmod.load("issue-99")
             assert "issue-4: need-info" in idx, idx
             assert other == "" and "等作者回复后重新判定" not in idx, "别的任务的历史泄漏了"
+
+            # #145: the analysis path merges a same-source batch into one run
+            # too, and writes the shared report under every event's task.
+            ac = dbmod.connect(":memory:")
+            for n in (31, 32):
+                dbmod.enqueue(ac, "github_issue", f"cmyyy/wick#{n}",
+                              {"repo": "cmyyy/wick", "number": n, "title": f"分析 {n}"})
+            aevs = dbmod.claim_batch(ac, "w-analyze-batch", 3)
+            assert len(aevs) == 2, aevs
+            seen_before = len(prompts)
+            real_analyze_run = run_prompt
+            run_prompt = lambda prompt, **kw: (prompts.append(prompt), round1)[1]
+            try:
+                handle_event_batch(ac, aevs)
+            finally:
+                run_prompt = real_analyze_run
+            assert len(prompts) == seen_before + 1, "分析批量没有只跑一次"
+            assert "合并了 2 条同源事件" in prompts[-1], prompts[-1][:500]
+            for n in (31, 32):
+                assert (Path(td) / "progress" / f"issue-{n}.md").exists(), \
+                    f"分析批量里的 issue-{n} 没有写历史"
+            ac.close()
         finally:
             run_prompt, progressmod.PROGRESS_DIR = saved_run, saved_dir
             worker_mod.set_phase = real_set_phase
@@ -1211,6 +1298,41 @@ def _selftest() -> int:
             sandbox.diff = txt_diff
             report = handle_issue_fix(fconn, any_event)
             assert "待批准" in report, f"加了 --allow-code 应该任意改动都放行：{report[:400]}"
+
+            # #145: a same-source batch is ONE run in one worktree. Three
+            # github_issue rows claimed together must produce one prompt and one
+            # approval; the events' own settlement (all done with this result)
+            # belongs to worker._collect and is covered by worker.py's selftest.
+            bconn = dbmod.connect(":memory:")
+            batch_ids = []
+            for n, title in ((21, "批量甲"), (22, "批量乙"), (23, "批量丙")):
+                beid, _ = dbmod.enqueue(bconn, "github_issue", f"cmyyy/wick#{n}",
+                                        {"repo": "cmyyy/wick", "number": n,
+                                         "title": title, "body": f"{title}的正文",
+                                         "allow_code": True})
+                batch_ids.append(beid)
+            batching = dbmod.claim_batch(bconn, "w-batch", 3)
+            assert [e["id"] for e in batching] == batch_ids, batching
+            sandbox.diff = fake_diff
+            fix_prompts.clear()
+            report = handle_issue_fix_batch(bconn, batching)
+            assert len(fix_prompts) == 1, f"批量三条跑了 {len(fix_prompts)} 次 run"
+            merged = fix_prompts[0]
+            for must in ("合并了 3 条同源事件", "批量甲", "批量乙", "批量丙",
+                         "批量甲的正文", "批量丙的正文"):
+                assert must in merged, (must, merged[:800])
+            assert "待批准" in report, report[:400]
+            brows = bconn.execute("SELECT * FROM approvals").fetchall()
+            assert len(brows) == 1 and brows[0]["event_id"] == batch_ids[0], \
+                [dict(r) for r in brows]
+            bdetail = json.loads(brows[0]["detail"])
+            assert bdetail["batch_event_ids"] == batch_ids, bdetail.get("batch_event_ids")
+            # Each row keeps its own progress log: the merged run is the result
+            # for every task, not a reason to lose their history.
+            for n in (21, 22, 23):
+                assert (Path(td) / "progress" / f"issue-{n}.md").exists(), \
+                    f"批量里的 issue-{n} 没有写历史"
+            bconn.close()
 
             # T3 (#40): a hand-queued event has `"number": null`, and
             # payload.get("number") hands that None straight to sandbox.create --

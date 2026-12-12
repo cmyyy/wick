@@ -1,4 +1,4 @@
-"""wick data layer: three tables, dedupe, and state transitions.
+"""wick data layer: five tables, dedupe, and state transitions.
 
 Design notes (see DECISIONS.md #6):
 - Each table owns its own state machine instead of one wide table; a single
@@ -25,6 +25,7 @@ import functools
 import hashlib
 import json
 import os
+import socket
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -133,6 +134,18 @@ CREATE TABLE IF NOT EXISTS meta (
     value      TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- Single-row mutex for "one active worker per inbox". A UNIQUE/PK violation is
+-- what makes starting a second worker harmless: the loser reads this row and
+-- exits. beat_at, not a file lock, is what survives `taskkill /F` -- a dead
+-- worker stops beating, and its lease ages out. No foreign keys, no history:
+-- the row describes only the process holding the slot right now.
+CREATE TABLE IF NOT EXISTS worker_leases (
+    id        INTEGER PRIMARY KEY CHECK (id = 1),
+    worker_id TEXT NOT NULL,
+    pid       INTEGER NOT NULL,
+    beat_at   TEXT NOT NULL
+);
 """
 
 
@@ -184,6 +197,112 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE events ADD COLUMN {col} {kind}")
 
     conn.commit()
+
+
+# --------------------------------------------------------- worker lease
+
+def _pid_alive(pid: int) -> bool:
+    """True while `pid` is a live process on this host.
+
+    Used only as an extra staleness signal for a same-host lease: a worker killed
+    with `taskkill /F` leaves a fresh beat behind, so beat_at alone would make the
+    next worker wait out the whole stale window. On Windows `os.kill(pid, 0)` is
+    not a probe (CPython routes it to TerminateProcess), hence OpenProcess.
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+@locked
+def acquire_worker_lease(conn: sqlite3.Connection, worker_id: str, pid: int,
+                         stale_after: float) -> sqlite3.Row | None:
+    """Take the single worker slot. Returns the live lease that blocked us, or None.
+
+    A second worker is harmless instead of double-processing: the INSERT hits the
+    `id = 1` constraint, so only one process can ever hold the slot. The holder is
+    considered alive while its beat is younger than `stale_after` and (on this
+    host) its pid still exists; otherwise the row is overwritten. The pid check
+    is what makes a force-killed worker's slot usable immediately instead of
+    after the beat window -- the beat it left behind is still fresh.
+    """
+    ts = now()
+    try:
+        conn.execute(
+            "INSERT INTO worker_leases (id, worker_id, pid, beat_at) VALUES (1,?,?,?)",
+            (worker_id, pid, ts),
+        )
+        conn.commit()
+        return None
+    except sqlite3.IntegrityError:
+        # Another worker holds the row; a failed INSERT leaves a transaction
+        # open, so roll it back before reading/updating in a clean one.
+        conn.rollback()
+
+    row = conn.execute(
+        "SELECT worker_id, pid, beat_at FROM worker_leases WHERE id=1").fetchone()
+    if row is not None:
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(seconds=stale_after)).isoformat(timespec="seconds")
+        same_host = row["worker_id"].split("#", 1)[0] == socket.gethostname()
+        alive = row["beat_at"] >= cutoff and (not same_host or _pid_alive(row["pid"]))
+        if alive:
+            return row
+    conn.execute(
+        "INSERT OR REPLACE INTO worker_leases (id, worker_id, pid, beat_at) VALUES (1,?,?,?)",
+        (worker_id, pid, ts),
+    )
+    conn.commit()
+    return None
+
+
+@locked
+def heartbeat_worker_lease(conn: sqlite3.Connection, worker_id: str) -> bool:
+    """Renew the worker slot. False when another worker has taken it over."""
+    cur = conn.execute(
+        "UPDATE worker_leases SET beat_at=? WHERE id=1 AND worker_id=?",
+        (now(), worker_id),
+    )
+    conn.commit()
+    return cur.rowcount == 1
+
+
+@locked
+def worker_lease_holder(conn: sqlite3.Connection) -> str | None:
+    """worker_id of the process holding the slot, or None when nobody does."""
+    row = conn.execute("SELECT worker_id FROM worker_leases WHERE id=1").fetchone()
+    return row["worker_id"] if row else None
+
+
+@locked
+def release_worker_lease(conn: sqlite3.Connection, worker_id: str) -> bool:
+    """Give up the slot on a clean exit. Only the holder may release it."""
+    cur = conn.execute(
+        "DELETE FROM worker_leases WHERE id=1 AND worker_id=?", (worker_id,))
+    conn.commit()
+    return cur.rowcount == 1
 
 
 # ------------------------------------------------------------------ events
@@ -287,6 +406,52 @@ def claim_next(conn: sqlite3.Connection, worker_id: str, *,
     ).fetchone()
     conn.commit()
     return row
+
+
+@locked
+def claim_batch(conn: sqlite3.Connection, worker_id: str, limit: int, *,
+                exclude_sources: tuple[str, ...] | None = None) -> list[sqlite3.Row]:
+    """Atomically claim up to `limit` due pending events of one source type.
+
+    The first due row decides the group, so a batch is "whatever the queue would
+    have served next, plus its siblings from the same source_type" -- no
+    cross-source regrouping. `manual` is always claimed alone: a hand-queued task
+    is one intention and merging it with another would run the wrong prompt.
+
+    Still one UPDATE ... RETURNING: the rows are selected and marked running in
+    the same statement, so two claimers can never split a batch. A second worker
+    (or a retry) only ever sees `status='pending'`, which is the condition this
+    claim relies on.
+    """
+    if limit <= 0:
+        return []
+    ts = now()
+    where = "status='pending' AND (due_at IS NULL OR due_at <= ?)"
+    params: list[Any] = [ts]
+    if exclude_sources:
+        where += f" AND source_type NOT IN ({','.join('?' * len(exclude_sources))})"
+        params.extend(exclude_sources)
+
+    head = conn.execute(
+        f"SELECT source_type FROM events WHERE {where} "
+        "ORDER BY COALESCE(due_at, ''), id LIMIT 1",
+        params,
+    ).fetchone()
+    if head is None:
+        return []
+    group = head["source_type"]
+    n = 1 if group == "manual" else max(1, limit)
+    rows = conn.execute(
+        "UPDATE events SET status='running', worker_id=?, heartbeat_at=?, "
+        "attempts=attempts+1, updated_at=? "
+        "WHERE id IN (SELECT id FROM events "
+        f"             WHERE {where} AND source_type=? "
+        "             ORDER BY COALESCE(due_at, ''), id LIMIT ?) "
+        "RETURNING *",
+        [worker_id, ts, ts, *params, group, n],
+    ).fetchall()
+    conn.commit()
+    return list(rows)
 
 
 @locked
@@ -762,6 +927,87 @@ def _selftest() -> int:
     assert t.execute("SELECT COUNT(*) c FROM events WHERE source_type='followup'").fetchone()["c"] == 2
     t.close()
 
+    # ------------------------------------------------ worker lease + batch
+    # The single-worker lock is a DB row, so this block can prove the two
+    # failure modes without spawning processes: a live holder blocks the second
+    # acquire, and a force-killed one (fresh beat, dead pid) does not.
+    import subprocess
+    import sys
+
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    dead_pid = dead.pid
+    host = socket.gethostname()
+
+    lc = connect(":memory:")
+    me = f"{host}#{os.getpid()}"
+    assert acquire_worker_lease(lc, me, os.getpid(), 90) is None
+    blocked = acquire_worker_lease(lc, f"{host}#{dead_pid}", dead_pid, 90)
+    assert blocked is not None and blocked["worker_id"] == me, dict(blocked or {})
+    # only the holder may beat or release the slot
+    assert heartbeat_worker_lease(lc, "someone-else") is False
+    assert heartbeat_worker_lease(lc, me) is True
+    assert release_worker_lease(lc, "someone-else") is False
+    assert release_worker_lease(lc, me) is True
+    assert lc.execute("SELECT COUNT(*) c FROM worker_leases").fetchone()["c"] == 0
+
+    # A holder that stopped beating is stale, even if its pid is still around.
+    assert acquire_worker_lease(lc, me, os.getpid(), 90) is None
+    old_beat = (datetime.now(timezone.utc)
+                - timedelta(seconds=91)).isoformat(timespec="seconds")
+    lc.execute("UPDATE worker_leases SET beat_at=?", (old_beat,))
+    lc.commit()
+    assert acquire_worker_lease(lc, "other-host#1", 1, 90) is None
+    assert lc.execute("SELECT worker_id FROM worker_leases").fetchone()["worker_id"] == "other-host#1"
+
+    # taskkill /F leaves a fresh beat but the pid is gone: take over immediately.
+    lc.execute("UPDATE worker_leases SET worker_id=?, pid=?, beat_at=?",
+               (f"{host}#{dead_pid}", dead_pid, now()))
+    lc.commit()
+    assert acquire_worker_lease(lc, f"{host}#{os.getpid() + 1}", os.getpid(), 90) is None, \
+        "同机强杀后新鲜的 beat 仍挡住了新 worker（pid 存活判定没生效）"
+    assert not heartbeat_worker_lease(lc, me), "被接管的旧 worker 不该还能续租"
+    lc.close()
+
+    # claim_batch: first due row picks the group, one UPDATE marks all of them.
+    bc = connect(":memory:")
+    for n in range(1, 5):
+        enqueue(bc, "github_issue", f"cmyyy/wick#{n}", {"title": f"issue {n}"})
+    batch = claim_batch(bc, "batch-w", 3)
+    assert [r["source_id"] for r in batch] == ["cmyyy/wick#1", "cmyyy/wick#2", "cmyyy/wick#3"], \
+        [r["source_id"] for r in batch]
+    assert all(r["status"] == "running" and r["attempts"] == 1 and r["worker_id"] == "batch-w"
+               for r in batch), [dict(r) for r in batch]
+    # Only pending rows are claimable: the running three must not come back.
+    rest = claim_batch(bc, "batch-w", 3)
+    assert [r["source_id"] for r in rest] == ["cmyyy/wick#4"], [r["source_id"] for r in rest]
+    assert claim_batch(bc, "batch-w", 3) == [], "claim_batch 把 running 的事件又领了一次"
+    # A finished row is not re-claimable either.
+    assert finish_event(bc, batch[0]["id"], "done", "batch-w", 1) is True
+    assert claim_batch(bc, "batch-w", 3) == [], "claim_batch 把 done 的事件又领了一次"
+
+    # manual is always alone, even when three of them are queued together.
+    mc = connect(":memory:")
+    for n in range(3):
+        enqueue(mc, "manual", f"manual-{n}", {"title": f"手派 {n}"})
+    seen = []
+    for _ in range(3):
+        rows = claim_batch(mc, "manual-w", 3)
+        assert len(rows) == 1 and rows[0]["source_type"] == "manual", rows
+        seen.append(rows[0]["id"])
+    assert len(set(seen)) == 3 and claim_batch(mc, "manual-w", 3) == []
+
+    # exclude_sources keeps the paused source out of the batch, and the group
+    # follows the first *eligible* row rather than the queue head.
+    ec = connect(":memory:")
+    enqueue(ec, "manual", "paused-1", {"title": "暂停中"})
+    enqueue(ec, "github_issue", "cmyyy/wick#9", {"title": "可以领"})
+    rows = claim_batch(ec, "ex-w", 3, exclude_sources=("manual",))
+    assert [r["source_type"] for r in rows] == ["github_issue"], [dict(r) for r in rows]
+    mc.close()
+    bc.close()
+    ec.close()
+
     # Migration: an old database (events without due_at) upgrades in place,
     # keeps its rows claimable, and _migrate stays idempotent across connects.
     import tempfile
@@ -842,7 +1088,8 @@ def _selftest() -> int:
     cc.close()
 
     conn.close()
-    print("db.py selftest OK: 去重 / 原子领取 / 租约心跳 / 状态流转 / 崩溃恢复 / 写路径 fence / "
+    print("db.py selftest OK: 去重 / 原子领取 / 租约心跳 / 单个 worker 租约（独占、强杀接管、过期接管、释放 fence）/ "
+          "claim_batch（同源分组、manual 单跑、只领 pending）/ 状态流转 / 崩溃恢复 / 写路径 fence / "
           "审批去重 / 定时器 due_at / 迁移幂等 / 并发写零丢行零异常（LOCK 在位）")
     return 0
 

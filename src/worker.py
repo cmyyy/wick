@@ -57,6 +57,19 @@ HANDLER_SETTLE = 0.5     # longest the drain waits for a handler before the next
 WATCHDOG_SLACK = 60      # grace on top of the slowest run that could still be legitimate
 HANDLER_BUDGET: float | None = None  # None: derived from agent's constants, see _handler_budget
 
+# #145: one claim may serve several same-source events and settle them with one
+# run. The cap is per drain, not a wait-for-more window: claim_batch takes what
+# is queued now. A bad value falls back to the default rather than stopping work.
+try:
+    BATCH_LIMIT = max(1, int(os.environ.get("WICK_BATCH_LIMIT", "3")))
+except ValueError:
+    BATCH_LIMIT = 3
+
+# How long a lease beat stays fresh. Three missed beats is the ticket's rule;
+# db.acquire_worker_lease also checks the holder's pid on this host, so a
+# force-killed worker does not make the next one wait out this whole window.
+WORKER_LEASE_STALE = HEARTBEAT_INTERVAL * 3
+
 # Who holds a claimed event. Recorded in events.worker_id so a second worker can
 # tell a live claim from an abandoned one (issue #1).
 WORKER_ID = f"{socket.gethostname()}#{os.getpid()}"
@@ -371,6 +384,9 @@ def phase_timeout(phase: str) -> float:
 
 
 
+SUPPORTED_SOURCES = ("github_issue", "manual", "followup", "discovered")
+
+
 def handle(conn, event) -> str:
     """Process one event and return the text to deliver.
 
@@ -380,7 +396,7 @@ def handle(conn, event) -> str:
     same prompt fields, so they take the same path. Anything else raises: a
     returned placeholder string used to be read as success and delivered (#76).
     """
-    if event["source_type"] in ("github_issue", "manual", "followup", "discovered"):
+    if event["source_type"] in SUPPORTED_SOURCES:
         # manual is a task I queued by hand (cli.py enqueue, #30); followup is
         # just an event with a due time (#14), its payload title being the task.
         # Both carry the same prompt fields as an issue, so they take the same
@@ -398,6 +414,51 @@ def handle(conn, event) -> str:
         f"未实现的 source_type：{event['source_type']}"
         f"（source_id={event['source_id']}）"
     )
+
+
+def handle_batch(conn, events) -> str:
+    """One run for one event, or for the same-source batch claim_batch returned.
+
+    A single event goes through handle() unchanged, so every existing path keeps
+    its one-event semantics. A real batch (always >1, always one source_type) is
+    merged into one prompt and one run by agent: the events are dispatches of the
+    same work, and re-running the model once per copy is exactly the waste #145
+    is about. manual never reaches here as a batch -- claim_batch claims it alone.
+    """
+    if len(events) == 1:
+        return handle(conn, events[0])
+    if events[0]["source_type"] not in SUPPORTED_SOURCES:
+        # A batch of an unknown source must fail just like a single one: the
+        # merged prompt would otherwise run a bogus event as a real task.
+        raise RuntimeError(
+            f"未实现的 source_type：{events[0]['source_type']}"
+            f"（source_id={events[0]['source_id']}）"
+        )
+    import agent
+    if FIX_MODE == "analyze":
+        return agent.handle_event_batch(conn, events)
+    return agent.handle_issue_fix_batch(conn, events)
+
+
+def _beat_worker_lease(conn) -> None:
+    """Renew the single-worker slot once per resident tick. Never fatal.
+
+    serve() can also be driven directly (tests, embedding), where main() never
+    took the slot; no row means "this loop was not asked to hold the lock", so
+    there is nothing to renew. A row owned by someone else means this worker was
+    presumed dead and taken over: loud line, no crash -- in-flight attempts are
+    fenced, so their late writes are already no-ops anyway.
+    """
+    try:
+        holder = db.worker_lease_holder(conn)
+        if holder is None:
+            return
+        if holder != WORKER_ID:
+            log.warning("worker 租约已被 %s 接管，本进程不再续约", holder)
+            return
+        db.heartbeat_worker_lease(conn, WORKER_ID)
+    except sqlite3.Error as exc:
+        log.warning("worker 租约续约失败（下一轮重试）：%s", exc)
 
 
 def _refusal_reason(conn, row, detail: dict) -> str | None:
@@ -491,24 +552,28 @@ def process_approvals(conn) -> int:
     return ran
 
 
-def _renew_lease(conn, event_id: int, stop: threading.Event) -> None:
-    """Keep the claim alive while handle() runs; a real run takes minutes.
+def _renew_lease(conn, event_ids: list[int], stop: threading.Event) -> None:
+    """Keep every claim in this attempt alive while handle() runs.
 
-    A failed beat is not fatal: the row just ages, and the run's own finish_event
-    still lands. So the try is INSIDE the loop -- one `database is locked` (30s
-    busy timeout, some other writer holding the DB) must cost one beat, not the
-    rest of a 25-minute run, which would otherwise age into a needless reclaim.
-    Losing ownership entirely is only possible if the lease expired and another
-    worker reclaimed it -- then the beat is refused and we stop.
+    A batch holds N rows, so each beat renews all of them. A failed beat is not
+    fatal: the row just ages, and the run's own finish_event still lands. So the
+    try is INSIDE the loop -- one `database is locked` (30s busy timeout, some
+    other writer holding the DB) must cost one beat, not the rest of a 25-minute
+    run, which would otherwise age into a needless reclaim. Losing ownership
+    entirely is only possible if the lease expired and another worker reclaimed
+    it -- then the beat is refused and that row is dropped from the beat set.
     """
+    ours = list(event_ids)
     while not stop.wait(HEARTBEAT_INTERVAL):
-        try:
-            if not db.heartbeat(conn, event_id, WORKER_ID):
-                log.warning("事件 %s 的租约已不属于本 worker，停止心跳", event_id)
-                return
-        except sqlite3.Error as exc:  # transient: db busy/closed mid-run, keep trying
-            log.warning("事件 %s 心跳失败（下一拍重试）：%s", event_id, exc)
-            continue
+        if not ours:
+            return
+        for event_id in list(ours):
+            try:
+                if not db.heartbeat(conn, event_id, WORKER_ID):
+                    log.warning("事件 %s 的租约已不属于本 worker，停止心跳", event_id)
+                    ours.remove(event_id)
+            except sqlite3.Error as exc:  # transient: db busy/closed mid-run, keep trying
+                log.warning("事件 %s 心跳失败（下一拍重试）：%s", event_id, exc)
 
 
 def pause_exclusions(conn) -> tuple[str, ...] | None:
@@ -610,40 +675,42 @@ def _settle_timeout(conn, ev, note: str) -> None:
         log.warning("事件 %s 已被回收并转交，丢弃本次超时结果", ev["id"])
 
 
-def _start_handler(conn, ev, inflight: dict[int, dict]) -> None:
-    """Run one attempt on its own thread; the main thread keeps claiming.
+def _start_handler(conn, events, inflight: dict[int, dict]) -> None:
+    """Run one attempt (one event or one same-source batch) on its own thread.
 
-    The thread calls handle() and nothing else: it stores its outcome in the
-    entry and every write that changes the event's state happens on the main
+    The thread calls handle_batch() and nothing else: it stores its outcome in
+    the entry and every write that changes the events' state happens on the main
     thread (_collect). One writer, one place that decides an outcome -- a thread
     that died with an exception can then never look like success.
 
-    The heartbeat moves with the attempt (issue #1, #26): the lease has to be
-    renewed for exactly as long as this thread is alive, or a long run would be
-    reclaimed by its own worker looking abandoned.
+    The heartbeat moves with the attempt (issue #1, #26): every row in the batch
+    has its lease renewed for exactly as long as this thread is alive, or a long
+    run would be reclaimed by its own worker looking abandoned.
     """
+    primary = events[0]
     stop = threading.Event()
-    beat = threading.Thread(target=_renew_lease, args=(conn, ev["id"], stop), daemon=True)
+    beat = threading.Thread(target=_renew_lease,
+                            args=(conn, [e["id"] for e in events], stop), daemon=True)
     beat.start()
     entry = {
-        "ev": ev, "stop": stop, "beat": beat,
+        "ev": primary, "events": events, "stop": stop, "beat": beat,
         "done": threading.Event(), "text": None, "error": None,
         "deadline": time.monotonic() + _handler_budget(),
     }
 
     def run():
         try:
-            entry["text"] = handle(conn, ev)
+            entry["text"] = handle_batch(conn, events)
         # BaseException, not Exception: a stub raising SystemExit would otherwise
         # leave text=None and error=None, which _collect can only read as success.
         except BaseException as exc:  # noqa: BLE001 - one bad event must not take the worker down
-            log.exception("事件 %s 处理失败", ev["id"])
+            log.exception("事件 %s 处理失败", primary["id"])
             entry["error"] = exc
         finally:
             entry["done"].set()
 
-    inflight[ev["id"]] = entry
-    threading.Thread(target=run, daemon=True, name=f"handler-{ev['id']}").start()
+    inflight[primary["id"]] = entry
+    threading.Thread(target=run, daemon=True, name=f"handler-{primary['id']}").start()
 
 
 def _collect(conn, inflight: dict[int, dict]) -> int:
@@ -659,25 +726,30 @@ def _collect(conn, inflight: dict[int, dict]) -> int:
         del inflight[eid]      # free the slot before any write: this tick may claim again
         entry["stop"].set()    # the lease thread exits at its next wait
         entry["beat"].join()
-        ev, error = entry["ev"], entry["error"]
+        events, error = entry["events"], entry["error"]
         if error is None:
-            if not db.finish_event(conn, eid, "done", WORKER_ID, ev["attempts"]):
-                log.warning("事件 %s 已被回收并转交（attempts=%s），丢弃本次结果",
-                            eid, ev["attempts"])
-                continue
-            db.add_delivery(conn, eid, entry["text"])
-            processed += 1
-            log.info("done #%s %s:%s", eid, ev["source_type"], ev["source_id"])
+            # One run settled N rows: the same result is each event's result.
+            for ev in events:
+                if not db.finish_event(conn, ev["id"], "done", WORKER_ID, ev["attempts"]):
+                    log.warning("事件 %s 已被回收并转交（attempts=%s），丢弃本次结果",
+                                ev["id"], ev["attempts"])
+                    continue
+                db.add_delivery(conn, ev["id"], entry["text"])
+                processed += 1
+                log.info("done #%s %s:%s", ev["id"], ev["source_type"], ev["source_id"])
             continue
         if _is_timeout(error):
-            _settle_timeout(conn, ev, str(error))
+            for ev in events:
+                _settle_timeout(conn, ev, str(error))
             continue
-        if not db.finish_event(conn, eid, "failed", WORKER_ID, ev["attempts"], repr(error)):
-            log.warning("事件 %s 已被回收并转交，丢弃本次失败结果", eid)
-            continue
-        # str(exc), not repr: a failed D4 run carries the whole review report.
-        db.add_delivery(conn, eid,
-                        f"处理失败：{ev['source_type']}:{ev['source_id']}\n\n{error}")
+        for ev in events:
+            if not db.finish_event(conn, ev["id"], "failed", WORKER_ID, ev["attempts"],
+                                   repr(error)):
+                log.warning("事件 %s 已被回收并转交，丢弃本次失败结果", ev["id"])
+                continue
+            # str(exc), not repr: a failed D4 run carries the whole review report.
+            db.add_delivery(conn, ev["id"],
+                            f"处理失败：{ev['source_type']}:{ev['source_id']}\n\n{error}")
     return processed
 
 
@@ -710,7 +782,8 @@ def _watchdog(conn, inflight: dict[int, dict]) -> None:
             continue
         note = f"单次运行超过 {_handler_budget():g}s 预算，worker 放弃等待"
         log.error("事件 %s %s（子进程仍会按 agent 自己的超时结束）", eid, note)
-        _settle_timeout(conn, entry["ev"], note)
+        for ev in entry["events"]:
+            _settle_timeout(conn, ev, note)
         entry["stop"].set()    # no more lease renewal
         del inflight[eid]      # abandon the wait; the thread stays a daemon
 
@@ -786,13 +859,15 @@ def run_once(conn, on_tick=None) -> int:
             if not inflight:
                 return processed
             continue
-        ev = (db.claim_next(conn, WORKER_ID, exclude_sources=pause_exclusions(conn))
-              if len(inflight) < MAX_HANDLERS else None)
-        if ev is None:
+        room = MAX_HANDLERS - len(inflight)
+        evs = (db.claim_batch(conn, WORKER_ID, min(BATCH_LIMIT, room),
+                              exclude_sources=pause_exclusions(conn))
+               if room > 0 else [])
+        if not evs:
             if not inflight:
                 return processed
             continue
-        _start_handler(conn, ev, inflight)
+        _start_handler(conn, evs, inflight)
 
 
 def poll_github(conn, repo: str) -> dict:
@@ -844,6 +919,7 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
         if time.monotonic() - last_beat["at"] >= HEARTBEAT_INTERVAL / 2:
             try:
                 write_heartbeat(conn)
+                _beat_worker_lease(conn)
                 last_beat["at"] = time.monotonic()
             except sqlite3.Error as exc:
                 log.warning("写心跳失败（下一轮重试）：%s", exc)
@@ -856,6 +932,7 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
         # never let a locked DB turn the health readout into a crash loop.
         try:
             write_heartbeat(conn)
+            _beat_worker_lease(conn)
             last_beat["at"] = time.monotonic()
         except sqlite3.Error as exc:
             log.warning("写心跳失败（下一轮重试）：%s", exc)
@@ -907,13 +984,20 @@ def _selftest() -> int:
     handle() is stubbed for the whole test: the real one would call Hermes.
     """
     global handle, HEARTBEAT_INTERVAL, HEARTBEAT_STALE, HANDLER_BUDGET, HANDLER_SETTLE
-    global write_heartbeat, _budget_announced
+    global write_heartbeat, _budget_announced, BATCH_LIMIT, handle_batch
     original = handle
     original_beat = HEARTBEAT_INTERVAL
     original_stale = HEARTBEAT_STALE
     original_heartbeat = write_heartbeat
     original_budget = HANDLER_BUDGET
     original_settle = HANDLER_SETTLE
+    original_batch = BATCH_LIMIT
+    original_batch_handler = handle_batch
+    # The legacy blocks below assert one-event-at-a-time behaviour (pause must
+    # bite on the next claim, a failure must not touch its neighbours). They get
+    # BATCH_LIMIT=1 so they keep testing exactly that; the batch block near the
+    # end turns batching back on and drives claim_batch itself.
+    BATCH_LIMIT = 1
     original_daily = os.environ.get("WICK_DAILY_BUDGET")
     original_announced = _budget_announced
     # #89: every stub handler below returns "[test] ...", and run_once/serve both
@@ -1724,6 +1808,8 @@ def _selftest() -> int:
         conn.close()
     finally:
         handle = original
+        handle_batch = original_batch_handler
+        BATCH_LIMIT = original_batch
         HEARTBEAT_INTERVAL = original_beat
         HEARTBEAT_STALE = original_stale
         write_heartbeat = original_heartbeat
@@ -1911,10 +1997,56 @@ def _selftest() -> int:
     assert warn_if_stalled(wc) is True, "同一事件换成新阶段后应该再告警一次"
     wc.close()
 
+    # #145: one claim settles several same-source events with ONE run. The
+    # handler is stubbed, so the call counter is the probe: three github_issue
+    # events produce one call, three manual events produce three.
+    BATCH_LIMIT = 3
+    batch_calls: list[list[int]] = []
+
+    def batch_stub(conn, events):
+        batch_calls.append([e["id"] for e in events])
+        return "批处理结果"
+
+    handle_batch = batch_stub
+    bconn = db.connect(":memory:")
+    for n in range(1, 4):
+        db.enqueue(bconn, "github_issue", f"cmyyy/wick#b{n}", {"title": f"批量 {n}"})
+    assert run_once(bconn) == 3, "批量三条没有全部结算为 done"
+    assert len(batch_calls) == 1 and len(batch_calls[0]) == 3, batch_calls
+    rows = bconn.execute("SELECT status FROM events").fetchall()
+    assert {r["status"] for r in rows} == {"done"}, [dict(r) for r in rows]
+    assert bconn.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"] == 3, \
+        "批量里每条事件都该有投递"
+    bconn.close()
+
+    # One failed run fails every row it claimed: they share that one result.
+    def fail_stub(conn, events):
+        raise RuntimeError("批处理失败")
+
+    handle_batch = fail_stub
+    fbc = db.connect(":memory:")
+    for n in range(1, 4):
+        db.enqueue(fbc, "github_issue", f"cmyyy/wick#f{n}", {"title": f"失败 {n}"})
+    assert run_once(fbc) == 0
+    rows = fbc.execute("SELECT status FROM events").fetchall()
+    assert {r["status"] for r in rows} == {"failed"}, [dict(r) for r in rows]
+    fbc.close()
+
+    # manual never merges: three hand-queued tasks are three runs, even at limit 3.
+    batch_calls.clear()
+    handle_batch = batch_stub
+    mbc = db.connect(":memory:")
+    for n in range(3):
+        db.enqueue(mbc, "manual", f"manual-batch-{n}", {"title": f"手派 {n}"})
+    assert run_once(mbc) == 3
+    assert len(batch_calls) == 3 and all(len(ids) == 1 for ids in batch_calls), batch_calls
+    mbc.close()
+
     print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / "
           "预算币种解析与 ≈ 换算、未知币种报错、WICK_FX 覆盖 / "
           "日预算低于照常领、达到即停且仍 pending、在跑的跑完仍记账、0 硬停、日志只一次 / "
           "租约心跳 / 阶段心跳（写读、缺失与垃圾值为 None、按阶段阈值、卡住只告警一次且不回收）/ "
+          "同源批量只跑一次、失败整批标 failed、manual 永远单跑 / "
           "失败隔离 / 未实现 source_type 抛错且 failed 投递点名类型 / followup 走 agent 路径 / "
           "无占位投递 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
           "卡死期间排队的投递照常发出 / "
@@ -1957,6 +2089,15 @@ def main() -> int:
         return 2
 
     conn = db.connect(args.db or db.DEFAULT_DB)
+    # #145: one active worker per inbox. The row is the mutex; the loser exits
+    # before touching the queue. A force-killed holder is detected by pid (same
+    # host) or by an aged-out beat, so no stale slot needs manual cleanup.
+    blocked = db.acquire_worker_lease(conn, WORKER_ID, os.getpid(), WORKER_LEASE_STALE)
+    if blocked is not None:
+        conn.close()
+        print(f"已有 worker 在跑：{blocked['worker_id']} (pid {blocked['pid']})",
+              file=sys.stderr)
+        return 3
     try:
         if args.once:
             n = db.requeue_stale(conn)  # --once is how demos and debugging run: recover here too
@@ -1977,6 +2118,10 @@ def main() -> int:
         serve(conn, args.interval, args.repo, args.github_interval)
         return 0
     finally:
+        try:
+            db.release_worker_lease(conn, WORKER_ID)
+        except sqlite3.Error as exc:  # a broken DB must not mask the real exit path
+            log.warning("worker 租约没释放掉：%s", exc)
         conn.close()
 
 
