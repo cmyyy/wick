@@ -5,6 +5,7 @@ scriptable one (and the only one that works over SSH). Commands:
 
 Usage:
     python src/cli.py status
+    python src/cli.py digest
     python src/cli.py approvals [--all]
     python src/cli.py approve <id>
     python src/cli.py reject <id>
@@ -31,6 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import db  # noqa: E402
 import discover  # noqa: E402
+import outbox  # noqa: E402
 
 SELF_ROOT = Path(__file__).resolve().parent.parent
 
@@ -309,6 +311,26 @@ def cmd_status(args) -> int:
     if budget:
         print(budget)
     conn.close()
+    return 0
+
+
+def cmd_digest(args) -> int:
+    """Send the accumulated progress as one message, now (#147).
+
+    The daily flush happens by itself on the first drain of a new local day;
+    this command is the manual trigger the issue asks for, and it takes
+    everything still parked -- today's included.
+    """
+    conn = connect(args)
+    try:
+        did = outbox.flush_digest(conn)
+        if did is None:
+            print("没有攒下来的进展。")
+            return 0
+        stats = outbox.drain(conn)
+        print(f"摘要已发（投递 #{did}）：{stats}")
+    finally:
+        conn.close()
     return 0
 
 
@@ -1216,6 +1238,8 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="各表状态计数").set_defaults(func=cmd_status)
+    sub.add_parser("digest", help="把攒下的进展合成一条摘要发出去（#147）").set_defaults(
+        func=cmd_digest)
     sub.add_parser("selftest", help="自检").set_defaults(func=lambda _args: _selftest())
 
     p = sub.add_parser("approvals", help="列出待批准项")

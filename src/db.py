@@ -572,9 +572,105 @@ def requeue_stale(conn: sqlite3.Connection) -> int:
 
 # -------------------------------------------------------------- deliveries
 
+# #147: a delivery is either "needs you" (send now) or "progress" (accumulate
+# into one daily digest). The kind is not a column: deliveries has no detail
+# column, so it is the caller's argument and, for progress, a field on the
+# entry parked in meta below.
+DELIVERY_KINDS = ("needs_you", "progress")
+DIGEST_PENDING = "outbox:digest_pending"
+
+
+def _digest_entries(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """The parked progress notices; unreadable/foreign values read as empty.
+
+    A hand-edited or half-written value must not wedge the outbox: progress
+    that cannot be parsed is dropped rather than resent forever.
+    """
+    raw = get_meta(conn, DIGEST_PENDING)
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
+
+
+@locked
+def add_progress(conn: sqlite3.Connection, event_id: int | None, body: str,
+                 channel: str = "feishu") -> int:
+    """Park one progress notice in meta instead of queueing a delivery.
+
+    Returns how many notices are waiting. No deliveries row exists until the
+    digest is flushed, which is the point: a row would be sent by drain.
+    """
+    entries = _digest_entries(conn)
+    entries.append({"kind": "progress", "event_id": event_id, "channel": channel,
+                    "body": body, "at": now()})
+    set_meta(conn, DIGEST_PENDING, json.dumps(entries, ensure_ascii=False))
+    return len(entries)
+
+
+def _entry_day(entry: dict[str, Any]) -> str | None:
+    """The local calendar day a parked notice was created on, if readable."""
+    try:
+        at = datetime.fromisoformat(str(entry.get("at")))
+    except (TypeError, ValueError):
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.astimezone().date().isoformat()
+
+
+@locked
+def take_progress(conn: sqlite3.Connection, before_date: str | None = None
+                  ) -> list[dict[str, Any]]:
+    """Remove parked notices and return them; restartable, so a crash loses none.
+
+    `before_date` (a local YYYY-MM-DD) keeps only notices created on an earlier
+    day, which is what the automatic daily flush asks for: today's progress is
+    still accumulating. None means "everything" (the manual `cli.py digest`).
+    An entry with no readable timestamp is taken: it cannot be dated, and
+    leaving it parked forever would be a silent leak.
+    """
+    entries = _digest_entries(conn)
+    if not entries:
+        return []
+    if before_date is None:
+        taken, rest = entries, []
+    else:
+        taken, rest = [], []
+        for entry in entries:
+            day = _entry_day(entry)
+            (taken if day is None or day < before_date else rest).append(entry)
+    if not taken:
+        return []
+    raw = get_meta(conn, DIGEST_PENDING)
+    # Compare-and-set on the exact value we read: a second drain (the resident
+    # worker plus a manual `cli.py digest`) can only win this UPDATE once, so
+    # the same pile never goes out twice. The loser returns [] and sends nothing.
+    cur = conn.execute(
+        "UPDATE meta SET value=?, updated_at=? WHERE key=? AND value=?",
+        (json.dumps(rest, ensure_ascii=False), now(), DIGEST_PENDING, raw),
+    )
+    conn.commit()
+    return taken if cur.rowcount == 1 else []
+
+
 @locked
 def add_delivery(conn: sqlite3.Connection, event_id: int | None, body: str,
-                 channel: str = "feishu") -> int:
+                 channel: str = "feishu", kind: str = "needs_you") -> int | None:
+    """Queue one delivery, or park it as progress (#147).
+
+    `kind` defaults to needs_you on purpose: an uncategorised result is
+    something the human has to see, and under-reporting a failure is worse than
+    one extra message. progress returns None -- no row, no send.
+    """
+    if kind not in DELIVERY_KINDS:
+        raise ValueError(f"未知投递类型 {kind!r}，只认 {DELIVERY_KINDS}")
+    if kind == "progress":
+        add_progress(conn, event_id, body, channel)
+        return None
     cur = conn.execute(
         "INSERT INTO deliveries (event_id, channel, body, created_at) VALUES (?,?,?,?)",
         (event_id, channel, body, now()),
@@ -719,6 +815,24 @@ def _selftest() -> int:
     row = conn.execute("SELECT status FROM events WHERE id=?", (ev["id"],)).fetchone()
     assert row["status"] == "done"
     assert conn.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"] == 1
+
+    # #147: progress is parked in meta, and take_progress only returns the days
+    # asked for. A row here would be sent by drain, which is the whole bug.
+    assert add_delivery(conn, ev["id"], "进展", kind="progress") is None
+    assert conn.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"] == 1
+    set_meta(conn, DIGEST_PENDING, json.dumps([
+        {"kind": "progress", "event_id": ev["id"], "body": "昨天",
+         "at": "2026-11-01T10:00:00+00:00"},
+        {"kind": "progress", "event_id": ev["id"], "body": "今天",
+         "at": "2026-12-01T10:00:00+00:00"}]))
+    # Stored UTC, compared as the local calendar day: a boundary of 11-15 takes
+    # the older entry only, for any timezone -- today's pile keeps accumulating.
+    taken = take_progress(conn, before_date="2026-11-15")
+    assert [e["body"] for e in taken] == ["昨天"], taken
+    left = json.loads(get_meta(conn, DIGEST_PENDING) or "[]")
+    assert [e["body"] for e in left] == ["今天"], left
+    assert take_progress(conn) == [e for e in left], "手动摘要该取走全部"
+    assert json.loads(get_meta(conn, DIGEST_PENDING) or "[]") == []
 
     # Issue #1: a claim whose heartbeat is fresh is NOT stale. A second worker
     # starting up must leave it running rather than process it a second time.
@@ -1069,7 +1183,9 @@ def _selftest() -> int:
     def hammer(tag: str) -> None:
         try:
             for i in range(ROUNDS):
-                ids.append(add_delivery(cc, None, f"{tag}-{i}"))
+                did = add_delivery(cc, None, f"{tag}-{i}")
+                assert did is not None
+                ids.append(did)
                 set_meta(cc, f"k:{tag}:{i}", str(i))
         except BaseException as exc:  # noqa: BLE001 - the point is to record it
             faults.append(exc)

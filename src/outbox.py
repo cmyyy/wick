@@ -20,6 +20,7 @@ state machine and the CHECK constraint so the historical rows still read, but
 from __future__ import annotations
 
 import logging
+import json
 import os
 import shlex
 import sqlite3
@@ -65,6 +66,67 @@ def _iso(ts: datetime) -> str:
 def backoff_delay(attempts: int) -> int:
     """Seconds to wait after the `attempts`-th failed attempt: 60, 120, 240, ..."""
     return min(BACKOFF_BASE * 2 ** (attempts - 1), BACKOFF_CAP)
+
+
+# ---------------------------------------------------------------- digest
+
+def digest_message(conn: sqlite3.Connection, entries: list[dict]) -> str:
+    """One message for a pile of progress notices (#147).
+
+    Each line names the event's source id so the morning message is scannable
+    (`cmyyy/wick#147`), and reuses the notice's own first line for "what
+    happened". The rest of a long report stays where it already was -- the
+    approval detail, the progress note -- this message is a digest, not the
+    transcript the old per-event receipts copied into chat.
+    """
+    ids = [e["event_id"] for e in entries if isinstance(e.get("event_id"), int)]
+    labels: dict[int, str] = {}
+    if ids:
+        marks = ",".join("?" * len(ids))
+        for row in conn.execute(
+                f"SELECT id, source_id FROM events WHERE id IN ({marks})", tuple(ids)):
+            labels[row["id"]] = row["source_id"]
+    lines = [f"[wick] 进展摘要：{len(entries)} 件"]
+    for entry in entries:
+        body = str(entry.get("body") or "").strip().splitlines()
+        text = " ".join(body[0].split()) if body else "（无正文）"
+        eid = entry.get("event_id")
+        label = labels.get(eid) if isinstance(eid, int) else None
+        lines.append(f"- {label or f'#{eid}'} · {text[:200]}")
+    return "\n".join(lines)
+
+
+@db.locked
+def flush_digest(conn: sqlite3.Connection, *, before_date: str | None = None
+                 ) -> int | None:
+    """Turn parked progress into one delivery; None when there is none.
+
+    `before_date` is the local day to stop at: the automatic daily flush asks
+    for everything older than today, while `cli.py digest` (None) sends the
+    whole pile on demand.
+    """
+    entries = db.take_progress(conn, before_date)
+    if not entries:
+        return None
+    channel = str(entries[0].get("channel") or "feishu")
+    did = db.add_delivery(conn, None, digest_message(conn, entries), channel)
+    log.info("摘要 #%s：%s 条进展", did, len(entries))
+    return did
+
+
+def flush_yesterday(conn: sqlite3.Connection, now: datetime) -> int | None:
+    """First drain of a new local day sends what accumulated before it (#147).
+
+    Age, not a "did today's digest run" flag, is the trigger: an entry created
+    today is still accumulating, so a drain that happens to run right after the
+    first event cannot flush a half-full day. A broken meta value costs a tick,
+    never the outbox.
+    """
+    try:
+        return flush_digest(conn, before_date=now.astimezone().date().isoformat())
+    except Exception:
+        log.exception("摘要结算失败，下一轮重试")
+        return None
 
 
 # ---------------------------------------------------------------- delivery
@@ -189,6 +251,11 @@ def drain(conn: sqlite3.Connection, *, now_dt: datetime | None = None,
     now = now_dt or datetime.now(timezone.utc)
     now_s = _iso(now)
 
+    # #147: the first drain of a new local day folds yesterday's progress into
+    # one message. It lands as an ordinary queued row, so this same pass sends
+    # it; nothing older than today waits for a manual digest.
+    flush_yesterday(conn, now)
+
     stats = {"sent": 0, "failed": 0, "retrying": 0}
     due = conn.execute(
         "SELECT id FROM deliveries WHERE status='queued' "
@@ -275,6 +342,51 @@ def _selftest() -> int:
                  send_fn=lambda body, channel="feishu": got.append((channel, body))) \
         == {"sent": 0, "failed": 0, "retrying": 0}
     assert len(got) == 100, len(got)
+
+    # 2b. #147: progress is parked in meta, not queued; one digest carries the
+    #     whole pile. A needs_you row still goes out on its own.
+    conn = db.connect(":memory:")
+    got.clear()
+    ids: list[int] = []
+    for i in range(5):
+        eid, _ = db.enqueue(conn, "github_issue", f"cmyyy/wick#{700 + i}",
+                            {"title": f"第{i + 1}件"})
+        assert eid is not None
+        ids.append(eid)
+        assert db.add_delivery(conn, eid, f"#{eid} 完成 · 1 个文件",
+                               kind="progress") is None, "progress 不该生成投递行"
+    assert conn.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"] == 0
+    raw_pending = db.get_meta(conn, db.DIGEST_PENDING)
+    assert raw_pending is not None
+    pending = json.loads(raw_pending)
+    assert len(pending) == 5 and pending[0]["kind"] == "progress", pending
+    # Today's pile keeps accumulating: only an earlier day is flushed.
+    assert flush_yesterday(conn, now_dt) is None, "当天攒的进展被提前发了"
+
+    send_mine = lambda body, channel="feishu": got.append((channel, body))  # noqa: E731
+    db.add_delivery(conn, None, "要开 PR 了，批准")
+    assert drain(conn, now_dt=now_dt, send_fn=send_mine)["sent"] == 1
+    assert got == [("feishu", "要开 PR 了，批准")], got
+    raw_left = db.get_meta(conn, db.DIGEST_PENDING)
+    assert raw_left is not None and len(json.loads(raw_left)) == 5, \
+        "needs_you 那条把攒着的进展带走了"
+
+    # An earlier day's pile is sent by drain itself, as one message.
+    db.set_meta(conn, db.DIGEST_PENDING, json.dumps([
+        {"kind": "progress", "event_id": ids[0], "channel": "feishu",
+         "body": "#1 完成 · 没有改动可以提 PR", "at": "2026-11-20T10:00:00+00:00"}]))
+    later = now_dt + timedelta(days=1)
+    stats = drain(conn, now_dt=later, send_fn=send_mine)
+    assert stats["sent"] == 1, stats
+    assert "进展摘要：1 件" in got[-1][1] and "cmyyy/wick#700" in got[-1][1], got[-1][1]
+    assert (db.get_meta(conn, db.DIGEST_PENDING) or "[]") == "[]"
+
+    # The manual digest takes everything still parked, including today's.
+    assert flush_digest(conn) is None, "空数组不该造出一条空摘要"
+    db.add_progress(conn, ids[1], "#2 完成")
+    assert flush_digest(conn) is not None
+    assert drain(conn, now_dt=later, send_fn=send_mine)["sent"] == 1
+    assert "cmyyy/wick#701" in got[-1][1], got[-1][1]
 
     # 3. Backoff is exponential and capped (asserting the formula, not the
     # default: WICK_BACKOFF_BASE may legitimately be tuned from the environment).
