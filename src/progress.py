@@ -14,6 +14,11 @@ TASK_BLOCKS rounds of its own log, so what goes into a prompt is bounded by the
 number of in-flight tasks and by TASK_BLOCKS -- not by how many rounds a task
 has accumulated.
 
+A third kind of memory is not a file: `past_deliveries(conn)` reads what the
+user was already told out of the `deliveries` table, so a second run on the same
+task can see it has already sent that receipt (#148). Same bound, different
+axis: the last PAST_DELIVERIES sent bodies, first line each.
+
 What a killed attempt leaves behind: nothing. The log is written when a run
 RETURNS, so `kill -9` loses that round entirely. The recovery point is the last
 COMPLETED round's record: a reclaimed attempt continues from there, not from
@@ -43,7 +48,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -67,6 +72,8 @@ IN_FLIGHT = {"plan", "need-info", "partial", "run"}
 TASK_BLOCKS = 6      # rounds of one task's own log injected into a prompt
 REPORT_CHARS = 2000  # analysis report kept per round
 PATCH_LINES = 100    # lines of the previous round's patch kept per round
+PAST_DELIVERIES = 20   # already-delivered messages injected into a prompt
+DELIVERY_CHARS = 100   # of each one's body: the first line only (#148)
 
 
 def _dir(env: Mapping[str, str] | None = None) -> Path:
@@ -266,6 +273,72 @@ def load(task: str | None = None) -> tuple[str, str]:
     return index_text, task_text
 
 
+# ---------------------------------------------------------- past deliveries
+
+def _first_line(body: str, limit: int = DELIVERY_CHARS) -> str:
+    """The body's first non-empty line, whitespace collapsed and clipped.
+
+    A delivery body is a whole report (hundreds of chars); the first line is the
+    one-sentence summary ("已提 PR #121（cancel 子命令）") a prompt can afford.
+    """
+    for raw in (body or "").splitlines():
+        line = " ".join(raw.split())
+        if line:
+            return line if len(line) <= limit else line[:limit].rstrip() + "…"
+    return ""
+
+
+def _short_stamp(ts: str | None) -> str:
+    """Stored UTC stamp -> local `MM-DD HH:MM`, the ticket's prompt format.
+
+    Every other time a prompt shows (round timestamps, the ticket) is local wall
+    clock, so a raw UTC stamp here would read as eight hours off in Beijing --
+    the same conversion the panel needed (#93).
+    """
+    text = str(ts or "").strip()
+    if not text:
+        return "??-?? ??:??"
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text.replace("T", " ")[:16]
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone().strftime("%m-%d %H:%M")
+
+
+def past_deliveries(conn, limit: int = PAST_DELIVERIES) -> list[dict]:
+    """What the user has already been told, newest first (#148).
+
+    Rows are `{"at": "12-07 15:40", "line": "已提 PR #121（cancel 子命令）"}`: the
+    time and the body's FIRST line only. Twenty full bodies would crowd the task
+    out of the prompt, and the first line is already the one-sentence summary.
+
+    `sent` only, and ordered by the send clock rather than the id: a throttled
+    row was never delivered (counting it as "already said" would suppress a
+    notice the user never got), and a retried row is sent long after it was
+    queued. Never raises -- a prompt that cannot read history reads as one with
+    no history, which is exactly the case before the first delivery.
+    """
+    if conn is None or limit <= 0:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT body, COALESCE(sent_at, created_at) AS at FROM deliveries "
+            "WHERE status='sent' ORDER BY at DESC, id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    out = []
+    for row in rows:
+        body, at = tuple(row)
+        line = _first_line(body)
+        if line:
+            out.append({"at": _short_stamp(at), "line": line})
+    return out
+
+
 # ---------------------------------------------------------------- selftest
 
 def _selftest() -> int:
@@ -401,11 +474,48 @@ def _selftest() -> int:
             append("issue-5", verdict="部分修复", ts="2026-11-22T17:00:00")  # older, arrives later
             assert parse_index(_read(index))["issue-5"] == "plan", \
                 "旧 ts 覆盖了新 ts，索引显示的不是最新状态"
+
+            # 16. past_deliveries (#148): sent only, first line only, newest send
+            # first. `sent_at` decides the order, not the id -- a row queued days
+            # ago and sent last must not look older than one queued after it.
+            dconn = dbmod.connect(":memory:")
+            d1 = dbmod.add_delivery(dconn, None,
+                                    "已提 PR #121（cancel 子命令）\n\n正文还有几百字，不该进 prompt")
+            dconn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
+                          ("2026-12-07T07:40:00+00:00", d1))
+            dbmod.add_delivery(dconn, None, "还在队列里，没发出去")
+            d3 = dbmod.add_delivery(dconn, None, "已提 PR #139（README 三处）\n\n详细说明")
+            dconn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
+                          ("2026-12-07T08:52:00+00:00", d3))
+            d4 = dbmod.add_delivery(dconn, None, "更早发出，但 id 更大")
+            dconn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
+                          ("2026-12-06T01:00:00+00:00", d4))
+            dconn.commit()
+            got = past_deliveries(dconn)
+            assert [r["line"] for r in got] == [
+                "已提 PR #139（README 三处）",
+                "已提 PR #121（cancel 子命令）",
+                "更早发出，但 id 更大"], got
+            assert not any("详细" in r["line"] or "正文" in r["line"] for r in got), \
+                f"正文第二段进了 prompt：{got}"
+            assert "还在队列里" not in "".join(r["line"] for r in got), \
+                "没发出去的投递被当成了已告诉用户"
+            # Local `MM-DD HH:MM`, not the stored UTC string (08:52Z is 16:52 here).
+            assert re.fullmatch(r"\d\d-\d\d \d\d:\d\d", got[0]["at"]), got[0]["at"]
+            assert len(past_deliveries(dconn, limit=2)) == 2, "limit 没生效"
+            assert past_deliveries(dconn, limit=0) == [], "limit=0 应该什么都不给"
+
+            # 17. No delivery / no table: empty list, never an exception.
+            assert past_deliveries(dbmod.connect(":memory:")) == []
+            assert past_deliveries(None) == []
+            dconn.close()
+            assert past_deliveries(dconn) == [], "读不了库时不能抛"
     finally:
         PROGRESS_DIR = original
 
     print("progress.py selftest OK: 任务 id 映射 / 追加不覆盖 / 索引只在途 / 尾部截断 / "
-          "只带本任务 / 缺文件降级 / 坏索引与坏进度文件降级 / 写入 fence / 索引按 ts 比较")
+          "只带本任务 / 缺文件降级 / 坏索引与坏进度文件降级 / 写入 fence / 索引按 ts 比较 / "
+          "已投递摘要只取 sent 首行、按发送时间倒序、限额")
     return 0
 
 

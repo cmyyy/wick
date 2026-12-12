@@ -641,6 +641,10 @@ worker 接手。
 - **注入**：`progress.load(task)` 返回索引和本任务最近 `TASK_BLOCKS = 6` 轮
   （`src/progress.py:250`、`src/progress.py:67`）；fix 路径在
   `src/agent.py:615-616` 把它交给 prompt。
+- **已经告诉过用户什么**：`progress.past_deliveries(conn)` 从 `deliveries` 表取最近
+  `PAST_DELIVERIES = 20` 条 `sent` 投递的**首行**（按 `sent_at` 倒序，渲染成本地
+  `MM-DD HH:MM`），两条路径都把它作为 prompt 的「最近已经告诉过用户的事」一段注入
+  （#148）。排队中和失败的投递不算——用户没收到，就不算说过。
 - **落盘**：run 结束时 `progress.append(...)`（`src/progress.py:201`，调用点
   `src/agent.py:650`）。写带 claim fence：租约换了就拒绝写，旧 attempt 的结论不会
   覆盖新 attempt 的。
