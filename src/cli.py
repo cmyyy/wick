@@ -128,6 +128,36 @@ def _worker_line(conn) -> str:
             f"——超过 {worker.HEARTBEAT_STALE}s 没更新，进程可能已死")
 
 
+def _fmt_ok_age(seconds: float) -> str:
+    """Compact age for the source lines: 12s ago, 8m ago, 8.0h ago (#144)."""
+    if seconds < 90:
+        return f"{seconds:.0f}s ago"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f}m ago"
+    return f"{seconds / 3600:.1f}h ago"
+
+
+def _source_lines(conn) -> list[str]:
+    """When each external source last answered (#144).
+
+    A worker can be alive while its poll has not succeeded for eight hours: the
+    heartbeat only proves the loop runs, and the old status could not tell those
+    two facts apart. Read from the meta keys the worker writes on success, so the
+    writer and the reader share one spelling.
+    """
+    import worker  # local import: only `status` needs this contract
+    now = datetime.now(timezone.utc)
+    lines = []
+    for label, key in (("poll", worker.POLL_OK_KEY), ("scan", worker.SCAN_OK_KEY)):
+        last = worker.read_last_ok(conn, key)
+        if last is None:
+            lines.append(f"{label:<12} last ok (未知)  没有成功记录")
+            continue
+        age = max(0.0, (now - last).total_seconds())
+        lines.append(f"{label:<12} last ok {_fmt_ok_age(age)}（{last.isoformat(timespec='seconds')}）")
+    return lines
+
+
 def _phase_line(conn) -> str | None:
     """`status`'s phase line, only while an event is actually running (#52).
 
@@ -265,6 +295,8 @@ def cmd_status(args) -> int:
     phase = _phase_line(conn)
     if phase:
         print(phase)
+    for line in _source_lines(conn):
+        print(line)
     print()
     for table, rows in counts.items():
         if not rows:
