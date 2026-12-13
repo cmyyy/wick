@@ -94,6 +94,39 @@ GUARDED_PREFIXES = ("src/prompts/",)
 # reason (appr#77/#78 were exactly that).
 SCHEMA_MARKERS = ("CREATE TABLE", "ALTER TABLE", "DROP TABLE", "CREATE INDEX", "DROP INDEX")
 
+# Consecutive runs stopped by the host's own approval gate before we say
+# something. Claude Code escalates to a human after 3 consecutive denials; the
+# equivalent here is one alarm, because a run wick cannot finish is a mismatch
+# between what the agent wants to run and what the host allows -- and only a
+# human decides which side moves (allowlist entry, or a prompt rule).
+_GATE_STREAK = "gate:blocked_streak"
+_GATE_ALARM_AT = 3
+
+
+def _note_gate_streak(conn, event_id: int | None, salvaged: bool) -> int:
+    """Track consecutive gate blocks; alarm once when it reaches the threshold.
+
+    Counts only the salvageable case (a run the gate stopped after the work was
+    done). A genuine failure resets the streak: the two are different illnesses
+    and mixing them would drown the signal.
+    """
+    import db as dbmod
+
+    if not salvaged:
+        dbmod.set_meta(conn, _GATE_STREAK, "0")
+        return 0
+    streak = int(dbmod.get_meta(conn, _GATE_STREAK) or 0) + 1
+    dbmod.set_meta(conn, _GATE_STREAK, str(streak))
+    if streak == _GATE_ALARM_AT:  # once, not on every further block
+        dbmod.add_delivery(
+            conn, event_id,
+            f"连续 {streak} 次被 hermes 自己的审批闸门挡住（exit 3）。agent 想跑的命令"
+            f"不在 allowlist 里，每次都在活干完之后被拦。两条路选一条："
+            f"`hermes approvals suggest` 挑几条加进 config.yaml 的 command_allowlist，"
+            f"或者在 src/prompts/issue_fix.md 里明确禁止它们。",
+            kind="needs_you")
+    return streak
+
 
 def risk(changes: dict, checks: dict | None = None) -> tuple[str, str]:
     """Does this approval need a human? Returns (level, why).
@@ -341,7 +374,11 @@ def run_prompt(prompt: str, cwd: str | Path | None = None,
         out = (p.stdout or "").strip()
         if p.returncode != 0:
             err = (p.stderr or "").strip().splitlines()[-3:]
-            raise RuntimeError(f"hermes 退出码 {p.returncode}: {' | '.join(err)}")
+            failure = RuntimeError(f"hermes 退出码 {p.returncode}: {' | '.join(err)}")
+            # The code rides on the exception so callers can tell "the host said
+            # no" (3, its approval gate wanted a human) from "the run crashed".
+            failure.returncode = p.returncode
+            raise failure
         if not out:
             raise RuntimeError("hermes 没有输出任何内容")
         return out
@@ -823,8 +860,22 @@ def _handle_issue_fix(conn, events) -> str:
     leftover = leftover_of(text)
     if blocked:
         leftover = f"闸门：没加 --allow-code 却改了非 .md 文件（{', '.join(blocked[:3])}）；{leftover}"
+    # Claude Code's auto mode answers a denial by handing the reason back and
+    # letting the agent take a safer path. wick cannot intercept the command --
+    # the agent is a subprocess -- so the equivalent is to answer the denial at
+    # the end: exit 3 means `hermes -z` hit its own approval gate with nobody to
+    # ask, and it usually fires on the last command, after the edits and checks
+    # are already done. Salvage that result instead of discarding it; the gate
+    # working correctly must not also destroy the work.
+    gated = getattr(run_error, "returncode", None) == 3
+    salvaged = bool(gated and changes["file_count"] and checks["all_ok"])
+    _note_gate_streak(conn, event["id"], salvaged)
     if run_error is not None:
-        leftover = f"上次运行失败（{run_error}）；{leftover}"
+        leftover = (
+            f"agent 被 hermes 的审批闸门挡住（exit 3，一次性模式无人可答），"
+            f"改动已完成且自检全绿，按 diff 收下（这段说明缺失）；{leftover}"
+            if salvaged else f"上次运行失败（{run_error}）；{leftover}"
+        )
     for ev in events:
         progressmod.append(progressmod.task_id(ev),
                            verdict=verdict_of(text, "fix") if text else None,
@@ -833,7 +884,7 @@ def _handle_issue_fix(conn, events) -> str:
                            conn=conn,
                            guard=(ev["id"], ev["attempts"], ev["worker_id"]))
 
-    if run_error is not None:
+    if run_error is not None and not salvaged:
         raise RuntimeError(
             compose_fix_report(payload, text, run_error, checks, changes, worktree, branch)
         ) from run_error
@@ -885,7 +936,11 @@ def _handle_issue_fix(conn, events) -> str:
         # without re-reading the agent's transcript later. The 审了什么 section has no
         # producer here on purpose: review of a change happens after the PR body is
         # generated, so that section is filled in by a human afterwards, not by this.
-        "summary": text[:2000],
+        # A salvaged run has no agent text at all (`_detach` writes to stderr
+        # only), so without this fallback the PR body would carry no sentence
+        # explaining why the report reads the way it does.
+        "summary": text[:2000] or (leftover if salvaged else ""),
+        "gate_blocked": salvaged,
         # #56: when the target was another checkout no check ran. The detail
         # must say "未跑" rather than "0/0" -- this string is what the PR body
         # and the human reading the approval go by.
@@ -1613,6 +1668,97 @@ def _selftest() -> int:
                     assert line not in d109["pr_title"], "超长标题必须回退，不能硬截半句"
             fix_report["text"] = fix_text
             nconn.close()
+
+            # ---- exit 3: the host's own approval gate wanted a human and a
+            # one-shot had nobody to ask. Claude Code answers a denial by handing
+            # the reason back; wick cannot intercept the command (the agent is a
+            # subprocess), so it answers at the end: when the work is already
+            # done, keep it. Discarding a finished, green change because the gate
+            # fired on the last command is the bug -- the gate working correctly
+            # must not also destroy the work.
+            def gate_blocked(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
+                block = RuntimeError(
+                    "hermes 退出码 3: Input required; detached without cancelling."
+                    " Resume this session interactively.")
+                block.returncode = 3
+                raise block
+
+            def crashed(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
+                boom = RuntimeError("hermes 退出码 1: 别的问题")
+                boom.returncode = 1
+                raise boom
+
+            gconn = dbmod.connect(":memory:")
+            saved_rp = run_prompt
+            try:
+                run_prompt = gate_blocked
+                sandbox.diff = fake_diff      # +12/-3 with green checks: salvageable
+                dbmod.enqueue(gconn, "manual", "manual:gated",
+                              {"title": "被审批闸门挡住", "allow_code": True})
+                gev = dbmod.claim_next(gconn, "w-gate")
+                assert gev is not None
+                gnotice = handle_issue_fix(gconn, gev)   # must not raise
+                grow = gconn.execute(
+                    "SELECT detail, status FROM approvals WHERE event_id=?",
+                    (gev["id"],)).fetchone()
+                assert grow is not None, "挡住了但有产出，审批还是要写"
+                assert dbmod.get_meta(gconn, _GATE_STREAK) == "1", \
+                    dbmod.get_meta(gconn, _GATE_STREAK)
+                assert "审批闸门" in json.loads(grow["detail"])["summary"], \
+                    "报告里必须写明是被审批闸门挡的"
+
+                # The breaker, once: 2 prior blocks + this one = the alarm. It
+                # must not repeat on the 4th, or the channel turns into noise.
+                dbmod.set_meta(gconn, _GATE_STREAK, "2")
+                dbmod.enqueue(gconn, "manual", "manual:gated-3rd",
+                              {"title": "第三次被挡", "allow_code": True})
+                gev2 = dbmod.claim_next(gconn, "w-gate")
+                assert gev2 is not None
+                handle_issue_fix(gconn, gev2)
+                assert dbmod.get_meta(gconn, _GATE_STREAK) == "3"
+                gbodies = [r["body"] for r in gconn.execute(
+                    "SELECT body FROM deliveries ORDER BY id")]
+                assert sum("连续 3 次" in b for b in gbodies) == 1, gbodies
+                dbmod.enqueue(gconn, "manual", "manual:gated-4th",
+                              {"title": "第四次被挡", "allow_code": True})
+                gev4 = dbmod.claim_next(gconn, "w-gate")
+                handle_issue_fix(gconn, gev4)
+                gbodies = [r["body"] for r in gconn.execute(
+                    "SELECT body FROM deliveries ORDER BY id")]
+                assert sum("连续 3 次" in b for b in gbodies) == 1, \
+                    f"第四次还在报警，等于噪音：{gbodies}"
+
+                # The other half of the rule: a gate block with nothing to show
+                # for it is still a failure, and so is any other exit code --
+                # otherwise "salvage" becomes a way to launder a crashed run.
+                sandbox.diff = zero_diff
+                dbmod.enqueue(gconn, "manual", "manual:gated-empty",
+                              {"title": "挡住了但没改", "allow_code": True})
+                gev3 = dbmod.claim_next(gconn, "w-gate")
+                try:
+                    handle_issue_fix(gconn, gev3)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("挡住了又什么都没改，不该算成功")
+                assert dbmod.get_meta(gconn, _GATE_STREAK) == "0", \
+                    "真的失败必须把连续计数清零"
+
+                run_prompt = crashed
+                sandbox.diff = fake_diff
+                dbmod.enqueue(gconn, "manual", "manual:crashed",
+                              {"title": "退出码 1", "allow_code": True})
+                gev5 = dbmod.claim_next(gconn, "w-gate")
+                try:
+                    handle_issue_fix(gconn, gev5)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("退出码 1 有改动也必须失败，收下它等于洗白崩溃")
+            finally:
+                run_prompt = saved_rp
+                sandbox.diff = fake_diff
+            gconn.close()
         finally:
             (progressmod.PROGRESS_DIR, run_prompt, run_checks,
              sandbox.create, sandbox.diff) = saved
