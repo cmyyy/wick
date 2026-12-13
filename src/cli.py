@@ -36,6 +36,12 @@ import outbox  # noqa: E402
 
 SELF_ROOT = Path(__file__).resolve().parent.parent
 
+# #165: a hand dispatch whose title *names* an issue ("实现 #161") is that
+# issue's work, not a new independent task. Only a leading reference counts: a
+# title like "按 #158 的评审意见改" talks about another issue, and treating its
+# number as the identity would dedupe it against unrelated work.
+_TITLE_ISSUE = re.compile(r"^\s*(?:实现|修|修复|做|处理|跟进|继续|完成)?\s*#(\d+)\b")
+
 
 def connect(args):
     """Open the DB from CLI args.
@@ -654,6 +660,14 @@ def cmd_enqueue(args) -> int:
     second silently collapsed into one row (#38 F1). Pass --id to deliberately
     re-use an id and hit dedupe.
 
+    When the payload names an issue -- --number, or a title that *is* the issue
+    ("实现 #161") -- the row still lands as `manual` but its dedupe_key becomes
+    the issue's `github_issue:{repo}#{number}` (#165). poll derives exactly that
+    identity, so whichever path runs first, the other one becomes a duplicate
+    instead of a second event that burns a second run. --id is the escape hatch
+    for a deliberate re-dispatch: it keeps the timestamp identity, so it never
+    collapses into an issue event.
+
     --repo-dir names the local checkout the run may change (#55); it defaults to
     this repo. Three checks gate it before anything is queued: the directory
     exists, it is a git work tree, and its origin parses to owner/name. The slug
@@ -668,20 +682,37 @@ def cmd_enqueue(args) -> int:
         return 1
     conn = connect(args)
     try:
+        # #165: the number decides whether this dispatch IS an issue. Read it
+        # before the payload so a title-parsed number also names the branch and
+        # the prompt's 编号, instead of only steering dedupe.
+        number = args.number
+        if number is None and not args.id:
+            m = _TITLE_ISSUE.match(args.title)
+            if m:
+                number = int(m.group(1))
         sid = args.id or f"{db.now()}-{uuid.uuid4().hex[:6]}"
         payload = {"title": args.title, "repo_dir": str(repo_dir),
                    "repo": _repo_slug(repo_dir)}
-        if args.number:
-            payload["number"] = args.number
+        if number is not None:
+            payload["number"] = number
         if getattr(args, "allow_code", False):
             payload["allow_code"] = True
-        eid, created = db.enqueue(conn, "manual", sid, payload)
+        identity = (("github_issue", f"{payload['repo']}#{number}")
+                    if number is not None and not args.id else None)
+        eid, created = db.enqueue(conn, "manual", sid, payload, dedupe_as=identity)
         conn.commit()
         if created:
             gate = "" if payload.get("allow_code") else "（未加 --allow-code：只允许改 .md）"
             print(f"已派活 #{eid}（manual:{sid}）：{args.title}{gate}")
         else:
-            print(f"已存在 #{eid}（dedupe 命中，未重复入队）：{args.title}")
+            # #165: say which event already owns the task, and how to run it
+            # again -- a done/failed job deduped here is not "queued", and the
+            # operator would otherwise wait for a run that will never happen.
+            row = conn.execute("SELECT status FROM events WHERE id=?", (eid,)).fetchone()
+            status = row["status"] if row else "?"
+            hint = (f"；再跑一次用 python src/cli.py retry {eid}"
+                    if status in ("done", "failed") else "")
+            print(f"已存在 #{eid}（{status}，dedupe 命中，未重复入队）：{args.title}{hint}")
         return 0
     finally:
         conn.close()
@@ -743,14 +774,14 @@ def _selftest() -> int:
         db.add_delivery(conn, eid, "已处理")
         conn.close()
 
-        def run(fn, **kw) -> tuple[int, str]:
+        def run(fn, *, db_path=None, **kw) -> tuple[int, str]:
             # stderr goes into the same buffer: a refused command explains itself
             # there, and the assertions below need to see that text too.
             # repo_dir=None: enqueue's default, same as omitting --repo-dir.
             kw.setdefault("repo_dir", None)
             buf = io.StringIO()
             with redirect_stdout(buf), redirect_stderr(buf):
-                rc = fn(argparse.Namespace(db=str(path), **kw))
+                rc = fn(argparse.Namespace(db=str(db_path or path), **kw))
             return rc, buf.getvalue()
 
         # enqueue (#30): a hand-queued task lands as a manual event the worker can
@@ -839,6 +870,53 @@ def _selftest() -> int:
         gate_row = c.execute("SELECT payload FROM events WHERE "
                              "json_extract(payload, '$.title')='改代码'").fetchone()
         assert json.loads(gate_row["payload"]).get("allow_code") is True, gate_row["payload"]
+
+        # #165: the same issue must not be queued by both paths. A hand dispatch
+        # that names the issue ("实现 #161", or --number) shares poll's
+        # `github_issue:repo#N` dedupe key, so whichever path comes second is a
+        # duplicate. Its own DB: the queue below is counted by later assertions.
+        dpath = Path(td) / "dedupe.db"
+        dconn = db.connect(dpath)
+        slug = _repo_slug(SELF_ROOT)
+
+        # Order 1, manual first then poll: poll's enqueue must find the row and
+        # create nothing, or the worker runs the same issue twice.
+        rc, out = run(cmd_enqueue, db_path=dpath, title="实现 #161", number=None,
+                      id=None, allow_code=True)
+        assert rc == 0 and "已派活" in out, out
+        _eid, created = db.enqueue(dconn, "github_issue", f"{slug}#161",
+                                   {"title": "poll 捞到的同一条"})
+        assert created is False, "manual 派过的 issue 又被 poll 建了一条事件"
+        assert dconn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 1, \
+            [dict(r) for r in dconn.execute("SELECT id, source_type, source_id FROM events")]
+
+        # Order 2, poll first then manual: the dispatch must report the existing
+        # event instead of queueing a second one.
+        db.enqueue(dconn, "github_issue", f"{slug}#162", {"title": "poll 先捞到"})
+        rc, out = run(cmd_enqueue, db_path=dpath, title="实现 #162", number=None,
+                      id=None)
+        assert rc == 0 and "已存在" in out and "已派活" not in out, out
+        rows = dconn.execute("SELECT source_type, source_id FROM events "
+                             "WHERE dedupe_key=?",
+                             (db.dedupe_key("github_issue", f"{slug}#162"),)).fetchall()
+        assert len(rows) == 1 and rows[0]["source_type"] == "github_issue", \
+            [dict(r) for r in rows]
+
+        # The shared key must not change what the row IS: a hand dispatch still
+        # lands as `manual` (claim_batch keeps it alone, pause still parks it),
+        # and the payload carries the number that named it.
+        mrow = dconn.execute("SELECT source_type, source_id, payload FROM events "
+                             "WHERE dedupe_key=?",
+                             (db.dedupe_key("github_issue", f"{slug}#161"),)).fetchone()
+        assert mrow is not None and mrow["source_type"] == "manual", dict(mrow or {})
+        assert json.loads(mrow["payload"])["number"] == 161, mrow["payload"]
+
+        # A title that merely mentions a number is not that issue: deduping it
+        # against unrelated work would silently drop a real task.
+        rc, out = run(cmd_enqueue, db_path=dpath, title="按 #161 的评审意见改",
+                      number=None, id=None)
+        assert rc == 0 and "已派活" in out, out
+        dconn.close()
 
         # pause (#30): excluding manual must not hide a github_issue sitting in the
         # same queue -- otherwise the escape hatch is just a stop button.
@@ -1228,7 +1306,8 @@ def _selftest() -> int:
           "批准一次且只一次 / 批准发现可做转事件且同 key 不重复 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
           "cancel 删 pending、拒绝 running 除非 --force、--force 先标 failed 再杀进程树且不 requeue / "
           "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / "
-          "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜")
+          "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜 / "
+          "手派点名的 issue 与 poll 共用去重键（两种顺序各只一条）")
     return 0
 
 
@@ -1267,8 +1346,10 @@ def main() -> int:
     p.add_argument("--title", required=True, help="要做什么")
     p.add_argument("--repo-dir", default=None,
                    help="目标仓库的本地 clone 路径（默认本仓库）")
-    p.add_argument("--number", type=int, default=None, help="关联的 issue 号（可选）")
-    p.add_argument("--id", default=None, help="source_id（默认时间戳+随机后缀；同名重派需显式给）")
+    p.add_argument("--number", type=int, default=None,
+                   help="关联的 issue 号（给了就按这个 issue 去重，与 poll 同一把钥匙）")
+    p.add_argument("--id", default=None,
+                   help="source_id（默认时间戳+随机后缀；同名重派需显式给，给了就不按 issue 去重）")
     p.add_argument("--allow-code", action="store_true",
                    help="允许改任何文件（默认只允许改 .md）")
     p.set_defaults(func=cmd_enqueue)

@@ -284,6 +284,8 @@ D9 的验收原本有一条「制造卡死的 handler，看门狗 3 分钟内放
 
 **二，免批名单 `WICK_TRUSTED_AUTHORS`，默认取 `WICK_REPO` 的 owner。** 判据是 **issue 是谁开的**，不是内容。名单内作者开的 issue 直接 `enqueue`（`source_type='github_issue'`、`source_id='<repo>#<number>'`、`allow_code=True`）——身份和 `sources/github.py` 的 poll 同一条，否则同一个 issue 会有两套 `dedupe_key`、被两条路径各派一次（`src/discover.py` 的 `run_scan`，#124）。名单外作者的 issue 和所有扫出来的信号都先提议（`src/discover.py:335-347`、`src/discover.py:410-428`）。默认 owner 的理由很直接：已经拥有这个仓库的人开 issue，就是在说「做这个」，再问一次是多余。否决「按 label / 正文关键词判免批」——两者都能被伪造或误判，作者登录名是 API 给的客观字段。
 
+**手工派活是同一套身份（#165）。** `cli.py enqueue` 的标题点名了 issue（`实现 #161`，编号在标题开头）或给了 `--number` 时，`dedupe_key` 也按 `github_issue:<repo>#<number>` 算（`db.enqueue` 的 `dedupe_as`），即使行本身仍是 `manual`（这样 `claim_batch` 还是一条一跑、`pause` 还停得住它）。两条路径共用一把钥匙，谁先谁后都只留一条事件；否则同一条 issue 被手工和 poll 各派一次，worker 白跑两遍。只是中间提到编号的标题（`按 #158 的评审意见改`）不算点名——它讲的是另一条 issue，按它去重会把不相干的活吞掉。
+
 **三，频率拆两个独立节奏。** `ci-failure` 每 tick 扫（一次 API 调用，时效强）；`issue` / `dep` / `todo` 每天一次，用 `meta` 表记 watermark `discover:<repo>:last_scan`（`src/discover.py:55-56`、`src/discover.py:401-406`）。watermark 写的是本轮**开始**时间，和 `github.py` 的 poll 同一个口径：一个源失败也成本天一次，崩在中间则下一 tick 重来。另三类按人的尺度变，每 tick 扫只是烧网络和额度。整段发现层挂在 `serve()` 的 `if repo:` 下（`src/worker.py:858-868`）：worker 不带 `--repo owner/name` 就不扫。
 
 **四，一次最多 3 条，按 signal 优先级排。** `ci-failure > issue > dep > todo`（`src/discover.py:60-62`），超出的直接丢弃、不排队等下次（`src/discover.py:88-118`）。上限**直接决定误报率的分母**：放宽上限就是把分母变成噪音垃圾桶。同级用稳定排序保留输入顺序，调用方的「新 → 旧」不被改写。否决「按分数混排」——没有可校准的权重，先验排序只是不带数字的猜测。
