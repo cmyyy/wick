@@ -149,6 +149,17 @@ def poll(conn, repo: str, fetch=None, token: str | None = None,
     stats = {"fetched": len(raw), "skipped_pr": 0, "skipped_closed": 0,
              "created": 0, "duplicate": 0}
 
+    # Authors whose issues skip the approval gate get a real code task: a
+    # trusted author's "go do it" is not an .md-only errand. Same rule as
+    # discover.py:350 — without allow_code the agent claims the event, sees it
+    # may only touch .md, and returns "0 个文件 +0/-0" while the outbox still
+    # reports 完成. Imported here, not at module level: discover.py pulls in
+    # nothing from this file, but keeping it local avoids loading the scanner
+    # for callers that only need summarize().
+    from discover import trusted_authors  # noqa: E402
+
+    trusted = trusted_authors(repo)
+
     for issue in raw:
         if "pull_request" in issue:  # a PR is not an issue event
             stats["skipped_pr"] += 1
@@ -156,8 +167,11 @@ def poll(conn, repo: str, fetch=None, token: str | None = None,
         if issue.get("state") != "open":  # a closed issue is history, not work
             stats["skipped_closed"] += 1
             continue
+        payload = summarize(issue, repo)
+        if payload.get("author") in trusted:
+            payload["allow_code"] = True
         _eid, created = db.enqueue(
-            conn, "github_issue", f"{repo}#{issue['number']}", summarize(issue, repo)
+            conn, "github_issue", f"{repo}#{issue['number']}", payload
         )
         stats["created" if created else "duplicate"] += 1
 
@@ -186,13 +200,15 @@ def _selftest() -> int:
              "state": "open", "labels": [], "user": {"login": "cmyyy"}},
             {"number": 4, "title": "已经关掉了", "body": "不用做", "html_url": "u4",
              "state": "closed", "labels": [], "user": {"login": "cmyyy"}},
+            {"number": 5, "title": "外人开的", "body": "要你批", "html_url": "u5",
+             "state": "open", "labels": [], "user": {"login": "some-outsider"}},
         ]
 
     s1 = poll(conn, repo, fetch=fake_fetch)
-    assert s1["fetched"] == 4, s1
+    assert s1["fetched"] == 5, s1
     assert s1["skipped_pr"] == 1, s1           # the PR is dropped
     assert s1["skipped_closed"] == 1, s1       # so is the closed issue
-    assert s1["created"] == 2, s1              # only two become events
+    assert s1["created"] == 3, s1              # only three become events
     assert s1["duplicate"] == 0, s1
 
     row = conn.execute("SELECT payload FROM events WHERE source_id=?",
@@ -203,14 +219,21 @@ def _selftest() -> int:
                             (f"{repo}#3",)).fetchone()
     assert "已截断" in json.loads(long_row["payload"])["body"]
 
+    # The repo owner (fallback trusted author) gets a real code task...
+    assert p.get("allow_code") is True, p
+    # ...an outsider does not, or the agent would burn a run returning +0/-0.
+    outsider = conn.execute("SELECT payload FROM events WHERE source_id=?",
+                            (f"{repo}#5",)).fetchone()
+    assert "allow_code" not in json.loads(outsider["payload"]), outsider["payload"]
+
     # The closed issue never became an event.
     assert conn.execute("SELECT COUNT(*) c FROM events WHERE source_id=?",
                         (f"{repo}#4",)).fetchone()["c"] == 0
 
     # A second poll over the same batch creates nothing new.
     s2 = poll(conn, repo, fetch=fake_fetch)
-    assert s2["created"] == 0 and s2["duplicate"] == 2, s2
-    assert conn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 2
+    assert s2["created"] == 0 and s2["duplicate"] == 3, s2
+    assert conn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 3
 
     # The watermark advanced and is passed back into the next fetch.
     assert db.get_meta(conn, f"github:{repo}:last_poll") is not None
