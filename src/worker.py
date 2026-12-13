@@ -38,6 +38,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import config  # noqa: E402
+
+# #163: the file `wick init` writes has to land before the imports below, which
+# read WICK_MODE / WICK_BATCH_LIMIT from the environment at module level.
+config.load()
+
 import db  # noqa: E402
 import discover  # noqa: E402
 import outbox  # noqa: E402
@@ -920,6 +926,16 @@ def run_once(conn, on_tick=None) -> int:
         state = budget_state(conn)
         if state["halted"]:
             _announce_budget_halt(conn, state)
+            room = MAX_HANDLERS - len(inflight)
+            # #161: a halt stops spending, not the alarms. self_alarm is the
+            # "tell the human something broke" source and costs no model run;
+            # every other source stays blocked, including one already due.
+            alarms = (db.claim_batch(conn, WORKER_ID, min(BATCH_LIMIT, room),
+                                     only_sources=(SELF_ALARM,))
+                      if room > 0 else [])
+            if alarms:
+                _start_handler(conn, alarms, inflight)
+                continue
             if not inflight:
                 return processed
             continue
@@ -1383,6 +1399,30 @@ def _selftest() -> int:
         # It is the parked row the test is about; leaving it pending would let
         # the rest of the selftest drain it once the cap is raised again.
         conn.execute("DELETE FROM events WHERE source_id='budget-blocked'")
+
+        # #161: a halted budget must still claim self_alarm -- that event is how
+        # the worker says "something broke", and the message matters most after
+        # the spend that broke it. Every other source stays blocked.
+        db.enqueue(conn, "github_issue", "budget-halted-issue", {"title": "仍该被挡"})
+        db.enqueue(conn, SELF_ALARM, "budget-halted-alarm", {"title": "预算烧完也要报警"})
+        assert run_once(conn) == 1, "预算 halted 时 self_alarm 应该被领取"
+        halted_rows = {
+            r["source_id"]: (r["status"], r["attempts"])
+            for r in conn.execute(
+                "SELECT source_id, status, attempts FROM events "
+                "WHERE source_id IN ('budget-halted-issue','budget-halted-alarm')")
+        }
+        assert halted_rows["budget-halted-alarm"] == ("done", 1), halted_rows
+        assert halted_rows["budget-halted-issue"] == ("pending", 0), halted_rows
+        # needs_you is the only kind that writes a deliveries row (#147): its
+        # presence proves the alarm skipped the daily digest.
+        alarm_delivery = conn.execute(
+            "SELECT body FROM deliveries WHERE body LIKE '%处理了 budget-halted-alarm%'"
+        ).fetchone()
+        assert alarm_delivery is not None, "self_alarm 的投递没进 needs_you 队列"
+        conn.execute("DELETE FROM deliveries WHERE body LIKE '%处理了 budget-halted-alarm%'")
+        conn.execute("DELETE FROM events WHERE source_id IN "
+                     "('budget-halted-issue','budget-halted-alarm')")
 
         # A run that was already in flight when the cap was crossed finishes and
         # books its cost; only the next claim is refused.
@@ -2344,6 +2384,7 @@ def _selftest() -> int:
     print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / "
           "预算币种解析与 ≈ 换算、未知币种报错、WICK_FX 覆盖 / "
           "日预算低于照常领、达到即停且仍 pending、在跑的跑完仍记账、0 硬停、日志只一次 / "
+          "#161 预算 halted 仍领取 self_alarm、其他来源仍 pending / "
           "租约心跳 / 阶段心跳（写读、缺失与垃圾值为 None、按阶段阈值、卡住只告警一次且不回收）/ "
           "同一任务的多条只跑一次、失败整批标 failed、manual 永远单跑 / "
           "失败隔离 / 未实现 source_type 抛错且 failed 投递点名类型 / followup 走 agent 路径 / "
@@ -2388,6 +2429,9 @@ def main() -> int:
         print(f"worker 拒绝启动：{exc}", file=sys.stderr)
         return 2
 
+    # #163: `wick init` stored the repo, so `wick-worker` with no flags is the
+    # whole start path; --repo still wins when someone passes it explicitly.
+    repo = args.repo or config.repo()
     conn = db.connect(args.db or db.DEFAULT_DB)
     # #145: one active worker per inbox. The row is the mutex; the loser exits
     # before touching the queue. A force-killed holder is detected by pid (same
@@ -2403,8 +2447,8 @@ def main() -> int:
             n = db.requeue_stale(conn)  # --once is how demos and debugging run: recover here too
             if n:
                 log.warning("回收了 %s 条心跳超时的事件", n)
-            if args.repo:
-                poll_github(conn, args.repo)  # --once also refreshes the source
+            if repo:
+                poll_github(conn, repo)  # --once also refreshes the source
             ran = process_approvals(conn)
             if ran:
                 print(f"执行了 {ran} 个已批准的动作")
@@ -2415,7 +2459,7 @@ def main() -> int:
             print(f"处理了 {n} 条事件")
             print(f"投递: {outbox.drain(conn)}")
             return 0
-        serve(conn, args.interval, args.repo, args.github_interval)
+        serve(conn, args.interval, repo, args.github_interval)
         return 0
     finally:
         try:

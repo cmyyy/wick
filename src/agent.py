@@ -28,6 +28,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+import config  # ships beside this module; see config.py (#163)
+
+# Loaded before the constants below, which read the environment: `wick init`'s
+# file is the reason WICK_HERMES_BIN / WICK_HERMES_PROFILE can be left unset.
+config.load()
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 HERMES_BIN = os.environ.get("WICK_HERMES_BIN", "hermes")
@@ -77,6 +83,88 @@ NO_PROGRESS_RETRY = (
 NO_DELIVERIES = "（没有最近投递记录）"
 # The only irreversible action this version asks permission for.
 _ACTION_LABEL = "提 PR"
+
+# Files whose change alters how every future run behaves, or that a `git revert`
+# cannot undo. Everything else is a branch, a pushed ref and an unmerged PR --
+# all three discardable. Same argument Claude Code's auto mode uses for letting
+# in-project edits through without a classifier (arXiv 2604.04978 §2: "in-project
+# edits are reviewable via version control"). The one irreversible step, merging,
+# is not in this path at all -- actions.execute_approval only commits, pushes and
+# opens the PR.
+GUARDED_FILES = ("AGENTS.md", "SOUL.md")
+GUARDED_PREFIXES = ("src/prompts/",)
+# Only the DDL, not the whole of db.py: `CREATE TABLE IF NOT EXISTS` never
+# migrates an existing database, so a schema change is unrecoverable by revert.
+# Rewriting a query in the same file is as recoverable as any other .py edit --
+# guarding the file outright would send every claim_batch fix to a human for no
+# reason (appr#77/#78 were exactly that).
+SCHEMA_MARKERS = ("CREATE TABLE", "ALTER TABLE", "DROP TABLE", "CREATE INDEX", "DROP INDEX")
+
+# Consecutive runs stopped by the host's own approval gate before we say
+# something. Claude Code escalates to a human after 3 consecutive denials; the
+# equivalent here is one alarm, because a run wick cannot finish is a mismatch
+# between what the agent wants to run and what the host allows -- and only a
+# human decides which side moves (allowlist entry, or a prompt rule).
+_GATE_STREAK = "gate:blocked_streak"
+_GATE_ALARM_AT = 3
+
+
+def _note_gate_streak(conn, event_id: int | None, salvaged: bool) -> int:
+    """Track consecutive gate blocks; alarm once when it reaches the threshold.
+
+    Counts only the salvageable case (a run the gate stopped after the work was
+    done). A genuine failure resets the streak: the two are different illnesses
+    and mixing them would drown the signal.
+    """
+    import db as dbmod
+
+    if not salvaged:
+        dbmod.set_meta(conn, _GATE_STREAK, "0")
+        return 0
+    streak = int(dbmod.get_meta(conn, _GATE_STREAK) or 0) + 1
+    dbmod.set_meta(conn, _GATE_STREAK, str(streak))
+    if streak == _GATE_ALARM_AT:  # once, not on every further block
+        dbmod.add_delivery(
+            conn, event_id,
+            f"连续 {streak} 次被 hermes 自己的审批闸门挡住（exit 3）。agent 想跑的命令"
+            f"不在 allowlist 里，每次都在活干完之后被拦。两条路选一条："
+            f"`hermes approvals suggest` 挑几条加进 config.yaml 的 command_allowlist，"
+            f"或者在 src/prompts/issue_fix.md 里明确禁止它们。",
+            kind="needs_you")
+    return streak
+
+
+def risk(changes: dict, checks: dict | None = None) -> tuple[str, str]:
+    """Does this approval need a human? Returns (level, why).
+
+    `auto` is not "no gate": the work still lands on a branch and an unmerged PR,
+    and a bad one is closed or reverted. `ask` is for the two things a revert
+    cannot reach -- agent behaviour (prompts, AGENTS.md) and schema that old
+    databases will not migrate past -- plus the case where nothing was verified
+    at all.
+
+    The upstream checks already guarantee `checks['all_ok']`, `not blocked` and
+    `changes['file_count']` before we get here, so re-testing them would only
+    restate an invariant that already raised. `skipped` is different: an empty
+    check list reports all_ok=True while nothing ran, which is exactly the run
+    that must not pass on its own.
+    """
+    if checks and checks.get("skipped"):
+        return "ask", "自检没跑（目标仓库没有可用的自检清单），等于没验过"
+    files = changes.get("files") or []
+    for name in files:
+        if name in GUARDED_FILES:
+            return "ask", f"{name} 一改就影响以后每一次运行，revert 不回来"
+        if any(name.startswith(p) for p in GUARDED_PREFIXES):
+            return "ask", f"{name} 决定 agent 怎么干活，不该由 agent 自己改"
+    patch = changes.get("patch") or ""
+    if "src/db.py" in files and any(m in patch for m in SCHEMA_MARKERS):
+        return "ask", "schema 变更：老库不会被自动迁移，revert 也救不回来"
+    added = changes.get("lines_added") or 0
+    removed = changes.get("lines_removed") or 0
+    if removed > added:
+        return "ask", f"净删 {removed - added} 行，删代码比加代码难救"
+    return "auto", f"{len(files)} 个文件 +{added}/-{removed}，自检全绿，PR 未合可弃"
 
 
 def _issue_number(payload: dict):
@@ -292,7 +380,11 @@ def run_prompt(prompt: str, cwd: str | Path | None = None,
         out = (p.stdout or "").strip()
         if p.returncode != 0:
             err = (p.stderr or "").strip().splitlines()[-3:]
-            raise RuntimeError(f"hermes 退出码 {p.returncode}: {' | '.join(err)}")
+            failure = RuntimeError(f"hermes 退出码 {p.returncode}: {' | '.join(err)}")
+            # The code rides on the exception so callers can tell "the host said
+            # no" (3, its approval gate wanted a human) from "the run crashed".
+            failure.returncode = p.returncode
+            raise failure
         if not out:
             raise RuntimeError("hermes 没有输出任何内容")
         return out
@@ -483,13 +575,18 @@ def _first_sentence(text: str) -> str:
 
 def compose_fix_notice(text: str, checks: dict, changes: dict, event_id: int,
                        approval_id: int | None = None,
-                       no_changes: bool = False) -> str:
+                       no_changes: bool = False,
+                       auto: bool = False) -> str:
     """The short completion notice (#69), at most four lines.
 
     The full report still goes into the approval detail and the PR body; this
     string is only what the chat channel gets, because a few hundred lines of
     transcript is not a notification. Deliberately no length knob: the format
     is fixed here, not configurable.
+
+    `auto` says the gate already opened itself (risk() judged the change
+    discardable). Saying "待批准" then would send the human to look for a
+    decision that does not exist.
     """
     from actions import _pr_summary
 
@@ -507,7 +604,8 @@ def compose_fix_notice(text: str, checks: dict, changes: dict, event_id: int,
     if approval_id is not None:
         # The approve/reject CLI hints belong to `cli.py status` and the PR, not
         # to a chat message the user reads on a phone.
-        lines.append(f"待批准 #{approval_id}")
+        lines.append(f"已自动批准 #{approval_id}（分支 + 未合 PR，弃掉即可）"
+                     if auto else f"待批准 #{approval_id}")
     elif no_changes:
         lines.append("没有改动可以提 PR")
     return "\n".join(lines)
@@ -768,8 +866,22 @@ def _handle_issue_fix(conn, events) -> str:
     leftover = leftover_of(text)
     if blocked:
         leftover = f"闸门：没加 --allow-code 却改了非 .md 文件（{', '.join(blocked[:3])}）；{leftover}"
+    # Claude Code's auto mode answers a denial by handing the reason back and
+    # letting the agent take a safer path. wick cannot intercept the command --
+    # the agent is a subprocess -- so the equivalent is to answer the denial at
+    # the end: exit 3 means `hermes -z` hit its own approval gate with nobody to
+    # ask, and it usually fires on the last command, after the edits and checks
+    # are already done. Salvage that result instead of discarding it; the gate
+    # working correctly must not also destroy the work.
+    gated = getattr(run_error, "returncode", None) == 3
+    salvaged = bool(gated and changes["file_count"] and checks["all_ok"])
+    _note_gate_streak(conn, event["id"], salvaged)
     if run_error is not None:
-        leftover = f"上次运行失败（{run_error}）；{leftover}"
+        leftover = (
+            f"agent 被 hermes 的审批闸门挡住（exit 3，一次性模式无人可答），"
+            f"改动已完成且自检全绿，按 diff 收下（这段说明缺失）；{leftover}"
+            if salvaged else f"上次运行失败（{run_error}）；{leftover}"
+        )
     for ev in events:
         progressmod.append(progressmod.task_id(ev),
                            verdict=verdict_of(text, "fix") if text else None,
@@ -778,7 +890,7 @@ def _handle_issue_fix(conn, events) -> str:
                            conn=conn,
                            guard=(ev["id"], ev["attempts"], ev["worker_id"]))
 
-    if run_error is not None:
+    if run_error is not None and not salvaged:
         raise RuntimeError(
             compose_fix_report(payload, text, run_error, checks, changes, worktree, branch)
         ) from run_error
@@ -830,7 +942,11 @@ def _handle_issue_fix(conn, events) -> str:
         # without re-reading the agent's transcript later. The 审了什么 section has no
         # producer here on purpose: review of a change happens after the PR body is
         # generated, so that section is filled in by a human afterwards, not by this.
-        "summary": text[:2000],
+        # A salvaged run has no agent text at all (`_detach` writes to stderr
+        # only), so without this fallback the PR body would carry no sentence
+        # explaining why the report reads the way it does.
+        "summary": text[:2000] or (leftover if salvaged else ""),
+        "gate_blocked": salvaged,
         # #56: when the target was another checkout no check ran. The detail
         # must say "未跑" rather than "0/0" -- this string is what the PR body
         # and the human reading the approval go by.
@@ -842,6 +958,9 @@ def _handle_issue_fix(conn, events) -> str:
         # The approval is the batch's one PR; name every row it settles so the
         # human can tell why several events went done at once.
         detail["batch_event_ids"] = [e["id"] for e in events]
+    level, why = risk(changes, checks)
+    detail["risk"] = level
+    detail["risk_reason"] = why
     approval_id = dbmod.request_approval(conn, event["id"], _ACTION_LABEL, detail,
                                          worker_id=event["worker_id"],
                                          attempts=event["attempts"])
@@ -849,10 +968,15 @@ def _handle_issue_fix(conn, events) -> str:
         # The lease was reclaimed while we worked: some other attempt owns the
         # event now. Queue nothing -- the worker drops the whole result.
         raise RuntimeError("事件已被回收并转交，本次结果作废（不写审批、不投递）")
+    if level == "auto":
+        # Granted here instead of by the human: the gate is now the branch plus
+        # the unmerged PR. `_result_kind` sees no `waiting` row for this event,
+        # so the notice rides the daily digest instead of pinging (#147).
+        dbmod.mark_auto_approved(conn, approval_id, why)
     # #69: the chat gets four lines; the whole report stays in the approval
     # detail (summary) and the PR body (_pr_body still renders it in full).
     return compose_fix_notice(text, checks, changes, event["id"],
-                              approval_id=approval_id)
+                              approval_id=approval_id, auto=(level == "auto"))
 
 
 # ---------------------------------------------------------------- selftest
@@ -1258,7 +1382,10 @@ def _selftest() -> int:
         sandbox.create, sandbox.diff = fake_create, fake_diff
         try:
             report = handle_issue_fix(fconn, fevent)
-            assert "待批准" in report, report[:200]
+            # risk(): src/outbox.py +12/-3 is net-positive and unguarded, so the
+            # gate opened itself. The notice must say so -- "待批准" would send
+            # the human looking for a decision that does not exist.
+            assert "已自动批准" in report, report[:200]
             assert trail == ["claim", "prompt", "checks", "approval", "done"], \
                 f"fix 路径的阶段轨迹错了：{trail}"
             final = worker_mod.read_phase(fconn)
@@ -1279,9 +1406,12 @@ def _selftest() -> int:
             for banned in ("批准: python", "拒绝: python"):
                 assert banned not in report, f"聊天消息里还留着 CLI 提示：{banned}\n{report}"
             row69 = fconn.execute(
-                "SELECT detail FROM approvals WHERE event_id=? AND status='waiting'",
+                "SELECT detail, status FROM approvals WHERE event_id=?",
                 (fevent["id"],)).fetchone()
             assert row69 is not None, "正常路径没写审批"
+            assert row69["status"] == "approved", \
+                f"auto 级的审批该自动放行，实际 {row69['status']}"
+            assert json.loads(row69["detail"])["risk"] == "auto", row69["detail"][:300]
             summary69 = json.loads(row69["detail"])["summary"]
             for must in ("判定：部分修复", "根因：outbox.drain", "遗留问题：eval 用例还没补"):
                 assert must in summary69, \
@@ -1397,7 +1527,7 @@ def _selftest() -> int:
             assert md_event is not None
             sandbox.diff = md_diff
             report = handle_issue_fix(fconn, md_event)
-            assert "待批准" in report, f"没加 --allow-code 但只改 .md，应该放行：{report[:400]}"
+            assert "已自动批准" in report, f"没加 --allow-code 但只改 .md，应该放行：{report[:400]}"
 
             dbmod.enqueue(fconn, "github_issue", "cmyyy/wick#15",
                           {"repo": "cmyyy/wick", "number": 15, "title": "改 txt 没给权限"})
@@ -1425,7 +1555,7 @@ def _selftest() -> int:
             assert any_event is not None
             sandbox.diff = txt_diff
             report = handle_issue_fix(fconn, any_event)
-            assert "待批准" in report, f"加了 --allow-code 应该任意改动都放行：{report[:400]}"
+            assert "已自动批准" in report, f"加了 --allow-code 应该任意改动都放行：{report[:400]}"
 
             # #145/#162: a multi-row batch is one task identity, and
             # claim_batch now hands out one task per claim -- so these three
@@ -1449,7 +1579,7 @@ def _selftest() -> int:
             for must in ("合并了 3 条同源事件", "批量甲", "批量乙", "批量丙",
                          "批量甲的正文", "批量丙的正文"):
                 assert must in merged, (must, merged[:800])
-            assert "待批准" in report, report[:400]
+            assert "已自动批准" in report, report[:400]
             brows = bconn.execute("SELECT * FROM approvals").fetchall()
             assert len(brows) == 1 and brows[0]["event_id"] == batch_ids[0], \
                 [dict(r) for r in brows]
@@ -1546,6 +1676,97 @@ def _selftest() -> int:
                     assert line not in d109["pr_title"], "超长标题必须回退，不能硬截半句"
             fix_report["text"] = fix_text
             nconn.close()
+
+            # ---- exit 3: the host's own approval gate wanted a human and a
+            # one-shot had nobody to ask. Claude Code answers a denial by handing
+            # the reason back; wick cannot intercept the command (the agent is a
+            # subprocess), so it answers at the end: when the work is already
+            # done, keep it. Discarding a finished, green change because the gate
+            # fired on the last command is the bug -- the gate working correctly
+            # must not also destroy the work.
+            def gate_blocked(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
+                block = RuntimeError(
+                    "hermes 退出码 3: Input required; detached without cancelling."
+                    " Resume this session interactively.")
+                block.returncode = 3
+                raise block
+
+            def crashed(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
+                boom = RuntimeError("hermes 退出码 1: 别的问题")
+                boom.returncode = 1
+                raise boom
+
+            gconn = dbmod.connect(":memory:")
+            saved_rp = run_prompt
+            try:
+                run_prompt = gate_blocked
+                sandbox.diff = fake_diff      # +12/-3 with green checks: salvageable
+                dbmod.enqueue(gconn, "manual", "manual:gated",
+                              {"title": "被审批闸门挡住", "allow_code": True})
+                gev = dbmod.claim_next(gconn, "w-gate")
+                assert gev is not None
+                gnotice = handle_issue_fix(gconn, gev)   # must not raise
+                grow = gconn.execute(
+                    "SELECT detail, status FROM approvals WHERE event_id=?",
+                    (gev["id"],)).fetchone()
+                assert grow is not None, "挡住了但有产出，审批还是要写"
+                assert dbmod.get_meta(gconn, _GATE_STREAK) == "1", \
+                    dbmod.get_meta(gconn, _GATE_STREAK)
+                assert "审批闸门" in json.loads(grow["detail"])["summary"], \
+                    "报告里必须写明是被审批闸门挡的"
+
+                # The breaker, once: 2 prior blocks + this one = the alarm. It
+                # must not repeat on the 4th, or the channel turns into noise.
+                dbmod.set_meta(gconn, _GATE_STREAK, "2")
+                dbmod.enqueue(gconn, "manual", "manual:gated-3rd",
+                              {"title": "第三次被挡", "allow_code": True})
+                gev2 = dbmod.claim_next(gconn, "w-gate")
+                assert gev2 is not None
+                handle_issue_fix(gconn, gev2)
+                assert dbmod.get_meta(gconn, _GATE_STREAK) == "3"
+                gbodies = [r["body"] for r in gconn.execute(
+                    "SELECT body FROM deliveries ORDER BY id")]
+                assert sum("连续 3 次" in b for b in gbodies) == 1, gbodies
+                dbmod.enqueue(gconn, "manual", "manual:gated-4th",
+                              {"title": "第四次被挡", "allow_code": True})
+                gev4 = dbmod.claim_next(gconn, "w-gate")
+                handle_issue_fix(gconn, gev4)
+                gbodies = [r["body"] for r in gconn.execute(
+                    "SELECT body FROM deliveries ORDER BY id")]
+                assert sum("连续 3 次" in b for b in gbodies) == 1, \
+                    f"第四次还在报警，等于噪音：{gbodies}"
+
+                # The other half of the rule: a gate block with nothing to show
+                # for it is still a failure, and so is any other exit code --
+                # otherwise "salvage" becomes a way to launder a crashed run.
+                sandbox.diff = zero_diff
+                dbmod.enqueue(gconn, "manual", "manual:gated-empty",
+                              {"title": "挡住了但没改", "allow_code": True})
+                gev3 = dbmod.claim_next(gconn, "w-gate")
+                try:
+                    handle_issue_fix(gconn, gev3)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("挡住了又什么都没改，不该算成功")
+                assert dbmod.get_meta(gconn, _GATE_STREAK) == "0", \
+                    "真的失败必须把连续计数清零"
+
+                run_prompt = crashed
+                sandbox.diff = fake_diff
+                dbmod.enqueue(gconn, "manual", "manual:crashed",
+                              {"title": "退出码 1", "allow_code": True})
+                gev5 = dbmod.claim_next(gconn, "w-gate")
+                try:
+                    handle_issue_fix(gconn, gev5)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("退出码 1 有改动也必须失败，收下它等于洗白崩溃")
+            finally:
+                run_prompt = saved_rp
+                sandbox.diff = fake_diff
+            gconn.close()
         finally:
             (progressmod.PROGRESS_DIR, run_prompt, run_checks,
              sandbox.create, sandbox.diff) = saved
@@ -1801,6 +2022,39 @@ def _selftest() -> int:
         assert not leaked, f"子进程 env 里还有 wick 自己的凭据：{leaked}"
         assert child_env.get("DEEPSEEK_API_KEY") == "probe-value", \
             "provider key 被一起剥掉了，hermes 会因为缺 key 起不来"
+
+    # risk(): the four things a revert cannot reach ask for a human, everything
+    # else is a branch + an unmerged PR and rides through. The `auto` case uses
+    # a real approval from this repo (ev#149: 2 files, +44/-1, 13/13 green).
+    assert risk({"files": ["src/worker.py"], "lines_added": 44,
+                 "lines_removed": 1}, {"all_ok": True})[0] == "auto", "净增的小改动该自动放行"
+    for guarded, why in (
+            ({"files": ["src/prompts/issue_fix.md"], "lines_added": 5, "lines_removed": 0},
+             "prompt"),
+            ({"files": ["AGENTS.md"], "lines_added": 9, "lines_removed": 0}, "行为准则"),
+            ({"files": ["src/db.py"], "lines_added": 30, "lines_removed": 0,
+              "patch": "+CREATE TABLE IF NOT EXISTS nope (id INTEGER)"}, "schema DDL"),
+            ({"files": ["src/worker.py"], "lines_added": 3, "lines_removed": 40}, "净删")):
+        level, reason = risk(guarded, {"all_ok": True})
+        assert level == "ask", f"{why} 必须等人：{guarded} -> {level}"
+        assert reason, "ask 必须给出为什么"
+    # db.py without DDL is an ordinary query rewrite -- recoverable, so it rides
+    # through. appr#77/#78 were both of this shape and got needlessly queued.
+    assert risk({"files": ["src/db.py"], "lines_added": 44, "lines_removed": 1,
+                 "patch": "+    group = head[\"source_id\"]"}, {"all_ok": True})[0] == "auto", \
+        "改查询不算 schema 变更"
+    # A guarded file is caught even when the diff is small and net-positive:
+    # the file, not the size, is what makes it irreversible.
+    assert risk({"files": ["docs/x.md", "src/prompts/a.md"],
+                 "lines_added": 999, "lines_removed": 1}, {"all_ok": True})[0] == "ask", \
+        "混在净增大 diff 里的 prompt 改动也要拦"
+    assert risk({"files": [], "lines_added": 0, "lines_removed": 0}, {"all_ok": True})[0] == "auto", \
+        "空 changes 不该崩，也不该无端要人批"
+    # An empty check list reports all_ok=True while nothing ran -- the run that
+    # must never pass on its own (#56: a foreign target has no check list).
+    assert risk({"files": ["src/worker.py"], "lines_added": 40, "lines_removed": 1},
+                {"all_ok": True, "skipped": True})[0] == "ask", \
+        "自检没跑时绝不能自动放行"
 
     print("agent.py selftest OK: 模板渲染 / 判定解析 / 进度两槽且不是权威 / 下次跟进入队与去重 / 自检真能失败 / "
           "分析路径两轮看到上一轮报告 / 已投递的事进 prompt 且同一事件两次不重发（past_deliveries 返回 [] 就重复）/ "

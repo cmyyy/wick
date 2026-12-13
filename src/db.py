@@ -410,7 +410,8 @@ def claim_next(conn: sqlite3.Connection, worker_id: str, *,
 
 @locked
 def claim_batch(conn: sqlite3.Connection, worker_id: str, limit: int, *,
-                exclude_sources: tuple[str, ...] | None = None) -> list[sqlite3.Row]:
+                exclude_sources: tuple[str, ...] | None = None,
+                only_sources: tuple[str, ...] | None = None) -> list[sqlite3.Row]:
     """Atomically claim up to `limit` due pending events of one task identity.
 
     The first due row decides the group, so a batch is "whatever the queue would
@@ -423,6 +424,10 @@ def claim_batch(conn: sqlite3.Connection, worker_id: str, limit: int, *,
     always claimed alone: a hand-queued task is one intention, an alarm is one
     fact whose text is the message, and merging either would run the wrong
     prompt or deliver one joined sentence N times.
+
+    `only_sources` narrows the queue to an allowlist before the head is chosen.
+    A halted budget uses it to keep claiming self_alarm (#161) without opening
+    the gate for anything that would spend money.
 
     Still one UPDATE ... RETURNING: the rows are selected and marked running in
     the same statement, so two claimers can never split a batch. A second worker
@@ -437,6 +442,9 @@ def claim_batch(conn: sqlite3.Connection, worker_id: str, limit: int, *,
     if exclude_sources:
         where += f" AND source_type NOT IN ({','.join('?' * len(exclude_sources))})"
         params.extend(exclude_sources)
+    if only_sources:
+        where += f" AND source_type IN ({','.join('?' * len(only_sources))})"
+        params.extend(only_sources)
 
     head = conn.execute(
         f"SELECT id, source_type, source_id FROM events WHERE {where} "
@@ -773,6 +781,30 @@ def mark_executed(conn: sqlite3.Connection, approval_id: int, error: str | None 
     conn.commit()
 
 
+@locked
+def mark_auto_approved(conn: sqlite3.Connection, approval_id: int, reason: str) -> None:
+    """Grant an approval without a human, because risk() judged it reversible.
+
+    Only flips a row that is still `waiting`: if a human already decided (or a
+    newer attempt expired it), this does nothing rather than overwrite a
+    decision. `approved_undone` then picks it up like any other approved row, so
+    the fence in `process_approvals` still applies -- an auto approval cannot
+    open a PR from a worktree its attempt no longer owns.
+
+    `reason` goes into detail for audit: the approval row has no column for it,
+    and the question "why was nobody asked" must be answerable months later.
+    """
+    row = conn.execute("SELECT detail FROM approvals WHERE id=? AND status='waiting'",
+                       (approval_id,)).fetchone()
+    if row is None:
+        return
+    detail = json.loads(row["detail"] or "{}")
+    detail["auto_approved_because"] = reason
+    conn.execute("UPDATE approvals SET status='approved', decided_at=?, detail=? WHERE id=?",
+                 (now(), json.dumps(detail, ensure_ascii=False), approval_id))
+    conn.commit()
+
+
 # ----------------------------------------------------- meta (watermarks)
 
 @locked
@@ -946,6 +978,20 @@ def _selftest() -> int:
     aid = request_approval(conn, ev["id"], "提 PR", {"repo": "cmyyy/wick"})
     decide_approval(conn, aid, True)
     assert conn.execute("SELECT status FROM approvals WHERE id=?", (aid,)).fetchone()["status"] == "approved"
+
+    # mark_auto_approved grants without a human, but must not overwrite a
+    # decision that already exists -- an agent's risk() verdict is not a licence
+    # to reverse a human "no".
+    auto_id = request_approval(conn, ev["id"], "提 PR", {"repo": "cmyyy/wick"})
+    mark_auto_approved(conn, auto_id, "3 个文件 +44/-1，自检全绿，PR 未合可弃")
+    arow = conn.execute("SELECT status, detail FROM approvals WHERE id=?", (auto_id,)).fetchone()
+    assert arow["status"] == "approved", arow["status"]
+    assert "自动" not in (arow["detail"] or ""), "reason 应落盘"
+    assert json.loads(arow["detail"])["auto_approved_because"].startswith("3 个文件"), arow["detail"]
+    # Already decided: a second call is a no-op, not a re-decision.
+    mark_auto_approved(conn, aid, "不该覆盖人的决定")
+    assert json.loads(conn.execute("SELECT detail FROM approvals WHERE id=?", (aid,)).fetchone()["detail"]).get(
+        "auto_approved_because") is None, "已决定的审批不该被自动批准改写"
     try:
         decide_approval(conn, aid, True)
     except ValueError:
