@@ -310,7 +310,8 @@ def release_worker_lease(conn: sqlite3.Connection, worker_id: str) -> bool:
 @locked
 def enqueue(conn: sqlite3.Connection, source_type: str, source_id: str,
             payload: dict[str, Any] | None = None, *,
-            due_at: str | None = None) -> tuple[int | None, bool]:
+            due_at: str | None = None,
+            dedupe_as: tuple[str, str] | None = None) -> tuple[int | None, bool]:
     """Enqueue one event. Returns (event_id, created).
 
     due_at is when the event becomes claimable (NULL = immediately, the old
@@ -319,8 +320,15 @@ def enqueue(conn: sqlite3.Connection, source_type: str, source_id: str,
 
     Duplicates return (existing_id, False) instead of raising: the caller is a
     poller and should not need retry logic just because it saw an item twice.
+
+    dedupe_as (#165) is the (source_type, source_id) of the task this event IS,
+    for the callers whose own identity is a dispatch detail. A hand-queued
+    "实现 #N" is the same work poll enqueues as `github_issue` `repo#N`; without
+    a shared key the two paths each queue it and the worker runs it twice. Only
+    the key is shared: the row stays `manual`, so claim_batch still claims it
+    alone and `pause` still parks it.
     """
-    key = dedupe_key(source_type, source_id)
+    key = dedupe_key(*(dedupe_as or (source_type, source_id)))
     ts = now()
     cur = conn.execute(
         "INSERT OR IGNORE INTO events "
