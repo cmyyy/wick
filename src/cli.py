@@ -521,8 +521,8 @@ Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object
 def _pids_matching(needle: str) -> list[int]:
     """PIDs whose command line contains `needle`, excluding this process.
 
-    The needle is the one thing agent.run_prompt puts on the child's command
-    line: the rendered prompt names the worktree, and `hermes -p <profile> -z
+    The needle is the one thing adapter.run puts on the child's command line:
+    the rendered prompt names the worktree, and `<host> -p <profile> -z
     <prompt>` passes it as argv. Case-insensitive because Windows paths are.
     """
     target = needle.lower()
@@ -534,10 +534,10 @@ def _pids_matching(needle: str) -> list[int]:
 def _kill_process_tree(pid: int) -> str:
     """`taskkill /F /T` on Windows, SIGKILL elsewhere; one line for the caller.
 
-    /T is the point on Windows, not /F: the hermes wrapper runs the prompt
+    /T is the point on Windows, not /F: the host wrapper runs the prompt
     through cmd.exe and may have spawned children of its own, and killing only
     the parent would leave the model run going while the event says cancelled.
-    On POSIX there is no tree walk here; the matched pid is the hermes process
+    On POSIX there is no tree walk here; the matched pid is the host process
     itself.
     """
     if os.name == "nt":
@@ -564,7 +564,7 @@ def cmd_cancel(args) -> int:
     A pending event never started, so deleting the row is the whole
     cancellation. A running event has to become `failed` with the reason
     recorded, and its process tree killed -- in that order, deliberately:
-    killing first makes agent.run_prompt raise, which the worker settles like a
+    killing first makes adapter.run raise, which the worker settles like a
     crash/timeout while the row still says `running`; that settlement can put the
     event back to pending, so the cancelled work just runs again. With the row
     already `failed`, the worker's fence drops the late result and

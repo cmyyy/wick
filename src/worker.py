@@ -9,7 +9,7 @@ sharding by source_type, not more threads here.
 
 The main thread keeps the two things only it can do: claim the next event, and
 give up on an attempt that outlived the slowest run that could still be
-legitimate. It does NOT kill that attempt's child: agent.run_prompt owns its
+legitimate. It does NOT kill that attempt's child: adapter.run owns its
 Popen inside subprocess.run, so the worker never has a pid to hand taskkill.
 What it can do is stop renewing the lease and put the event back -- the child
 still ends on agent's own DEFAULT_TIMEOUT/FIX_TIMEOUT.
@@ -51,7 +51,7 @@ FIX_MODE = os.environ.get("WICK_MODE", "fix")  # "fix" edits code, "analyze" onl
 
 # #26 step 1: an attempt runs on its own thread. These numbers are the leash on
 # that -- see the module docstring for why the cap is not a pool.
-MAX_HANDLERS = 3         # slots: one attempt = a worktree + a hermes process + up to 12 checks
+MAX_HANDLERS = 3         # slots: one attempt = a worktree + a host process + up to 12 checks
 MAX_ATTEMPTS = 2         # a timeout is retried once, then it becomes terminal
 HANDLER_SETTLE = 0.5     # longest the drain waits for a handler before the next claim
 WATCHDOG_SLACK = 60      # grace on top of the slowest run that could still be legitimate
@@ -654,7 +654,7 @@ def _is_timeout(exc: BaseException) -> bool:
     """True when a failure is a run that outlived its subprocess budget.
 
     A timeout is an environment problem (network, a slow model), not a verdict on
-    the event, so it must not fail the event on the first try. agent.run_prompt
+    the event, so it must not fail the event on the first try. adapter.run
     raises `RuntimeError(...) from subprocess.TimeoutExpired`; handle_event
     re-raises that as-is and handle_issue_fix wraps its report around it with
     `from run_error`, so the original is still on the cause chain. Walking the
@@ -818,9 +818,9 @@ def _watchdog(conn, inflight: dict[int, dict]) -> None:
 
     This is not the kill the ticket pictured, and the difference is deliberate:
     a tree kill needs the child's pid, and the worker never has one --
-    agent.run_prompt calls subprocess.run, which owns its Popen and only hands
-    back a TimeoutExpired. Getting a pid in would mean rewriting run_prompt onto
-    Popen, which is both outside #26 and would break agent.py's own self-check
+    adapter.run calls subprocess.run, which owns its Popen and only hands
+    back a TimeoutExpired. Getting a pid in would mean rewriting run onto
+    Popen, which is both outside #26 and would break the adapter's own self-check
     (it stubs subprocess.run). So the watchdog gives up on the WAIT instead:
     stop the lease, settle the event per attempts, and let the thread go. Its
     late writes are fenced; the child still ends on agent's own timeouts.
@@ -828,7 +828,7 @@ def _watchdog(conn, inflight: dict[int, dict]) -> None:
     "The worker never has one" means no reusable pid kill exists in this repo:
     eval/reliability.py:179-186 does run `taskkill /F /T`, but only because its
     own start_worker() got a Popen and kept proc.pid. actions.py:73 and :101 use
-    subprocess.run the same way agent.run_prompt does, so they have no pid to
+    subprocess.run the same way adapter.run does, so they have no pid to
     hand on either. A tree kill here would start from a new Popen, not a shorter
     path through an existing one.
 
@@ -870,7 +870,7 @@ def run_once(conn, on_tick=None) -> int:
     Handlers run on their own threads (#26), so one hung subprocess costs a slot
     rather than the whole queue: this loop keeps claiming, keeps reclaiming stale
     claims, and keeps watching the attempts that outlived their budget.
-    MAX_HANDLERS is the leash -- a queue flood must not become a flood of hermes
+    MAX_HANDLERS is the leash -- a queue flood must not become a flood of host
     processes, each of which owns a worktree and a model run.
 
     The drain still ends when nothing is claimable and nothing is in flight, so
@@ -1882,7 +1882,7 @@ def _selftest() -> int:
 
         def timeout_once(inner_conn, ev):
             if ev["attempts"] == 1:
-                raise subprocess.TimeoutExpired("hermes", 900)
+                raise subprocess.TimeoutExpired("host", 900)
             second_attempt.update(dict(inner_conn.execute(
                 "SELECT status, attempts, error FROM events WHERE id=?", (ev["id"],)).fetchone()))
             return "[test] 第二次尝试成功"
@@ -1900,7 +1900,7 @@ def _selftest() -> int:
             second_attempt
 
         def always_timeout(_inner_conn, _ev):
-            raise subprocess.TimeoutExpired("hermes", 900)
+            raise subprocess.TimeoutExpired("host", 900)
 
         handle = always_timeout
         db.enqueue(conn, "followup", "timeout-2", {"title": "两次超时后放弃"})
@@ -1940,13 +1940,13 @@ def _selftest() -> int:
         # Both wrappings agent.py produces must be recognised: handle_event re-raises
         # as-is, handle_issue_fix wraps its report around it (`from run_error`). Miss
         # the second and the fix path goes back to failing on the first timeout.
-        cause = subprocess.TimeoutExpired("hermes", 900)
-        direct = RuntimeError("hermes 运行超时（900s）")
+        cause = subprocess.TimeoutExpired("host", 900)
+        direct = RuntimeError("宿主运行超时（900s）")
         direct.__cause__ = cause
         wrapped = RuntimeError("报告……")
         wrapped.__cause__ = direct
         assert _is_timeout(direct) and _is_timeout(wrapped), "超时原因链走不到"
-        assert not _is_timeout(RuntimeError("hermes 退出码 1: boom"))
+        assert not _is_timeout(RuntimeError("宿主退出码 1: boom"))
         assert not _is_timeout(ValueError("随便一个别的错"))
 
         # Issue #1 缺陷5：--once 也要做崩溃恢复（演示和调试都走这个入口）。
@@ -1955,25 +1955,25 @@ def _selftest() -> int:
             c2 = db.connect(once_db)
             # followup now takes the real agent path (#76), so a plain --once
             # subprocess would call a model. Run the child in analyze mode against
-            # a stub hermes and a temp progress dir: this case is about --once
+            # a stub host and a temp progress dir: this case is about --once
             # recovering a stale claim, and it must not reach a real model.
             db.enqueue(c2, "followup", "stale-once", {"title": "崩溃遗留的那条"})
             c2.execute("UPDATE events SET status='running', worker_id='dead-worker', "
                        "heartbeat_at=?, attempts=1 WHERE source_id='stale-once'", (stale_ts,))
             c2.commit()
             c2.close()  # the crashed worker's connection is gone; only the row remains
-            stub = Path(td) / ("fake-hermes.cmd" if os.name == "nt" else "fake-hermes")
+            stub = Path(td) / ("fake-host.cmd" if os.name == "nt" else "fake-host")
             if os.name == "nt":
                 with stub.open("w", encoding="ascii", newline="") as fh:
                     fh.write("@echo off" + os.linesep)
-                    fh.write("echo fake hermes ok" + os.linesep)
+                    fh.write("echo fake host ok" + os.linesep)
             else:
                 with stub.open("w", encoding="utf-8", newline="") as fh:
                     fh.write("#!/bin/sh" + os.linesep)
-                    fh.write("echo 'fake hermes ok'" + os.linesep)
+                    fh.write("echo 'fake host ok'" + os.linesep)
                 stub.chmod(0o755)
             child_env = {**os.environ, "WICK_MODE": "analyze",
-                         "WICK_HERMES_BIN": str(stub),
+                         agentmod.adapter.ADAPTER.BIN_ENV: str(stub),
                          "WICK_PROGRESS_DIR": str(Path(td) / "progress"),
                          # A no-op send: this case is about the claim, and the
                          # selftest must not put a message on a real channel.

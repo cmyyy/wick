@@ -93,7 +93,7 @@ hermes --version
   "$HOME/AppData/Local/gh-cli/bin/gh.exe" auth status
   ```
 - `gh auth status` 不是 `✓ Logged in` 的话，最后一步「批准 → 提 PR」一定失败。
-- `hermes` 也必须在 PATH 上；worker 默认用 `wick-dev` profile（`agent.py:37`），可用 `WICK_HERMES_PROFILE` 换。**没有 `wick-dev` 这个 profile 的话，先 `export WICK_HERMES_PROFILE=default`**（或你已有的 profile 名）；否则 worker 一起来就会因为 profile 不存在而失败。
+- `hermes` 也必须在 PATH 上；worker 默认用 `wick-dev` profile（`src/adapters/hermes.py`），可用 `WICK_HERMES_PROFILE` 换。**没有 `wick-dev` 这个 profile 的话，先 `export WICK_HERMES_PROFILE=default`**（或你已有的 profile 名）；否则 worker 一起来就会因为 profile 不存在而失败。
 
 装完先跑一次全量自检（13 项，约 30 秒，无网络）：
 

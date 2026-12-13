@@ -28,6 +28,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
+import adapter
 import db  # for the shared connection lock: see db.LOCK (#26)
 
 log = logging.getLogger("wick.outbox")
@@ -37,8 +38,9 @@ BACKOFF_BASE = int(os.environ.get("WICK_BACKOFF_BASE", "60"))  # seconds
 BACKOFF_CAP = 3600  # an hour is plenty; longer waits belong to a rethink, not a retry
 
 # WICK_SEND_CMD replaces the whole command; the body is appended as the last
-# argument. `hermes send` needs no agent loop and no running gateway.
-DEFAULT_SEND = "hermes send -t {channel}"
+# argument. The default comes from the active host adapter: sending needs no
+# agent loop and no running gateway.
+DEFAULT_SEND = adapter.ADAPTER.SEND_CMD
 SEND_TIMEOUT = 120
 
 # A claimed row is hidden from other drains for this long: long enough for one
@@ -144,9 +146,9 @@ def _argv(raw: str) -> list[str]:
 
 
 def resolve_target(channel: str) -> str:
-    """Turn a bare platform name into a target `hermes send` accepts.
+    """Turn a bare platform name into a target the send command accepts.
 
-    `hermes send -t feishu` prints "No home channel set" and still exits 0, so a
+    `send -t feishu` prints "No home channel set" and still exits 0, so a
     bare platform name is a silent black hole: the outbox would retry forever and
     never say why. Precedence: an explicit `<platform>:<chat_id>`, then
     WICK_SEND_TARGET, then `<PLATFORM>_HOME_CHANNEL`, then a loud error.
@@ -162,7 +164,7 @@ def resolve_target(channel: str) -> str:
         f"投递目标不完整：{channel!r} 缺 chat_id。三种修法任选一种——"
         f"给 deliveries.channel 写完整目标（如 {channel}:oc_xxx）、"
         f"设 WICK_SEND_TARGET、或设 {channel.upper()}_HOME_CHANNEL。"
-        f"不设的话 hermes send 会静默什么都不发（退出码仍是 0）。"
+        f"不设的话投递命令会静默什么都不发（退出码仍是 0）。"
     )
 
 
@@ -484,11 +486,12 @@ def _selftest() -> int:
         else:
             raise AssertionError("非零退出应该抛错")
 
-    # The default command is the one the roadmap promises.
-    assert DEFAULT_SEND.format(channel="feishu") == "hermes send -t feishu"
+    # The default command is the one the roadmap promises: `<host> send -t <channel>`.
+    default_argv = DEFAULT_SEND.format(channel="feishu").split()
+    assert default_argv[1:] == ["send", "-t", "feishu"] and default_argv[0], DEFAULT_SEND
 
-    # A bare platform name must never become a silent black hole: `hermes send
-    # -t feishu` exits 0 while sending nothing, so a missing chat_id has to fail
+    # A bare platform name must never become a silent black hole: a platform-only
+    # send exits 0 while sending nothing, so a missing chat_id has to fail
     # loudly here instead of burning retries.
     assert resolve_target("feishu:oc_123") == "feishu:oc_123"
     saved = {k: os.environ.pop(k, None) for k in ("WICK_SEND_TARGET", "FEISHU_HOME_CHANNEL")}
