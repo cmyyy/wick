@@ -1,0 +1,23 @@
+# 为什么有这份文件（#163）：README 说「没有 pip install」，于是安装路径变成
+# git clone + 设 13 个 WICK_* 变量 + 手动起 worker。pyproject 让它回到一条命令：
+# `pipx install .`（或 `pip install .`）之后 `wick` / `wick-worker` 直接可用，
+# 其余配置交给 `wick init` 写一个文件，见 src/config.py。
+#
+# 依赖块是空的，而且是刻意空的：wick 只用标准库（README「前置依赖」）。加进任何
+# 一行 dependency 都会让「装上 Python 就够」这句前提失效。
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wick"
+version = "0.1.0"
+description = "常驻的个人 agent：事件队列 / worker / 审批闸门 / 投递队列"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+wick = "cli:main"
+# worker 是另一个进程，不是一个子命令：注册成独立入口点，装完直接 `wick-worker`。
+wick-worker = "worker:main"

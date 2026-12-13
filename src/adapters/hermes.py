@@ -96,7 +96,13 @@ def run(prompt: str, cwd: str | Path | None = None,
         out = (p.stdout or "").strip()
         if p.returncode != 0:
             err = (p.stderr or "").strip().splitlines()[-3:]
-            raise RuntimeError(f"宿主 agent 退出码 {p.returncode}: {' | '.join(err)}")
+            failure = RuntimeError(f"宿主 agent 退出码 {p.returncode}: {' | '.join(err)}")
+            # The code rides on the exception so callers can tell "the host said
+            # no" (3, its approval gate wanted a human) from "the run crashed".
+            # agent.py's salvage path (exit 3 + work done = keep the work) reads
+            # exactly this attribute.
+            failure.returncode = p.returncode
+            raise failure
         if not out:
             raise RuntimeError("宿主 agent 没有输出任何内容")
         return out

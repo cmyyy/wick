@@ -4,6 +4,7 @@ The D8 page (`python src/cli.py panel`) is the pretty path; this CLI is the
 scriptable one (and the only one that works over SSH). Commands:
 
 Usage:
+    python src/cli.py init
     python src/cli.py status
     python src/cli.py digest
     python src/cli.py approvals [--all]
@@ -19,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -30,11 +32,23 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import config  # noqa: E402
+
+# #163: `wick init`'s file supplies defaults for the WICK_* variables that the
+# modules below read at import time, so it has to be loaded before they are.
+config.load()
+
 import db  # noqa: E402
 import discover  # noqa: E402
 import outbox  # noqa: E402
 
 SELF_ROOT = Path(__file__).resolve().parent.parent
+
+# #165: a hand dispatch whose title *names* an issue ("实现 #161") is that
+# issue's work, not a new independent task. Only a leading reference counts: a
+# title like "按 #158 的评审意见改" talks about another issue, and treating its
+# number as the identity would dedupe it against unrelated work.
+_TITLE_ISSUE = re.compile(r"^\s*(?:实现|修|修复|做|处理|跟进|继续|完成)?\s*#(\d+)\b")
 
 
 def connect(args):
@@ -654,6 +668,14 @@ def cmd_enqueue(args) -> int:
     second silently collapsed into one row (#38 F1). Pass --id to deliberately
     re-use an id and hit dedupe.
 
+    When the payload names an issue -- --number, or a title that *is* the issue
+    ("实现 #161") -- the row still lands as `manual` but its dedupe_key becomes
+    the issue's `github_issue:{repo}#{number}` (#165). poll derives exactly that
+    identity, so whichever path runs first, the other one becomes a duplicate
+    instead of a second event that burns a second run. --id is the escape hatch
+    for a deliberate re-dispatch: it keeps the timestamp identity, so it never
+    collapses into an issue event.
+
     --repo-dir names the local checkout the run may change (#55); it defaults to
     this repo. Three checks gate it before anything is queued: the directory
     exists, it is a git work tree, and its origin parses to owner/name. The slug
@@ -668,20 +690,37 @@ def cmd_enqueue(args) -> int:
         return 1
     conn = connect(args)
     try:
+        # #165: the number decides whether this dispatch IS an issue. Read it
+        # before the payload so a title-parsed number also names the branch and
+        # the prompt's 编号, instead of only steering dedupe.
+        number = args.number
+        if number is None and not args.id:
+            m = _TITLE_ISSUE.match(args.title)
+            if m:
+                number = int(m.group(1))
         sid = args.id or f"{db.now()}-{uuid.uuid4().hex[:6]}"
         payload = {"title": args.title, "repo_dir": str(repo_dir),
                    "repo": _repo_slug(repo_dir)}
-        if args.number:
-            payload["number"] = args.number
+        if number is not None:
+            payload["number"] = number
         if getattr(args, "allow_code", False):
             payload["allow_code"] = True
-        eid, created = db.enqueue(conn, "manual", sid, payload)
+        identity = (("github_issue", f"{payload['repo']}#{number}")
+                    if number is not None and not args.id else None)
+        eid, created = db.enqueue(conn, "manual", sid, payload, dedupe_as=identity)
         conn.commit()
         if created:
             gate = "" if payload.get("allow_code") else "（未加 --allow-code：只允许改 .md）"
             print(f"已派活 #{eid}（manual:{sid}）：{args.title}{gate}")
         else:
-            print(f"已存在 #{eid}（dedupe 命中，未重复入队）：{args.title}")
+            # #165: say which event already owns the task, and how to run it
+            # again -- a done/failed job deduped here is not "queued", and the
+            # operator would otherwise wait for a run that will never happen.
+            row = conn.execute("SELECT status FROM events WHERE id=?", (eid,)).fetchone()
+            status = row["status"] if row else "?"
+            hint = (f"；再跑一次用 python src/cli.py retry {eid}"
+                    if status in ("done", "failed") else "")
+            print(f"已存在 #{eid}（{status}，dedupe 命中，未重复入队）：{args.title}{hint}")
         return 0
     finally:
         conn.close()
@@ -710,6 +749,74 @@ def cmd_panel(args) -> int:
     """Serve the D8 page (src/server.py). Blocks until Ctrl+C."""
     import server
     return server.serve(args.port, args.db or db.DEFAULT_DB)
+
+
+def _ask(label: str, default: str, secret: bool = False) -> str:
+    """One wizard question. Enter keeps `default`; a secret is never echoed."""
+    shown = "" if secret else (f" [{default}]" if default else "")
+    prompt = f"{label}{shown}: "
+    raw = getpass.getpass(prompt) if secret else input(prompt)
+    return raw.strip() or default
+
+
+def _guess_repo() -> str:
+    """owner/name of the current directory's origin, or "" when there is none."""
+    try:
+        return _repo_slug(Path.cwd())
+    except RuntimeError:
+        return ""
+
+
+def cmd_init(args) -> int:
+    """Ask three questions, write them once, and never ask again (#163).
+
+    Installing wick used to mean typing thirteen WICK_* variables by hand. Twelve
+    of them have a default in the module that reads them, so only repo, token and
+    delivery target have no sensible default -- those are the three asked here,
+    and they go into config.path(), which every entry point loads at import.
+
+    The flags exist so the wizard is scriptable (and so the self-check can drive
+    it without a terminal): an answer given on the command line skips its
+    question. `--token ""` means "use `gh auth token`" and is not stored.
+    """
+    current = config.read()
+    # Nothing to read from stdin under CI/a pipe: every question must be a flag.
+    if not sys.stdin.isatty() and None in (args.repo, args.token, args.target):
+        print("非交互环境：--repo / --token / --target 三个都要给（见 wick init --help）",
+              file=sys.stderr)
+        return 1
+
+    repo = args.repo if args.repo is not None else _ask(
+        "要轮询的 GitHub 仓库（owner/name）", current.get(config.REPO) or _guess_repo())
+    repo = repo.strip()
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        print(f"仓库要写成 owner/name，收到的是 {repo!r}", file=sys.stderr)
+        return 1
+
+    token = args.token if args.token is not None else _ask(
+        "GitHub token（回车＝用 gh auth token，不落盘）", "", secret=True)
+    target = args.target if args.target is not None else _ask(
+        "投递目标（feishu:oc_xxx，或直接给 chat_id）", current.get(config.TARGET) or "")
+    target = target.strip()
+    if not target:
+        print("投递目标不能为空：没有它，结果只会停在 deliveries 队列里发不出去",
+              file=sys.stderr)
+        return 1
+
+    try:
+        written = config.save({config.REPO: repo, config.TOKEN: token,
+                               config.TARGET: target})
+    except config.ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    print(f"已写入 {written}")
+    print(f"  {config.REPO}={repo}")
+    print(f"  {config.TOKEN}={'（已保存）' if token.strip() else '（不存盘，用 gh auth token）'}")
+    print(f"  {config.TARGET}={target}")
+    print("其余 12 个 WICK_* 变量走代码里的默认，要改再写进同一个文件（或 export）。")
+    print("下一步：起常驻 worker（wick-worker），或在仓库里照 README「快速开始」派第一条任务。")
+    return 0
 
 
 # ---------------------------------------------------------------- selftest
@@ -743,14 +850,14 @@ def _selftest() -> int:
         db.add_delivery(conn, eid, "已处理")
         conn.close()
 
-        def run(fn, **kw) -> tuple[int, str]:
+        def run(fn, *, db_path=None, **kw) -> tuple[int, str]:
             # stderr goes into the same buffer: a refused command explains itself
             # there, and the assertions below need to see that text too.
             # repo_dir=None: enqueue's default, same as omitting --repo-dir.
             kw.setdefault("repo_dir", None)
             buf = io.StringIO()
             with redirect_stdout(buf), redirect_stderr(buf):
-                rc = fn(argparse.Namespace(db=str(path), **kw))
+                rc = fn(argparse.Namespace(db=str(db_path or path), **kw))
             return rc, buf.getvalue()
 
         # enqueue (#30): a hand-queued task lands as a manual event the worker can
@@ -839,6 +946,53 @@ def _selftest() -> int:
         gate_row = c.execute("SELECT payload FROM events WHERE "
                              "json_extract(payload, '$.title')='改代码'").fetchone()
         assert json.loads(gate_row["payload"]).get("allow_code") is True, gate_row["payload"]
+
+        # #165: the same issue must not be queued by both paths. A hand dispatch
+        # that names the issue ("实现 #161", or --number) shares poll's
+        # `github_issue:repo#N` dedupe key, so whichever path comes second is a
+        # duplicate. Its own DB: the queue below is counted by later assertions.
+        dpath = Path(td) / "dedupe.db"
+        dconn = db.connect(dpath)
+        slug = _repo_slug(SELF_ROOT)
+
+        # Order 1, manual first then poll: poll's enqueue must find the row and
+        # create nothing, or the worker runs the same issue twice.
+        rc, out = run(cmd_enqueue, db_path=dpath, title="实现 #161", number=None,
+                      id=None, allow_code=True)
+        assert rc == 0 and "已派活" in out, out
+        _eid, created = db.enqueue(dconn, "github_issue", f"{slug}#161",
+                                   {"title": "poll 捞到的同一条"})
+        assert created is False, "manual 派过的 issue 又被 poll 建了一条事件"
+        assert dconn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 1, \
+            [dict(r) for r in dconn.execute("SELECT id, source_type, source_id FROM events")]
+
+        # Order 2, poll first then manual: the dispatch must report the existing
+        # event instead of queueing a second one.
+        db.enqueue(dconn, "github_issue", f"{slug}#162", {"title": "poll 先捞到"})
+        rc, out = run(cmd_enqueue, db_path=dpath, title="实现 #162", number=None,
+                      id=None)
+        assert rc == 0 and "已存在" in out and "已派活" not in out, out
+        rows = dconn.execute("SELECT source_type, source_id FROM events "
+                             "WHERE dedupe_key=?",
+                             (db.dedupe_key("github_issue", f"{slug}#162"),)).fetchall()
+        assert len(rows) == 1 and rows[0]["source_type"] == "github_issue", \
+            [dict(r) for r in rows]
+
+        # The shared key must not change what the row IS: a hand dispatch still
+        # lands as `manual` (claim_batch keeps it alone, pause still parks it),
+        # and the payload carries the number that named it.
+        mrow = dconn.execute("SELECT source_type, source_id, payload FROM events "
+                             "WHERE dedupe_key=?",
+                             (db.dedupe_key("github_issue", f"{slug}#161"),)).fetchone()
+        assert mrow is not None and mrow["source_type"] == "manual", dict(mrow or {})
+        assert json.loads(mrow["payload"])["number"] == 161, mrow["payload"]
+
+        # A title that merely mentions a number is not that issue: deduping it
+        # against unrelated work would silently drop a real task.
+        rc, out = run(cmd_enqueue, db_path=dpath, title="按 #161 的评审意见改",
+                      number=None, id=None)
+        assert rc == 0 and "已派活" in out, out
+        dconn.close()
 
         # pause (#30): excluding manual must not hide a github_issue sitting in the
         # same queue -- otherwise the escape hatch is just a stop button.
@@ -1220,6 +1374,58 @@ def _selftest() -> int:
                 fake.wait(timeout=10)
         cconn.close()
 
+    # #163: `wick init` writes the three answers and nothing else; the loader turns
+    # them into env defaults, and a real export must still win over the file. Both
+    # refusals matter too: a malformed repo and an empty target would otherwise be
+    # stored and only fail much later, inside a poll or a delivery.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as ctd:
+        cfg = Path(ctd) / "config.json"
+        keys = ("WICK_CONFIG", "WICK_REPO", "WICK_GITHUB_TOKEN", "WICK_SEND_TARGET")
+        saved_cfg = {k: os.environ.pop(k, None) for k in keys}
+        os.environ["WICK_CONFIG"] = str(cfg)
+        try:
+            def run_init(**kw) -> tuple[int, str]:
+                buf = io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    rc = cmd_init(argparse.Namespace(**{"repo": None, "token": None,
+                                                        "target": None, **kw}))
+                return rc, buf.getvalue()
+
+            rc, out = run_init(repo="cmyyy/probe", token="tok-1", target="feishu:oc_p")
+            assert rc == 0 and "已写入" in out, out
+            assert config.read() == {"WICK_REPO": "cmyyy/probe",
+                                     "WICK_GITHUB_TOKEN": "tok-1",
+                                     "WICK_SEND_TARGET": "feishu:oc_p"}, config.read()
+
+            # A bad repo and an empty target are refused before the file is touched;
+            # stored, they would only blow up later inside a poll or a delivery.
+            rc, out = run_init(repo="不是/owner name", token="", target="feishu:oc_p")
+            assert rc == 1 and "owner/name" in out, out
+            assert config.read()["WICK_REPO"] == "cmyyy/probe", "校验失败也写了文件"
+            rc, out = run_init(repo="cmyyy/probe", token="", target="  ")
+            assert rc == 1 and "投递目标" in out, out
+
+            # Re-running to change one answer keeps the others (the token is typed once).
+            rc, _ = run_init(repo="cmyyy/probe", token="", target="feishu:oc_p2")
+            assert rc == 0 and config.read()["WICK_GITHUB_TOKEN"] == "tok-1", config.read()
+
+            assert config.load() == {"WICK_REPO": "cmyyy/probe",
+                                     "WICK_GITHUB_TOKEN": "tok-1",
+                                     "WICK_SEND_TARGET": "feishu:oc_p2"}, "文件没进环境"
+            # config.repo() is what worker.main() falls back to when --repo is
+            # omitted, so this is the installed-user path: no flag, still polled.
+            assert config.repo() == "cmyyy/probe", config.repo()
+            os.environ["WICK_SEND_TARGET"] = "feishu:from_shell"
+            config.load()
+            assert os.environ["WICK_SEND_TARGET"] == "feishu:from_shell", \
+                "export 必须压过配置文件"
+        finally:
+            for k, v in saved_cfg.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     if original_daily is None:
         os.environ.pop("WICK_DAILY_BUDGET", None)
     else:
@@ -1228,7 +1434,9 @@ def _selftest() -> int:
           "批准一次且只一次 / 批准发现可做转事件且同 key 不重复 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
           "cancel 删 pending、拒绝 running 除非 --force、--force 先标 failed 再杀进程树且不 requeue / "
           "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / "
-          "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜")
+          "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜 / "
+          "手派点名的 issue 与 poll 共用去重键（两种顺序各只一条）/ "
+          "init 只写三问、拒绝坏 repo 与空目标、重跑保留旧答案、export 压过配置文件")
     return 0
 
 
@@ -1267,8 +1475,10 @@ def main() -> int:
     p.add_argument("--title", required=True, help="要做什么")
     p.add_argument("--repo-dir", default=None,
                    help="目标仓库的本地 clone 路径（默认本仓库）")
-    p.add_argument("--number", type=int, default=None, help="关联的 issue 号（可选）")
-    p.add_argument("--id", default=None, help="source_id（默认时间戳+随机后缀；同名重派需显式给）")
+    p.add_argument("--number", type=int, default=None,
+                   help="关联的 issue 号（给了就按这个 issue 去重，与 poll 同一把钥匙）")
+    p.add_argument("--id", default=None,
+                   help="source_id（默认时间戳+随机后缀；同名重派需显式给，给了就不按 issue 去重）")
     p.add_argument("--allow-code", action="store_true",
                    help="允许改任何文件（默认只允许改 .md）")
     p.set_defaults(func=cmd_enqueue)
@@ -1279,6 +1489,13 @@ def main() -> int:
     p.add_argument("--port", type=int, default=9119, help="监听端口（0 = 让 OS 分配）")
     p.add_argument("--db", default=None, help="数据库路径（默认 WICK_DB 或 ~/.wick/wick.db）")
     p.set_defaults(func=cmd_panel)
+
+    p = sub.add_parser("init", help="配 repo / token / 投递目标，其余环境变量走默认（#163）")
+    p.add_argument("--repo", default=None, help="要轮询的 GitHub 仓库（owner/name）")
+    p.add_argument("--token", default=None,
+                   help="GitHub token；给空串表示用 gh auth token、不落盘")
+    p.add_argument("--target", default=None, help="投递目标，如 feishu:oc_xxx")
+    p.set_defaults(func=cmd_init)
 
     args = ap.parse_args()
     return args.func(args)

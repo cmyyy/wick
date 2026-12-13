@@ -29,6 +29,10 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 import adapter
+import config  # #163: `wick init`'s file, loaded before MAX_ATTEMPTS below
+
+config.load()
+
 import db  # for the shared connection lock: see db.LOCK (#26)
 
 log = logging.getLogger("wick.outbox")

@@ -38,6 +38,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import config  # noqa: E402
+
+# #163: the file `wick init` writes has to land before the imports below, which
+# read WICK_MODE / WICK_BATCH_LIMIT from the environment at module level.
+config.load()
+
 import db  # noqa: E402
 import discover  # noqa: E402
 import outbox  # noqa: E402
@@ -57,9 +63,10 @@ HANDLER_SETTLE = 0.5     # longest the drain waits for a handler before the next
 WATCHDOG_SLACK = 60      # grace on top of the slowest run that could still be legitimate
 HANDLER_BUDGET: float | None = None  # None: derived from agent's constants, see _handler_budget
 
-# #145: one claim may serve several same-source events and settle them with one
-# run. The cap is per drain, not a wait-for-more window: claim_batch takes what
-# is queued now. A bad value falls back to the default rather than stopping work.
+# #145: one claim may serve several events of the same task identity and settle
+# them with one run. The cap is per drain, not a wait-for-more window: claim_batch
+# takes what is queued now. A bad value falls back to the default rather than
+# stopping work.
 try:
     BATCH_LIMIT = max(1, int(os.environ.get("WICK_BATCH_LIMIT", "3")))
 except ValueError:
@@ -455,13 +462,16 @@ def handle(conn, event) -> str:
 
 
 def handle_batch(conn, events) -> str:
-    """One run for one event, or for the same-source batch claim_batch returned.
+    """One run for one event, or for the batch of one task identity claim_batch
+    returned.
 
     A single event goes through handle() unchanged, so every existing path keeps
-    its one-event semantics. A real batch (always >1, always one source_type) is
-    merged into one prompt and one run by agent: the events are dispatches of the
-    same work, and re-running the model once per copy is exactly the waste #145
-    is about. manual never reaches here as a batch -- claim_batch claims it alone.
+    its one-event semantics. A real batch (always >1, always one source_id: the
+    same task) is merged into one prompt and one run by agent: the events are
+    dispatches of the same work, and re-running the model once per copy is
+    exactly the waste #145 is about. Different tasks never share a batch: the
+    group is the identity, not the source_type (#162). manual never reaches here
+    as a batch -- claim_batch claims it alone.
     """
     if len(events) == 1:
         return handle(conn, events[0])
@@ -717,7 +727,7 @@ def _settle_timeout(conn, ev, note: str) -> None:
 
 
 def _start_handler(conn, events, inflight: dict[int, dict]) -> None:
-    """Run one attempt (one event or one same-source batch) on its own thread.
+    """Run one attempt (one event or one same-task batch) on its own thread.
 
     The thread calls handle_batch() and nothing else: it stores its outcome in
     the entry and every write that changes the events' state happens on the main
@@ -916,6 +926,16 @@ def run_once(conn, on_tick=None) -> int:
         state = budget_state(conn)
         if state["halted"]:
             _announce_budget_halt(conn, state)
+            room = MAX_HANDLERS - len(inflight)
+            # #161: a halt stops spending, not the alarms. self_alarm is the
+            # "tell the human something broke" source and costs no model run;
+            # every other source stays blocked, including one already due.
+            alarms = (db.claim_batch(conn, WORKER_ID, min(BATCH_LIMIT, room),
+                                     only_sources=(SELF_ALARM,))
+                      if room > 0 else [])
+            if alarms:
+                _start_handler(conn, alarms, inflight)
+                continue
             if not inflight:
                 return processed
             continue
@@ -1379,6 +1399,30 @@ def _selftest() -> int:
         # It is the parked row the test is about; leaving it pending would let
         # the rest of the selftest drain it once the cap is raised again.
         conn.execute("DELETE FROM events WHERE source_id='budget-blocked'")
+
+        # #161: a halted budget must still claim self_alarm -- that event is how
+        # the worker says "something broke", and the message matters most after
+        # the spend that broke it. Every other source stays blocked.
+        db.enqueue(conn, "github_issue", "budget-halted-issue", {"title": "仍该被挡"})
+        db.enqueue(conn, SELF_ALARM, "budget-halted-alarm", {"title": "预算烧完也要报警"})
+        assert run_once(conn) == 1, "预算 halted 时 self_alarm 应该被领取"
+        halted_rows = {
+            r["source_id"]: (r["status"], r["attempts"])
+            for r in conn.execute(
+                "SELECT source_id, status, attempts FROM events "
+                "WHERE source_id IN ('budget-halted-issue','budget-halted-alarm')")
+        }
+        assert halted_rows["budget-halted-alarm"] == ("done", 1), halted_rows
+        assert halted_rows["budget-halted-issue"] == ("pending", 0), halted_rows
+        # needs_you is the only kind that writes a deliveries row (#147): its
+        # presence proves the alarm skipped the daily digest.
+        alarm_delivery = conn.execute(
+            "SELECT body FROM deliveries WHERE body LIKE '%处理了 budget-halted-alarm%'"
+        ).fetchone()
+        assert alarm_delivery is not None, "self_alarm 的投递没进 needs_you 队列"
+        conn.execute("DELETE FROM deliveries WHERE body LIKE '%处理了 budget-halted-alarm%'")
+        conn.execute("DELETE FROM events WHERE source_id IN "
+                     "('budget-halted-issue','budget-halted-alarm')")
 
         # A run that was already in flight when the cap was crossed finishes and
         # books its cost; only the next claim is refused.
@@ -2211,9 +2255,10 @@ def _selftest() -> int:
     assert warn_if_stalled(wc) is True, "同一事件换成新阶段后应该再告警一次"
     wc.close()
 
-    # #145: one claim settles several same-source events with ONE run. The
-    # handler is stubbed, so the call counter is the probe: three github_issue
-    # events produce one call, three manual events produce three.
+    # #162: one claim is one task identity, not one source type. Three
+    # different github_issue events are three tasks and therefore three runs;
+    # each still settles its own receipt, so three completions are three digest
+    # entries and zero chat messages (#147), not one merged run.
     BATCH_LIMIT = 3
     batch_calls: list[list[int]] = []
 
@@ -2225,8 +2270,8 @@ def _selftest() -> int:
     bconn = db.connect(":memory:")
     for n in range(1, 4):
         db.enqueue(bconn, "github_issue", f"cmyyy/wick#b{n}", {"title": f"批量 {n}"})
-    assert run_once(bconn) == 3, "批量三条没有全部结算为 done"
-    assert len(batch_calls) == 1 and len(batch_calls[0]) == 3, batch_calls
+    assert run_once(bconn) == 3, "三条没有全部结算为 done"
+    assert len(batch_calls) == 3 and all(len(ids) == 1 for ids in batch_calls), batch_calls
     rows = bconn.execute("SELECT status FROM events").fetchall()
     assert {r["status"] for r in rows} == {"done"}, [dict(r) for r in rows]
     # #147: three completions are three digest entries and zero chat messages --
@@ -2235,9 +2280,19 @@ def _selftest() -> int:
         "批量完成不该逐条投递"
     batch_parked = json.loads(db.get_meta(bconn, db.DIGEST_PENDING) or "[]")
     assert len(batch_parked) == 3, batch_parked
-    assert [e["event_id"] for e in batch_parked] == batch_calls[0], \
+    assert {e["event_id"] for e in batch_parked} == {i for ids in batch_calls for i in ids}, \
         (batch_parked, batch_calls)
     bconn.close()
+
+    # The same identity under two source types is still one task: one claim,
+    # one run, both rows settled with that one result.
+    batch_calls.clear()
+    sic = db.connect(":memory:")
+    db.enqueue(sic, "github_issue", "cmyyy/wick#same", {"title": "同一件事"})
+    db.enqueue(sic, "discovered", "cmyyy/wick#same", {"title": "同一件事"})
+    assert run_once(sic) == 2, "同一任务身份的两条没有一起结算"
+    assert len(batch_calls) == 1 and len(batch_calls[0]) == 2, batch_calls
+    sic.close()
 
     # One failed run fails every row it claimed: they share that one result.
     def fail_stub(conn, events):
@@ -2329,8 +2384,9 @@ def _selftest() -> int:
     print("worker.py selftest OK: 进→处理→出 / 去重 / 空队列 / pause 逐条生效 / "
           "预算币种解析与 ≈ 换算、未知币种报错、WICK_FX 覆盖 / "
           "日预算低于照常领、达到即停且仍 pending、在跑的跑完仍记账、0 硬停、日志只一次 / "
+          "#161 预算 halted 仍领取 self_alarm、其他来源仍 pending / "
           "租约心跳 / 阶段心跳（写读、缺失与垃圾值为 None、按阶段阈值、卡住只告警一次且不回收）/ "
-          "同源批量只跑一次、失败整批标 failed、manual 永远单跑 / "
+          "同一任务的多条只跑一次、失败整批标 failed、manual 永远单跑 / "
           "失败隔离 / 未实现 source_type 抛错且 failed 投递点名类型 / followup 走 agent 路径 / "
           "无占位投递 / 被抢后丢弃结果 / 心跳抖动不断线 / 卡死不再堵队列（并发受 MAX_HANDLERS 约束）/ "
           "卡死期间排队的投递照常发出 / "
@@ -2373,6 +2429,9 @@ def main() -> int:
         print(f"worker 拒绝启动：{exc}", file=sys.stderr)
         return 2
 
+    # #163: `wick init` stored the repo, so `wick-worker` with no flags is the
+    # whole start path; --repo still wins when someone passes it explicitly.
+    repo = args.repo or config.repo()
     conn = db.connect(args.db or db.DEFAULT_DB)
     # #145: one active worker per inbox. The row is the mutex; the loser exits
     # before touching the queue. A force-killed holder is detected by pid (same
@@ -2388,8 +2447,8 @@ def main() -> int:
             n = db.requeue_stale(conn)  # --once is how demos and debugging run: recover here too
             if n:
                 log.warning("回收了 %s 条心跳超时的事件", n)
-            if args.repo:
-                poll_github(conn, args.repo)  # --once also refreshes the source
+            if repo:
+                poll_github(conn, repo)  # --once also refreshes the source
             ran = process_approvals(conn)
             if ran:
                 print(f"执行了 {ran} 个已批准的动作")
@@ -2400,7 +2459,7 @@ def main() -> int:
             print(f"处理了 {n} 条事件")
             print(f"投递: {outbox.drain(conn)}")
             return 0
-        serve(conn, args.interval, args.repo, args.github_interval)
+        serve(conn, args.interval, repo, args.github_interval)
         return 0
     finally:
         try:

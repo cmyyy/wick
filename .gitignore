@@ -17,3 +17,8 @@ eval/reports/
 .env
 .env.*
 !.env.example
+
+# 打包产物（pyproject.toml / setup.py 带进来的）
+build/
+dist/
+*.egg-info/

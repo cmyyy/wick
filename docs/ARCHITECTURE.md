@@ -67,7 +67,7 @@ GitHub / 手动 / 定时器
 
 | 组 | 字段 | 说明 |
 |---|---|---|
-| 身份 | `id`、`dedupe_key`、`source_type`、`source_id` | `dedupe_key` 是 `sha256(source_type:source_id)`，有 UNIQUE 约束（`src/db.py:78`、`src/db.py:143-145`） |
+| 身份 | `id`、`dedupe_key`、`source_type`、`source_id` | `dedupe_key` 是 `sha256(source_type:source_id)`，有 UNIQUE 约束（`src/db.py:78`、`src/db.py:143-145`）；手工派的活点明了是哪个 issue（`--number`，或标题开头点名，`实现 #161`）时，键按 `github_issue:<repo>#<number>` 算，行本身仍是 `manual`（`src/db.py` 的 `enqueue(dedupe_as=...)`，#165） |
 | 内容 | `payload` | JSON 文本；issue 的标题、正文、仓库、编号都在里面 |
 | 调度 | `due_at` | `NULL` = 立刻可领；非空 = 到点才可领。写入时统一成 UTC、秒精度、固定偏移（`src/db.py:82-85`、`src/db.py:220-233`） |
 | 状态 | `status`、`worker_id`、`heartbeat_at`、`attempts`、`error` | `status` 只有四个值，由 CHECK 约束钉死（`src/db.py:99`） |
