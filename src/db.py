@@ -410,13 +410,18 @@ def claim_next(conn: sqlite3.Connection, worker_id: str, *,
 
 @locked
 def claim_batch(conn: sqlite3.Connection, worker_id: str, limit: int, *,
-                exclude_sources: tuple[str, ...] | None = None) -> list[sqlite3.Row]:
+                exclude_sources: tuple[str, ...] | None = None,
+                only_sources: tuple[str, ...] | None = None) -> list[sqlite3.Row]:
     """Atomically claim up to `limit` due pending events of one source type.
 
     The first due row decides the group, so a batch is "whatever the queue would
     have served next, plus its siblings from the same source_type" -- no
     cross-source regrouping. `manual` is always claimed alone: a hand-queued task
     is one intention and merging it with another would run the wrong prompt.
+
+    `only_sources` narrows the queue to an allowlist before the head is chosen.
+    A halted budget uses it to keep claiming self_alarm (#161) without opening
+    the gate for anything that would spend money.
 
     Still one UPDATE ... RETURNING: the rows are selected and marked running in
     the same statement, so two claimers can never split a batch. A second worker
@@ -431,6 +436,9 @@ def claim_batch(conn: sqlite3.Connection, worker_id: str, limit: int, *,
     if exclude_sources:
         where += f" AND source_type NOT IN ({','.join('?' * len(exclude_sources))})"
         params.extend(exclude_sources)
+    if only_sources:
+        where += f" AND source_type IN ({','.join('?' * len(only_sources))})"
+        params.extend(only_sources)
 
     head = conn.execute(
         f"SELECT source_type FROM events WHERE {where} "
