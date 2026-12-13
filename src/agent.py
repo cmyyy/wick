@@ -680,10 +680,10 @@ def _set_phase(conn, event, phase: str) -> None:
 
 
 def _batch_payload(events) -> dict:
-    """One payload for a batch of same-source events, or the event's own payload.
+    """One payload for a batch, or the single event's own payload.
 
-    The batch is a set of dispatch copies of one kind of work, so the run gets
-    every title and body in one prompt (#145). The first event keeps its identity
+    A batch is one task identity (#162), so the run gets every title and body of
+    that one task in one prompt (#145). The first event keeps its identity
     fields (repo, number, labels) -- branch naming and the approval are anchored
     there -- while title/body become the merged list the model reads. A single
     event returns its payload untouched, which is why every pre-#145 path keeps
@@ -720,7 +720,7 @@ def handle_event(conn, event) -> str:
 
 
 def handle_event_batch(conn, events) -> str:
-    """D3 analysis for one event or a same-source batch: one run, one report.
+    """D3 analysis for one event or a same-task batch: one run, one report.
 
     The claim is threaded through to every progress write: an attempt that lost
     its lease must not append its verdict after the winner's. Phase trail is
@@ -1208,14 +1208,16 @@ def _selftest() -> int:
             assert "issue-4: need-info" in idx, idx
             assert other == "" and "等作者回复后重新判定" not in idx, "别的任务的历史泄漏了"
 
-            # #145: the analysis path merges a same-source batch into one run
-            # too, and writes the shared report under every event's task.
+            # #145/#162: claim_batch hands out one task identity per claim now,
+            # so the two-row batch the analysis path still merges is assembled
+            # from two claims. The merge contract is unchanged: one run, one
+            # report, written under every event's task.
             ac = dbmod.connect(":memory:")
             for n in (31, 32):
                 dbmod.enqueue(ac, "github_issue", f"cmyyy/wick#{n}",
                               {"repo": "cmyyy/wick", "number": n, "title": f"分析 {n}"})
-            aevs = dbmod.claim_batch(ac, "w-analyze-batch", 3)
-            assert len(aevs) == 2, aevs
+            aevs = [dbmod.claim_next(ac, "w-analyze-batch") for _ in range(2)]
+            assert all(aevs) and len(aevs) == 2, aevs
             seen_before = len(prompts)
             real_analyze_run = run_prompt
             run_prompt = lambda prompt, **kw: (prompts.append(prompt), round1)[1]
@@ -1555,10 +1557,10 @@ def _selftest() -> int:
             report = handle_issue_fix(fconn, any_event)
             assert "已自动批准" in report, f"加了 --allow-code 应该任意改动都放行：{report[:400]}"
 
-            # #145: a same-source batch is ONE run in one worktree. Three
-            # github_issue rows claimed together must produce one prompt and one
-            # approval; the events' own settlement (all done with this result)
-            # belongs to worker._collect and is covered by worker.py's selftest.
+            # #145/#162: a multi-row batch is one task identity, and
+            # claim_batch now hands out one task per claim -- so these three
+            # rows are claimed one by one and passed to the handler as the
+            # batch it still supports. One run, one worktree, one approval.
             bconn = dbmod.connect(":memory:")
             batch_ids = []
             for n, title in ((21, "批量甲"), (22, "批量乙"), (23, "批量丙")):
@@ -1567,7 +1569,7 @@ def _selftest() -> int:
                                          "title": title, "body": f"{title}的正文",
                                          "allow_code": True})
                 batch_ids.append(beid)
-            batching = dbmod.claim_batch(bconn, "w-batch", 3)
+            batching = [dbmod.claim_next(bconn, "w-batch") for _ in range(3)]
             assert [e["id"] for e in batching] == batch_ids, batching
             sandbox.diff = fake_diff
             fix_prompts.clear()

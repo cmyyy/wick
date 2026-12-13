@@ -412,12 +412,18 @@ def claim_next(conn: sqlite3.Connection, worker_id: str, *,
 def claim_batch(conn: sqlite3.Connection, worker_id: str, limit: int, *,
                 exclude_sources: tuple[str, ...] | None = None,
                 only_sources: tuple[str, ...] | None = None) -> list[sqlite3.Row]:
-    """Atomically claim up to `limit` due pending events of one source type.
+    """Atomically claim up to `limit` due pending events of one task identity.
 
     The first due row decides the group, so a batch is "whatever the queue would
-    have served next, plus its siblings from the same source_type" -- no
-    cross-source regrouping. `manual` is always claimed alone: a hand-queued task
-    is one intention and merging it with another would run the wrong prompt.
+    have served next, plus its siblings that are the same task" -- no
+    cross-identity regrouping. The identity is `source_id` (the same half of
+    dedupe_key that names a task), not `source_type`: every github_issue event
+    shares that type, so grouping by it merged two different issues into one run
+    (#162) -- and that run ANDed allow_code down to false for all of them and
+    could carry only the first event's approval. `manual` and `self_alarm` are
+    always claimed alone: a hand-queued task is one intention, an alarm is one
+    fact whose text is the message, and merging either would run the wrong
+    prompt or deliver one joined sentence N times.
 
     `only_sources` narrows the queue to an allowlist before the head is chosen.
     A halted budget uses it to keep claiming self_alarm (#161) without opening
@@ -441,25 +447,26 @@ def claim_batch(conn: sqlite3.Connection, worker_id: str, limit: int, *,
         params.extend(only_sources)
 
     head = conn.execute(
-        f"SELECT source_type FROM events WHERE {where} "
+        f"SELECT id, source_type, source_id FROM events WHERE {where} "
         "ORDER BY COALESCE(due_at, ''), id LIMIT 1",
         params,
     ).fetchone()
     if head is None:
         return []
-    group = head["source_type"]
-    # manual is one intention; a self_alarm (#144) is one fact whose text is the
-    # message. Merging either would run the wrong prompt, or deliver one joined
-    # sentence N times.
-    n = 1 if group in ("manual", "self_alarm") else max(1, limit)
+    group = head["source_id"]
+    alone = head["source_type"] in ("manual", "self_alarm")
+    n = 1 if alone else max(1, limit)
     rows = conn.execute(
         "UPDATE events SET status='running', worker_id=?, heartbeat_at=?, "
         "attempts=attempts+1, updated_at=? "
         "WHERE id IN (SELECT id FROM events "
-        f"             WHERE {where} AND source_type=? "
+        f"             WHERE {where} AND source_id=? "
+        # A hand-queued row may share source_id with an issue (db allows it),
+        # but it must never ride along in another task's batch.
+        "             AND (source_type NOT IN ('manual','self_alarm') OR id=?) "
         "             ORDER BY COALESCE(due_at, ''), id LIMIT ?) "
         "RETURNING *",
-        [worker_id, ts, ts, *params, group, n],
+        [worker_id, ts, ts, *params, group, head["id"], n],
     ).fetchall()
     conn.commit()
     return list(rows)
@@ -1132,22 +1139,52 @@ def _selftest() -> int:
     assert not heartbeat_worker_lease(lc, me), "被接管的旧 worker 不该还能续租"
     lc.close()
 
-    # claim_batch: first due row picks the group, one UPDATE marks all of them.
+    # #162: the batch group is the task identity (source_id), not the source
+    # type. Four github_issue rows are four different issues, so each claim
+    # takes exactly one -- merging them used to drop allow_code for all of them
+    # and let only the first event carry the approval.
     bc = connect(":memory:")
     for n in range(1, 5):
         enqueue(bc, "github_issue", f"cmyyy/wick#{n}", {"title": f"issue {n}"})
     batch = claim_batch(bc, "batch-w", 3)
-    assert [r["source_id"] for r in batch] == ["cmyyy/wick#1", "cmyyy/wick#2", "cmyyy/wick#3"], \
+    assert [r["source_id"] for r in batch] == ["cmyyy/wick#1"], \
         [r["source_id"] for r in batch]
     assert all(r["status"] == "running" and r["attempts"] == 1 and r["worker_id"] == "batch-w"
                for r in batch), [dict(r) for r in batch]
-    # Only pending rows are claimable: the running three must not come back.
+    # Only pending rows are claimable: the running one must not come back.
     rest = claim_batch(bc, "batch-w", 3)
-    assert [r["source_id"] for r in rest] == ["cmyyy/wick#4"], [r["source_id"] for r in rest]
-    assert claim_batch(bc, "batch-w", 3) == [], "claim_batch 把 running 的事件又领了一次"
+    assert [r["source_id"] for r in rest] == ["cmyyy/wick#2"], [r["source_id"] for r in rest]
     # A finished row is not re-claimable either.
     assert finish_event(bc, batch[0]["id"], "done", "batch-w", 1) is True
-    assert claim_batch(bc, "batch-w", 3) == [], "claim_batch 把 done 的事件又领了一次"
+    third = claim_batch(bc, "batch-w", 3)
+    assert [r["source_id"] for r in third] == ["cmyyy/wick#3"], \
+        [r["source_id"] for r in third]
+    last = claim_batch(bc, "batch-w", 3)
+    assert [r["source_id"] for r in last] == ["cmyyy/wick#4"], \
+        [r["source_id"] for r in last]
+    assert claim_batch(bc, "batch-w", 3) == [], \
+        "claim_batch 把 running/done 的事件又领了一次"
+
+    # One identity shared by two source types is still one task, so those rows
+    # do merge: source_id decides, not source_type.
+    sc = connect(":memory:")
+    enqueue(sc, "github_issue", "cmyyy/wick#7", {"title": "同一件事"})
+    enqueue(sc, "discovered", "cmyyy/wick#7", {"title": "同一件事"})
+    same = claim_batch(sc, "same-w", 3)
+    assert sorted(r["source_type"] for r in same) == ["discovered", "github_issue"], \
+        [dict(r) for r in same]
+    sc.close()
+
+    # A manual row can share source_id with an issue, but it is one intention:
+    # the issue's claim must not drag it into the batch.
+    xc = connect(":memory:")
+    enqueue(xc, "github_issue", "cmyyy/wick#8", {"title": "issue"})
+    enqueue(xc, "manual", "cmyyy/wick#8", {"title": "手派"})
+    only = claim_batch(xc, "mixed-w", 3)
+    assert [r["source_type"] for r in only] == ["github_issue"], [dict(r) for r in only]
+    alone = claim_batch(xc, "mixed-w", 3)
+    assert [r["source_type"] for r in alone] == ["manual"], [dict(r) for r in alone]
+    xc.close()
 
     # manual is always alone, even when three of them are queued together.
     mc = connect(":memory:")
@@ -1254,7 +1291,7 @@ def _selftest() -> int:
 
     conn.close()
     print("db.py selftest OK: 去重 / 原子领取 / 租约心跳 / 单个 worker 租约（独占、强杀接管、过期接管、释放 fence）/ "
-          "claim_batch（同源分组、manual 单跑、只领 pending）/ 状态流转 / 崩溃恢复 / 写路径 fence / "
+          "claim_batch（按任务身份分组、manual/self_alarm 单跑、只领 pending）/ 状态流转 / 崩溃恢复 / 写路径 fence / "
           "审批去重 / 定时器 due_at / 迁移幂等 / 并发写零丢行零异常（LOCK 在位）")
     return 0
 
