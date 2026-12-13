@@ -28,6 +28,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+import config  # ships beside this module; see config.py (#163)
+
+# Loaded before the constants below, which read the environment: `wick init`'s
+# file is the reason WICK_HERMES_BIN / WICK_HERMES_PROFILE can be left unset.
+config.load()
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 HERMES_BIN = os.environ.get("WICK_HERMES_BIN", "hermes")

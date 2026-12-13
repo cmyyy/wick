@@ -64,9 +64,20 @@ GitHub 上至少有 5 个同赛道项目（都叫 nightshift 或含这个词：`
 
 ## 快速开始
 
-这一节只做一件事：从空环境走到「一条事件跑完、审批出现过」。前提是你已经把仓库 clone 到本地并 `cd` 到仓库根目录；命令在 Git Bash / macOS / Linux 下可直接复制，PowerShell 里把 `export X=Y` 换成 `$env:X="Y"`。每段命令后面写了预期输出——对不上，就是卡在这一步。
+这一节只做一件事：从空环境走到「一条事件跑完、审批出现过」。命令在 Git Bash / macOS / Linux 下可直接复制，PowerShell 里把 `export X=Y` 换成 `$env:X="Y"`。每段命令后面写了预期输出——对不上，就是卡在这一步。
 
-**没有 Hermes 插件要装。** wick 只起普通进程：worker 是 `src/worker.py`，面板是 `src/server.py` + `src/panel.html` 的本地 HTTP 页面。D8 试过两条 Hermes 桌面插件路线，都因为 Hermes 内部的发现 / 鉴权 / 版本差异失败（见 `src/server.py:7`），所以现在的面板用 `python src/cli.py panel` 开，不需要 `plugin.js` / `plugin_api.py`。
+**没有 Hermes 插件要装。** wick 只起普通进程：worker 是 `worker.py`，面板是 `server.py` + `panel.html` 的本地 HTTP 页面。D8 试过两条 Hermes 桌面插件路线，都因为 Hermes 内部的发现 / 鉴权 / 版本差异失败（见 `src/server.py:7`），所以现在的面板用 `wick panel` 开，不需要 `plugin.js` / `plugin_api.py`。
+
+### 0. 安装
+
+```bash
+pipx install .            # 从 clone 装；发到 PyPI 之后就是 pipx install wick
+wick init                 # 只问三件事：repo / GitHub token / 投递目标
+```
+
+`wick init` 把三个答案写进 `~/.wick/config.json`（`WICK_CONFIG` 指到别处也行），**其余 12 个 `WICK_*` 变量走代码里的默认值**，不用再手工 export。真实的 `export` 仍然优先于这个文件，所以要临时改某一项还是 `export WICK_DAILY_BUDGET=5 wick-worker`。
+
+装完就有两个入口点：`wick`（CLI，对应 `src/cli.py`）和 `wick-worker`（常驻进程，对应 `src/worker.py`）。**下面各节里的 `python src/cli.py xxx` / `python src/worker.py xxx`，装过之后就是 `wick xxx` / `wick-worker xxx`，两者等价**；没有装、直接在 clone 里开发时用前一种写法。`wick init --help` 能看到同样的三个答案也可以当参数给（`--repo` / `--token` / `--target`），非交互环境必须这么给。
 
 ### 1. 前置依赖
 
@@ -86,7 +97,7 @@ hermes --version
 # Hermes Agent v...
 ```
 
-- 没有 `pip install`：wick 只用标准库，装上 Python 就够。
+- wick 零第三方依赖（`pyproject.toml` 里 `dependencies = []`，是刻意的）：`pipx install .` 装进去的就是这一个包，不是一棵依赖树。直接在 clone 里开发连装都不用——`python src/agent.py --checks` 就能跑。
 - Python 3.10 是语法底线（代码用了 `str | None`）；SQLite 3.35 是 `UPDATE ... RETURNING` 的底线（`db.py:285`、`outbox.py:181`）。CI 只在 3.12 上验证，见 `.github/workflows/checks.yml`。
 - `gh` 不在 PATH 上时，wick 会再找 `~/AppData/Local/gh-cli/bin/gh.exe`（`actions.py:17-21`）；装在别处就设 `WICK_GH_BIN`。Windows 上没进 PATH 的话，可以直接用这个路径检查：
   ```bash
@@ -114,6 +125,8 @@ export WICK_SEND_TARGET=feishu:oc_xxxxxxxxxxxxxxxx
 
 不配会怎样：run 照常完成、审批照常出现，但结果发不出去——`deliveries` 行停在 `queued`，按 60/120/240 秒退避重试，4 次后变 `failed`。`python src/cli.py status` 的 `deliveries` 行会显示 `queued=N`。
 
+**配过 `wick init` 的话这一步已经完成了**：投递目标存在 `~/.wick/config.json` 的 `WICK_SEND_TARGET`，`wick` / `wick-worker` / `src/outbox.py` 起来时都会读它。下面的 export 是没走向导、或想临时换一个目标时的写法。
+
 现在队列还是空的，`--drain` 只会打印 0；等第 5 步事件跑完、结果进队列后，同一条命令才会真正发消息：
 
 ```bash
@@ -133,6 +146,8 @@ python src/outbox.py --drain
 python src/worker.py --interval 5
 # 22:27:22 INFO wick.worker worker 启动 worker=<hostname>#<pid>，轮询间隔 5s，库=...，仓库=(不轮询)
 ```
+
+装过的话这一条就是 `wick-worker --interval 5`，而且 `--repo` 可以省：`wick init` 答的仓库会成为默认（日志里的「仓库=」就是它），显式给 `--repo` 才覆盖。
 
 后台（关掉终端也继续跑）：
 
