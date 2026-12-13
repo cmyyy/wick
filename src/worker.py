@@ -38,6 +38,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import config  # noqa: E402
+
+# #163: the file `wick init` writes has to land before the imports below, which
+# read WICK_MODE / WICK_BATCH_LIMIT from the environment at module level.
+config.load()
+
 import db  # noqa: E402
 import discover  # noqa: E402
 import outbox  # noqa: E402
@@ -2373,6 +2379,9 @@ def main() -> int:
         print(f"worker 拒绝启动：{exc}", file=sys.stderr)
         return 2
 
+    # #163: `wick init` stored the repo, so `wick-worker` with no flags is the
+    # whole start path; --repo still wins when someone passes it explicitly.
+    repo = args.repo or config.repo()
     conn = db.connect(args.db or db.DEFAULT_DB)
     # #145: one active worker per inbox. The row is the mutex; the loser exits
     # before touching the queue. A force-killed holder is detected by pid (same
@@ -2388,8 +2397,8 @@ def main() -> int:
             n = db.requeue_stale(conn)  # --once is how demos and debugging run: recover here too
             if n:
                 log.warning("回收了 %s 条心跳超时的事件", n)
-            if args.repo:
-                poll_github(conn, args.repo)  # --once also refreshes the source
+            if repo:
+                poll_github(conn, repo)  # --once also refreshes the source
             ran = process_approvals(conn)
             if ran:
                 print(f"执行了 {ran} 个已批准的动作")
@@ -2400,7 +2409,7 @@ def main() -> int:
             print(f"处理了 {n} 条事件")
             print(f"投递: {outbox.drain(conn)}")
             return 0
-        serve(conn, args.interval, args.repo, args.github_interval)
+        serve(conn, args.interval, repo, args.github_interval)
         return 0
     finally:
         try:
