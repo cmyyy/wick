@@ -63,7 +63,7 @@ def _child_env(argv0: str | None = None, *, strip_agent_secrets: bool = False) -
     scrubbed env.
 
     `strip_agent_secrets=True` is for children that run the agent (#149):
-    the host agent (`hermes -z`) and the self-checks. It removes exactly the
+    the host agent and the self-checks. It removes exactly the
     names in `AGENT_SECRET_NAMES` and nothing else -- an allowlist of names to
     drop, not a pattern, because provider keys are spelled DEEPSEEK_API_KEY,
     ANTHROPIC_API_KEY, LLM_API_KEY, ... so any TOKEN|KEY|SECRET rule is either

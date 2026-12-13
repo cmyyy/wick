@@ -1,8 +1,8 @@
-"""Agent invocation: turn one event into one Hermes run.
+"""Agent invocation: turn one event into one host-agent run.
 
 Two modes, chosen by the event source:
 
-- `handle_event` (D3): read-only analysis. `hermes -z` prints only the final
+- `handle_event` (D3): read-only analysis. The host CLI prints only the final
   response text, so no WebSocket client or control-ticket auth is needed.
 - `handle_issue_fix` (D4): edit code inside a throwaway worktree, then verify by
   running the project's own self-checks. The verification is run by THIS module,
@@ -28,6 +28,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import adapter
 import config  # ships beside this module; see config.py (#163)
 
 # Loaded before the constants below, which read the environment: `wick init`'s
@@ -36,11 +37,6 @@ config.load()
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
-HERMES_BIN = os.environ.get("WICK_HERMES_BIN", "hermes")
-# The subprocess that writes code runs as its own bot, not as the orchestrator:
-# separate profile means separate memory, so it cannot mistake the orchestrator's
-# assumptions for evidence (#30).
-HERMES_PROFILE = os.environ.get("WICK_HERMES_PROFILE", "wick-dev")
 DEFAULT_TIMEOUT = 900      # seconds; a real code-reading run can take minutes
 FIX_TIMEOUT = 1500         # editing plus testing takes longer than pure analysis
 CHECK_TIMEOUT = 300
@@ -275,20 +271,6 @@ def render_fix_prompt(payload: dict, worktree: Path, branch: str,
                    scope=_scope_text(payload))
 
 
-def _read_usage_file(path: Path) -> dict:
-    """Parse the `--usage-file` ledger hermes wrote. Any problem means "no data".
-
-    A missing or unreadable file must leave the caller's dict empty rather than
-    contributing zeros: "$0" is a claim about spend, and a parse failure is not
-    evidence of anything (#51).
-    """
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def _usage_columns(usage: dict) -> dict:
     """Map one usage ledger onto events' cost columns (#51).
 
@@ -331,70 +313,6 @@ def _record_usage(conn, event, usage: dict | None) -> None:
                            event["attempts"], **_usage_columns(usage))
     except Exception as exc:  # noqa: BLE001 - must not fail a finished run
         log.warning("事件 %s 的用量没记上：%s", event["id"], exc)
-
-
-def run_prompt(prompt: str, cwd: str | Path | None = None,
-               timeout: int = DEFAULT_TIMEOUT,
-               usage: dict | None = None) -> str:
-    """Run one Hermes prompt via `hermes -z` and return its final text.
-
-    Raises RuntimeError on a non-zero exit, a timeout, or empty output: a failed
-    run must be recorded as failed, never delivered as an empty success.
-
-    `usage`, when given, is filled from the `--usage-file` ledger hermes writes
-    -- on a failed run too, because a failed run spends money. The file is read
-    in `finally` for exactly that reason; a missing or malformed file leaves the
-    dict untouched (no invented zeros) and never changes the run's outcome.
-    """
-    fd, usage_name = tempfile.mkstemp(prefix="wick-usage-", suffix=".json")
-    os.close(fd)
-    usage_path = Path(usage_name)
-    # Remove the empty probe: "file exists" must mean hermes wrote a ledger, not
-    # that this process created one.
-    usage_path.unlink(missing_ok=True)
-    try:
-        try:
-            # #149: the host agent gets a scrubbed env -- wick's own credentials
-            # are not its business, its provider key still is (it calls the
-            # model). Same definition as the self-check children below; one
-            # `_child_env`, not a second copy that drifts.
-            import actions
-            p = subprocess.run(
-                # --usage-file must precede -z: the flag takes no positional
-                # argument, and -z's PROMPT is the value after it.
-                [HERMES_BIN, "-p", HERMES_PROFILE, "--usage-file", str(usage_path),
-                 "-z", prompt],
-                cwd=str(cwd or PROJECT_ROOT),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                env=actions._child_env(strip_agent_secrets=True),
-            )
-        except FileNotFoundError as e:
-            raise RuntimeError(f"找不到 hermes 可执行文件（{HERMES_BIN}）") from e
-        except subprocess.TimeoutExpired as e:
-            raise RuntimeError(f"hermes 运行超时（{timeout}s）") from e
-
-        out = (p.stdout or "").strip()
-        if p.returncode != 0:
-            err = (p.stderr or "").strip().splitlines()[-3:]
-            failure = RuntimeError(f"hermes 退出码 {p.returncode}: {' | '.join(err)}")
-            # The code rides on the exception so callers can tell "the host said
-            # no" (3, its approval gate wanted a human) from "the run crashed".
-            failure.returncode = p.returncode
-            raise failure
-        if not out:
-            raise RuntimeError("hermes 没有输出任何内容")
-        return out
-    finally:
-        if usage is not None:
-            usage.update(_read_usage_file(usage_path))
-        try:
-            usage_path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def verdict_of(text: str, kind: str = "analyze") -> str | None:
@@ -747,9 +665,9 @@ def _handle_event(conn, events) -> str:
     usage: dict = {}
     try:
         _set_phase(conn, event, "prompt")
-        text = run_prompt(render_issue_prompt(payload, learned,
-                                              attempts=event["attempts"], past=past),
-                          usage=usage)
+        text = adapter.run(render_issue_prompt(payload, learned,
+                                               attempts=event["attempts"], past=past),
+                           usage=usage)
     except Exception as exc:
         # Same asymmetry as the fix path: a failed round is exactly what the
         # next round needs to know about. No report -- there is none.
@@ -831,11 +749,11 @@ def _handle_issue_fix(conn, events) -> str:
     usage: dict = {}
     try:
         _set_phase(conn, event, "prompt")
-        text = run_prompt(render_fix_prompt(payload, worktree, branch,
-                                            progressmod.load(task),
-                                            attempts=event["attempts"],
-                                            past=progressmod.past_deliveries(conn)),
-                          cwd=worktree, timeout=FIX_TIMEOUT, usage=usage)
+        text = adapter.run(render_fix_prompt(payload, worktree, branch,
+                                             progressmod.load(task),
+                                             attempts=event["attempts"],
+                                             past=progressmod.past_deliveries(conn)),
+                           cwd=worktree, timeout=FIX_TIMEOUT, usage=usage)
     except Exception as exc:  # still collect the diff before failing
         run_error = exc
 
@@ -986,7 +904,7 @@ def _selftest() -> int:
     reading the previous round's memory. No model call."""
     import progress as progressmod
 
-    global run_prompt, run_checks
+    global run_checks
 
     payload = {
         "repo": "cmyyy/wick", "number": 7, "title": "outbox 节流算错",
@@ -1143,9 +1061,22 @@ def _selftest() -> int:
     assert leftover_of("遗留 / 下一步：等作者回复后重新判定") == "等作者回复后重新判定"
     assert leftover_of("没按格式写") == "无"
 
-    # ---- analysis path: two rounds on one claimed event, no model involved.
-    import tempfile
+    # #143: the adapter contract that is not on a run path yet. context()
+    # renders readable files as `## <path>` sections in order and skips one it
+    # cannot read; gate() still asks for everything. Exercised here so neither
+    # function can rot unseen.
+    with tempfile.TemporaryDirectory() as atd:
+        first = Path(atd) / "index.md"
+        second = Path(atd) / "task.md"
+        first.write_text("甲", encoding="utf-8")
+        second.write_text("乙\n", encoding="utf-8")
+        assert adapter.context([first, second]) == f"## {first}\n甲\n## {second}\n乙", \
+            adapter.context([first, second])
+        assert adapter.context([Path(atd) / "missing.md"]) == ""
+        assert adapter.gate({"action": "提 PR"}) == "ask"
+        assert adapter.gate({"action": "anything"}) == "ask"
 
+    # ---- analysis path: two rounds on one claimed event, no model involved.
     import db as dbmod
 
     conn = dbmod.connect(":memory:")
@@ -1160,7 +1091,7 @@ def _selftest() -> int:
               "遗留 / 下一步：等作者回复后重新判定")
 
     with tempfile.TemporaryDirectory() as td:
-        saved_dir, saved_run = progressmod.PROGRESS_DIR, run_prompt
+        saved_dir, saved_run = progressmod.PROGRESS_DIR, adapter.run
         prompts: list[str] = []
         progressmod.PROGRESS_DIR = Path(td) / "progress"
 
@@ -1183,7 +1114,7 @@ def _selftest() -> int:
             assert live is not None and live["phase"] == "prompt", live
             return round1
 
-        run_prompt = fake_run
+        adapter.run = fake_run
         try:
             handle_event(conn, event)                       # round 1
             assert trail == ["claim", "prompt", "done"], f"分析模式的阶段轨迹错了：{trail}"
@@ -1219,12 +1150,12 @@ def _selftest() -> int:
             aevs = [dbmod.claim_next(ac, "w-analyze-batch") for _ in range(2)]
             assert all(aevs) and len(aevs) == 2, aevs
             seen_before = len(prompts)
-            real_analyze_run = run_prompt
-            run_prompt = lambda prompt, **kw: (prompts.append(prompt), round1)[1]
+            real_analyze_run = adapter.run
+            adapter.run = lambda prompt, **kw: (prompts.append(prompt), round1)[1]
             try:
                 handle_event_batch(ac, aevs)
             finally:
-                run_prompt = real_analyze_run
+                adapter.run = real_analyze_run
             assert len(prompts) == seen_before + 1, "分析批量没有只跑一次"
             assert "合并了 2 条同源事件" in prompts[-1], prompts[-1][:500]
             for n in (31, 32):
@@ -1232,7 +1163,7 @@ def _selftest() -> int:
                     f"分析批量里的 issue-{n} 没有写历史"
             ac.close()
         finally:
-            run_prompt, progressmod.PROGRESS_DIR = saved_run, saved_dir
+            adapter.run, progressmod.PROGRESS_DIR = saved_run, saved_dir
             worker_mod.set_phase = real_set_phase
     conn.close()
 
@@ -1252,7 +1183,7 @@ def _selftest() -> int:
     fresh_text = "已处理，上一轮的结论已经发过，这次只说新增的部分。\n\n判定：可处理"
 
     with tempfile.TemporaryDirectory() as td:
-        saved = (progressmod.PROGRESS_DIR, run_prompt, progressmod.past_deliveries)
+        saved = (progressmod.PROGRESS_DIR, adapter.run, progressmod.past_deliveries)
         progressmod.PROGRESS_DIR = Path(td) / "progress"
         seen: list[str] = []
 
@@ -1274,7 +1205,7 @@ def _selftest() -> int:
                 return fresh_text
             return receipt
 
-        run_prompt = fake_past_run
+        adapter.run = fake_past_run
         try:
             first = handle_event(pconn, pevent)
             assert first == receipt, first[:200]
@@ -1298,7 +1229,7 @@ def _selftest() -> int:
             assert NO_DELIVERIES in seen[2], f"空历史没渲染出来：{seen[2][:400]}"
             assert third == first, "past_deliveries 失效了，回执却没重复 —— 这条检查没测到东西"
         finally:
-            (progressmod.PROGRESS_DIR, run_prompt,
+            (progressmod.PROGRESS_DIR, adapter.run,
              progressmod.past_deliveries) = saved
     pconn.close()
 
@@ -1327,7 +1258,7 @@ def _selftest() -> int:
     checks_line = f"{len(CHECKS)}/{len(CHECKS)} 通过"
 
     with tempfile.TemporaryDirectory() as td:
-        saved = (progressmod.PROGRESS_DIR, run_prompt, run_checks,
+        saved = (progressmod.PROGRESS_DIR, adapter.run, run_checks,
                  sandbox.create, sandbox.diff)
         progressmod.PROGRESS_DIR = Path(td) / "progress"
         wt = Path(td) / "wt"
@@ -1378,7 +1309,7 @@ def _selftest() -> int:
                     "lines_removed": 3, "patch_lines": 2,
                     "patch": "diff --git a/src/outbox.py b/src/outbox.py\n+标记 sent 再提交\n"}
 
-        run_prompt, run_checks = fake_fix_run, fake_checks
+        adapter.run, run_checks = fake_fix_run, fake_checks
         sandbox.create, sandbox.diff = fake_create, fake_diff
         try:
             report = handle_issue_fix(fconn, fevent)
@@ -1697,9 +1628,9 @@ def _selftest() -> int:
                 raise boom
 
             gconn = dbmod.connect(":memory:")
-            saved_rp = run_prompt
+            saved_rp = adapter.run
             try:
-                run_prompt = gate_blocked
+                adapter.run = gate_blocked
                 sandbox.diff = fake_diff      # +12/-3 with green checks: salvageable
                 dbmod.enqueue(gconn, "manual", "manual:gated",
                               {"title": "被审批闸门挡住", "allow_code": True})
@@ -1752,7 +1683,7 @@ def _selftest() -> int:
                 assert dbmod.get_meta(gconn, _GATE_STREAK) == "0", \
                     "真的失败必须把连续计数清零"
 
-                run_prompt = crashed
+                adapter.run = crashed
                 sandbox.diff = fake_diff
                 dbmod.enqueue(gconn, "manual", "manual:crashed",
                               {"title": "退出码 1", "allow_code": True})
@@ -1764,19 +1695,19 @@ def _selftest() -> int:
                 else:
                     raise AssertionError("退出码 1 有改动也必须失败，收下它等于洗白崩溃")
             finally:
-                run_prompt = saved_rp
+                adapter.run = saved_rp
                 sandbox.diff = fake_diff
             gconn.close()
         finally:
-            (progressmod.PROGRESS_DIR, run_prompt, run_checks,
+            (progressmod.PROGRESS_DIR, adapter.run, run_checks,
              sandbox.create, sandbox.diff) = saved
             worker_mod.set_phase = real_set_phase
     fconn.close()
 
-    # ---- #51: cost accounting. hermes writes a real ledger; stub the subprocess,
-    # write one to the `--usage-file` path it was handed, and drive the REAL
-    # run_prompt. Both outcomes must land in events, and a missing ledger must
-    # leave the dict empty instead of inventing zeros.
+    # ---- #51: cost accounting. The host writes a real ledger; stub the
+    # subprocess, write one to the `--usage-file` path it was handed, and drive
+    # the REAL adapter.run. Both outcomes must land in events, and a missing
+    # ledger must leave the dict empty instead of inventing zeros.
     uconn = dbmod.connect(":memory:")
     real_subproc = subprocess.run
     ledger = {
@@ -1787,32 +1718,32 @@ def _selftest() -> int:
     }
     mode = {"file": True, "fail": False}
 
-    class _HermesProc:
+    class _HostProc:
         def __init__(self, rc: int):
             self.returncode = rc
             self.stdout = "判定：可处理\n"
             self.stderr = "boom" if rc else ""
 
-    def fake_hermes(cmd, **kw):
+    def fake_host(cmd, **kw):
         assert "--usage-file" in cmd, cmd
         path = Path(cmd[list(cmd).index("--usage-file") + 1])
         if mode["file"]:
             path.write_text(json.dumps(ledger, ensure_ascii=False), encoding="utf-8")
-        return _HermesProc(1 if mode["fail"] else 0)
+        return _HostProc(1 if mode["fail"] else 0)
 
     saved_progress = progressmod.PROGRESS_DIR
     with tempfile.TemporaryDirectory() as utd:
         progressmod.PROGRESS_DIR = Path(utd) / "progress"
-        subprocess.run = fake_hermes
+        subprocess.run = fake_host
         try:
             direct: dict = {}
-            assert run_prompt("hello", usage=direct) == "判定：可处理"
+            assert adapter.run("hello", usage=direct) == "判定：可处理"
             assert direct["estimated_cost_usd"] == 0.25 and direct["api_calls"] == 4, direct
 
             # No ledger written: empty dict, and the run itself is unaffected.
             mode["file"] = False
             missing: dict = {}
-            assert run_prompt("hello", usage=missing) == "判定：可处理"
+            assert adapter.run("hello", usage=missing) == "判定：可处理"
             assert missing == {}, missing
             mode["file"] = True
 
@@ -1841,7 +1772,7 @@ def _selftest() -> int:
             except RuntimeError:
                 pass
             else:
-                raise AssertionError("hermes 退出码非零的 run 应该抛 RuntimeError")
+                raise AssertionError("宿主退出码非零的 run 应该抛 RuntimeError")
             assert dbmod.finish_event(uconn, ev_fail["id"], "failed",
                                       "w-usage", ev_fail["attempts"], "boom")
             row = uconn.execute("SELECT cost_usd, api_calls, total_tokens FROM events "
@@ -1897,18 +1828,17 @@ def _selftest() -> int:
              "attempts": 1, "worker_id": "w-timer",
              "payload": json.dumps({"repo": "a/b", "number": 9})}
     said2 = f"判定：可处理\n下次跟进：{later} 复核完再跟进"
-    real_run = globals()["run_prompt"]
-    globals()["run_prompt"] = lambda prompt, **kw: said2
+    real_run = adapter.run
+    adapter.run = lambda prompt, **kw: said2
     try:
         assert handle_event(aconn, event) == said2
     finally:
-        globals()["run_prompt"] = real_run
+        adapter.run = real_run
     assert aconn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 2, \
         "handle_event 跑完没有把「下次跟进」排进 events"
     aconn.close()
 
     # The check runner must actually detect a broken worktree.
-    import tempfile
     with tempfile.TemporaryDirectory() as td:
         wt = Path(td)
         (wt / "src").mkdir()
@@ -1983,10 +1913,10 @@ def _selftest() -> int:
         assert child_env["PYTHONIOENCODING"] == "utf-8", child_env["PYTHONIOENCODING"]
 
     # #149: both agent-run children (the host agent and the self-checks) must be
-    # handed a scrubbed env -- and it must still carry the provider key, or
-    # `hermes -z` cannot call a model and every run dies at startup. The probe
-    # runs the REAL run_prompt/run_checks with a fake subprocess, so what it
-    # inspects is the env that would actually cross the process boundary; a
+    # handed a scrubbed env -- and it must still carry the provider key, or the
+    # host cannot call a model and every run dies at startup. The probe runs the
+    # REAL adapter.run/run_checks with a fake subprocess, so what it inspects is
+    # the env that would actually cross the process boundary; a
     # `{**os.environ}` regression here turns the first assertion red.
     probe_secrets = ["GITHUB_TOKEN", "GH_TOKEN", "WICK_GITHUB_TOKEN",
                      "WICK_HOOK_SECRET", "FEISHU_HOME_CHANNEL"]
@@ -2003,7 +1933,7 @@ def _selftest() -> int:
 
     subprocess.run = _probe_run
     try:
-        assert run_prompt("hello") == "ok"
+        assert adapter.run("hello") == "ok"
         with tempfile.TemporaryDirectory() as td3:
             probe_checks = run_checks(Path(td3))
     finally:
@@ -2015,13 +1945,13 @@ def _selftest() -> int:
                 os.environ[k] = v
     assert probe_checks["all_ok"], probe_checks
     assert len(agent_envs) == 1 + len(CHECKS), \
-        f"探针只接到了 {len(agent_envs)} 次子进程（应为 1 次 hermes + {len(CHECKS)} 次自检）"
+        f"探针只接到了 {len(agent_envs)} 次子进程（应为 1 次宿主 + {len(CHECKS)} 次自检）"
     for child_env in agent_envs:
         assert child_env is not None, "子进程没拿到 env，等于继承了整份 os.environ"
         leaked = sorted(k for k in child_env if k.upper() in probe_secrets)
         assert not leaked, f"子进程 env 里还有 wick 自己的凭据：{leaked}"
         assert child_env.get("DEEPSEEK_API_KEY") == "probe-value", \
-            "provider key 被一起剥掉了，hermes 会因为缺 key 起不来"
+            "provider key 被一起剥掉了，宿主会因为缺 key 起不来"
 
     # risk(): the four things a revert cannot reach ask for a human, everything
     # else is a branch + an unmerged PR and rides through. The `auto` case uses
@@ -2065,7 +1995,7 @@ def _selftest() -> int:
           "审批 detail 的 repo 回退与短 pr_title / "
           "完成通知四行以内且 approval summary 仍是完整报告 / "
           "run_checks 自己给子进程设 PYTHONIOENCODING=utf-8 / "
-          "hermes 与自检子进程都不带 wick 的凭据、但仍带 provider key")
+          "宿主与自检子进程都不带 wick 的凭据、但仍带 provider key")
     return 0
 
 
