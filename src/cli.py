@@ -4,6 +4,7 @@ The D8 page (`python src/cli.py panel`) is the pretty path; this CLI is the
 scriptable one (and the only one that works over SSH). Commands:
 
 Usage:
+    python src/cli.py init
     python src/cli.py status
     python src/cli.py digest
     python src/cli.py approvals [--all]
@@ -19,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -30,6 +32,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import config  # noqa: E402
+
+# #163: `wick init`'s file supplies defaults for the WICK_* variables that the
+# modules below read at import time, so it has to be loaded before they are.
+config.load()
+
 import db  # noqa: E402
 import discover  # noqa: E402
 import outbox  # noqa: E402
@@ -743,6 +751,74 @@ def cmd_panel(args) -> int:
     return server.serve(args.port, args.db or db.DEFAULT_DB)
 
 
+def _ask(label: str, default: str, secret: bool = False) -> str:
+    """One wizard question. Enter keeps `default`; a secret is never echoed."""
+    shown = "" if secret else (f" [{default}]" if default else "")
+    prompt = f"{label}{shown}: "
+    raw = getpass.getpass(prompt) if secret else input(prompt)
+    return raw.strip() or default
+
+
+def _guess_repo() -> str:
+    """owner/name of the current directory's origin, or "" when there is none."""
+    try:
+        return _repo_slug(Path.cwd())
+    except RuntimeError:
+        return ""
+
+
+def cmd_init(args) -> int:
+    """Ask three questions, write them once, and never ask again (#163).
+
+    Installing wick used to mean typing thirteen WICK_* variables by hand. Twelve
+    of them have a default in the module that reads them, so only repo, token and
+    delivery target have no sensible default -- those are the three asked here,
+    and they go into config.path(), which every entry point loads at import.
+
+    The flags exist so the wizard is scriptable (and so the self-check can drive
+    it without a terminal): an answer given on the command line skips its
+    question. `--token ""` means "use `gh auth token`" and is not stored.
+    """
+    current = config.read()
+    # Nothing to read from stdin under CI/a pipe: every question must be a flag.
+    if not sys.stdin.isatty() and None in (args.repo, args.token, args.target):
+        print("非交互环境：--repo / --token / --target 三个都要给（见 wick init --help）",
+              file=sys.stderr)
+        return 1
+
+    repo = args.repo if args.repo is not None else _ask(
+        "要轮询的 GitHub 仓库（owner/name）", current.get(config.REPO) or _guess_repo())
+    repo = repo.strip()
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        print(f"仓库要写成 owner/name，收到的是 {repo!r}", file=sys.stderr)
+        return 1
+
+    token = args.token if args.token is not None else _ask(
+        "GitHub token（回车＝用 gh auth token，不落盘）", "", secret=True)
+    target = args.target if args.target is not None else _ask(
+        "投递目标（feishu:oc_xxx，或直接给 chat_id）", current.get(config.TARGET) or "")
+    target = target.strip()
+    if not target:
+        print("投递目标不能为空：没有它，结果只会停在 deliveries 队列里发不出去",
+              file=sys.stderr)
+        return 1
+
+    try:
+        written = config.save({config.REPO: repo, config.TOKEN: token,
+                               config.TARGET: target})
+    except config.ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    print(f"已写入 {written}")
+    print(f"  {config.REPO}={repo}")
+    print(f"  {config.TOKEN}={'（已保存）' if token.strip() else '（不存盘，用 gh auth token）'}")
+    print(f"  {config.TARGET}={target}")
+    print("其余 12 个 WICK_* 变量走代码里的默认，要改再写进同一个文件（或 export）。")
+    print("下一步：起常驻 worker（wick-worker），或在仓库里照 README「快速开始」派第一条任务。")
+    return 0
+
+
 # ---------------------------------------------------------------- selftest
 
 def _selftest() -> int:
@@ -1298,6 +1374,58 @@ def _selftest() -> int:
                 fake.wait(timeout=10)
         cconn.close()
 
+    # #163: `wick init` writes the three answers and nothing else; the loader turns
+    # them into env defaults, and a real export must still win over the file. Both
+    # refusals matter too: a malformed repo and an empty target would otherwise be
+    # stored and only fail much later, inside a poll or a delivery.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as ctd:
+        cfg = Path(ctd) / "config.json"
+        keys = ("WICK_CONFIG", "WICK_REPO", "WICK_GITHUB_TOKEN", "WICK_SEND_TARGET")
+        saved_cfg = {k: os.environ.pop(k, None) for k in keys}
+        os.environ["WICK_CONFIG"] = str(cfg)
+        try:
+            def run_init(**kw) -> tuple[int, str]:
+                buf = io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    rc = cmd_init(argparse.Namespace(**{"repo": None, "token": None,
+                                                        "target": None, **kw}))
+                return rc, buf.getvalue()
+
+            rc, out = run_init(repo="cmyyy/probe", token="tok-1", target="feishu:oc_p")
+            assert rc == 0 and "已写入" in out, out
+            assert config.read() == {"WICK_REPO": "cmyyy/probe",
+                                     "WICK_GITHUB_TOKEN": "tok-1",
+                                     "WICK_SEND_TARGET": "feishu:oc_p"}, config.read()
+
+            # A bad repo and an empty target are refused before the file is touched;
+            # stored, they would only blow up later inside a poll or a delivery.
+            rc, out = run_init(repo="不是/owner name", token="", target="feishu:oc_p")
+            assert rc == 1 and "owner/name" in out, out
+            assert config.read()["WICK_REPO"] == "cmyyy/probe", "校验失败也写了文件"
+            rc, out = run_init(repo="cmyyy/probe", token="", target="  ")
+            assert rc == 1 and "投递目标" in out, out
+
+            # Re-running to change one answer keeps the others (the token is typed once).
+            rc, _ = run_init(repo="cmyyy/probe", token="", target="feishu:oc_p2")
+            assert rc == 0 and config.read()["WICK_GITHUB_TOKEN"] == "tok-1", config.read()
+
+            assert config.load() == {"WICK_REPO": "cmyyy/probe",
+                                     "WICK_GITHUB_TOKEN": "tok-1",
+                                     "WICK_SEND_TARGET": "feishu:oc_p2"}, "文件没进环境"
+            # config.repo() is what worker.main() falls back to when --repo is
+            # omitted, so this is the installed-user path: no flag, still polled.
+            assert config.repo() == "cmyyy/probe", config.repo()
+            os.environ["WICK_SEND_TARGET"] = "feishu:from_shell"
+            config.load()
+            assert os.environ["WICK_SEND_TARGET"] == "feishu:from_shell", \
+                "export 必须压过配置文件"
+        finally:
+            for k, v in saved_cfg.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     if original_daily is None:
         os.environ.pop("WICK_DAILY_BUDGET", None)
     else:
@@ -1307,7 +1435,8 @@ def _selftest() -> int:
           "cancel 删 pending、拒绝 running 除非 --force、--force 先标 failed 再杀进程树且不 requeue / "
           "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / "
           "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜 / "
-          "手派点名的 issue 与 poll 共用去重键（两种顺序各只一条）")
+          "手派点名的 issue 与 poll 共用去重键（两种顺序各只一条）/ "
+          "init 只写三问、拒绝坏 repo 与空目标、重跑保留旧答案、export 压过配置文件")
     return 0
 
 
@@ -1360,6 +1489,13 @@ def main() -> int:
     p.add_argument("--port", type=int, default=9119, help="监听端口（0 = 让 OS 分配）")
     p.add_argument("--db", default=None, help="数据库路径（默认 WICK_DB 或 ~/.wick/wick.db）")
     p.set_defaults(func=cmd_panel)
+
+    p = sub.add_parser("init", help="配 repo / token / 投递目标，其余环境变量走默认（#163）")
+    p.add_argument("--repo", default=None, help="要轮询的 GitHub 仓库（owner/name）")
+    p.add_argument("--token", default=None,
+                   help="GitHub token；给空串表示用 gh auth token、不落盘")
+    p.add_argument("--target", default=None, help="投递目标，如 feishu:oc_xxx")
+    p.set_defaults(func=cmd_init)
 
     args = ap.parse_args()
     return args.func(args)
