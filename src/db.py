@@ -45,7 +45,7 @@ from typing import Any
 # two).
 #
 # Ceiling: one connection and one process-wide lock, held across conn.execute()
-# itself. Another process holding the write lock (cli.py, server.py) parks every
+# itself. Another process holding the write lock (cli.py, the worker) parks every
 # thread here on sqlite's 30s busy timeout, and no in-process concurrency buys
 # throughput back. Higher concurrency needs a connection per thread, or WAL plus
 # retry-on-busy, not a smaller lock.

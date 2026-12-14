@@ -32,7 +32,6 @@
 |---|---|
 | 终端 A | 常驻 worker：`python src/worker.py --repo cmyyy/wick --github-interval 10` |
 | 终端 B | `python src/cli.py status` / `approvals` / `approve`，以及 `eval/reliability.py` |
-| 浏览器 | `python src/cli.py panel` 打开的面板 |
 
 `--github-interval 10` 只是为了让演示不用等默认的 5 分钟轮询；真实常驻用默认值。
 
@@ -262,15 +261,7 @@ python eval/reliability.py --dup
 # 判定：通过 — events=1 行（status=done，attempts=1），deliveries=1 条，实际发出=1 次
 ```
 
-### 3.4 面板和心跳
-
-```bash
-python src/cli.py panel --db "$WICK_DB" --port 9319
-# wick 面板: http://127.0.0.1:9319   库: ...
-
-curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:9319/
-# 200
-```
+### 3.4 心跳
 
 ```bash
 python src/worker.py --db "$WICK_DB" --interval 1

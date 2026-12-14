@@ -66,7 +66,7 @@ GitHub 上至少有 5 个同赛道项目（都叫 nightshift 或含这个词：`
 
 这一节只做一件事：从空环境走到「一条事件跑完、审批出现过」。命令在 Git Bash / macOS / Linux 下可直接复制，PowerShell 里把 `export X=Y` 换成 `$env:X="Y"`。每段命令后面写了预期输出——对不上，就是卡在这一步。
 
-**没有 Hermes 插件要装。** wick 只起普通进程：worker 是 `worker.py`，面板是 `server.py` + `panel.html` 的本地 HTTP 页面。D8 试过两条 Hermes 桌面插件路线，都因为 Hermes 内部的发现 / 鉴权 / 版本差异失败（见 `src/server.py:7`），所以现在的面板用 `wick panel` 开，不需要 `plugin.js` / `plugin_api.py`。
+**没有 Hermes 插件要装。** wick 只起普通进程：worker 是 `worker.py`。没有本地面板——`server.py` + `panel.html`（2181 行、零使用）已于 2026-12-14 删除，看状态用 `python src/cli.py status`。
 
 ### 0. 安装
 
@@ -230,14 +230,6 @@ python src/cli.py approve 1
 
 批准只把行改成 `approved`；真正 commit / push / 开 PR 的是 worker 的下一轮（`worker.process_approvals`，`worker.py:431`），前提是 `gh auth` 和投递目标都已配好。执行完再跑 `python src/cli.py approvals --all`，会看到 `(已执行 <时间>)`。
 
-### 7. 看面板
-
-```bash
-python src/cli.py panel
-# wick 面板: http://127.0.0.1:9119   库: C:\Users\<你>\.wick\wick.db
-# Ctrl+C 退出
-```
-
 浏览器打开这个地址：事件流、运行中任务与 phase、待批准项、投递记录、重复处理率、今日花费都在一页里。换端口用 `--port 9200`，随机端口用 `--port 0`。**`--db` 要写在 `panel` 后面**：`panel` 子命令自己定义了 `--db`，写在它前面会被子命令的默认值覆盖，静默打开默认库。
 
 > **这一节按 README 走过一遍（2026-12-07）**：Windows 11 + Git Bash + Python 3.14.9 / SQLite 3.53.1，用临时 DB（不碰 `~/.wick/wick.db`）。`python src/agent.py --checks` 是 13/13、31 秒；`status` / `enqueue` / `outbox.py --drain` / worker 心跳 / `panel` 的 HTTP 200 都和上面的预期一致。唯一被替身替换的是模型调用（`WICK_HERMES_BIN` 指向假 hermes），完整命令和输出记在 [`docs/DEMO.md`](./docs/DEMO.md) 的「排练记录」。真机上把假 hermes 换回 `hermes` 就是第一段演示。
@@ -281,8 +273,6 @@ python src/cli.py panel
                          ▼               ▼
                     起新 run 执行     飞书 / 浏览器面板
 ```
-
-**本地面板**（`python src/cli.py panel`，`src/server.py` + `src/panel.html`）展示：事件流、运行中任务与 phase、待批准动作、投递记录、重复处理率、今日花费。它不是一个 Hermes 桌面插件；D8 试过插件路线，失败了，现在是普通的本地 HTTP 页面。
 
 ---
 
@@ -375,9 +365,7 @@ wick/
 │   ├── outbox.py      投递队列（指数退避重投 / 真实发消息，无日条数上限）
 │   ├── discover.py    从 CI / issue / 依赖 / TODO 发现可做项
 │   ├── progress.py    跨 run 记忆（~/.wick/progress/）
-│   ├── cli.py         status / approvals / approve / reject / retry / schedule / enqueue / panel
-│   ├── server.py      本地面板 HTTP 服务
-│   ├── panel.html     面板页面
+│   ├── cli.py         status / approvals / approve / reject / retry / schedule / enqueue
 │   ├── sources/       事件源（github.py = since 增量轮询）
 │   └── prompts/       起 run 用的提示词
 ├── eval/
