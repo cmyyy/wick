@@ -9,19 +9,17 @@ from setuptools import setup
 
 setup(
     package_dir={"": "src"},  # 平铺布局：包名相对 src/ 解析
-    packages=["", "sources"],
+    packages=["", "sources", "adapters"],
     py_modules=[
         "actions",
         "agent",
         "cli",
         "config",
         "db",
-        "discover",
         "outbox",
         "progress",
         "sandbox",
-        "server",
         "worker",
     ],
-    package_data={"": ["panel.html", "prompts/*.md"]},
+    package_data={"": ["prompts/*.md"]},
 )
