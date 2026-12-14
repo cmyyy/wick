@@ -23,7 +23,6 @@ wick 是一个常驻进程加一个 SQLite 库。五张表（`events`、`deliver
 | `src/actions.py` | 批准之后的不可逆动作：commit / push / `gh pr create` | 不判断该不该做，调用者负责闸门 |
 | `src/outbox.py` | 把 `deliveries` 行真正发出去：原子占位、退避、终态 | 不生产内容 |
 | `src/cli.py` | 人这一侧：status / approvals / approve / reject / retry / enqueue | 不替 worker 干活 |
-| `src/discover.py` | 扫四类信号（CI / issue / dep / TODO）、排序去重、把提议写进 `approvals` | 不执行动作；免批作者的 issue 例外，直接 `enqueue` 成 `github_issue` 事件（和 poll 同一身份） |
 | `src/sources/github.py` | 轮询 GitHub issue，转成事件 | 不处理事件 |
 
 一句话：**`db.py` 定义状态，`worker.py` 推进状态，`agent.py` 产生结果，`actions.py`
@@ -163,17 +162,15 @@ worker 会同时选中同一行；`UPDATE ... WHERE id = (SELECT ... LIMIT 1) ..
 
 1. **写心跳**：`write_heartbeat(conn)`（`src/worker.py:839`，函数在
    `src/worker.py:241-248`）。只证明「进程还在转」，不证明「事件在动」。这一拍
-   只覆盖「两轮之间」：`run_once` 在 handler 结束前不返回，长跑期间的补拍由第 6
+   只覆盖「两轮之间」：`run_once` 在 handler 结束前不返回，长跑期间的补拍由第 5
    项的 `_tick` 负责（见 7.2）。
 2. **检查 phase 是否超时**：`warn_if_stalled(conn)`（`src/worker.py:846-849`）。只记日志，
    不杀任何东西（`src/worker.py:331-357`）。
 3. **轮询事件源**：到了 `github_interval` 就 `poll_github`（`src/worker.py:851-856`），
    网络失败只记日志，不终止消费。
-4. **发现扫描**：`discover.run_scan(conn, repo)`（`src/worker.py:862-868`），失败只记日志，
-   不影响消费。
-5. **执行已批准动作**：`process_approvals(conn)`（`src/worker.py:870-871`）。有动作执行过
+4. **执行已批准动作**：`process_approvals(conn)`（`src/worker.py:870-871`）。有动作执行过
    就 `continue`，让下一轮马上继续；这条路径单独于事件消费。
-6. **消费队列**：`run_once(conn, on_tick=_tick)`（`src/worker.py:872`），然后
+5. **消费队列**：`run_once(conn, on_tick=_tick)`（`src/worker.py:872`），然后
    `_deliver()` 再 drain 一次 outbox（`src/worker.py:873`）。空闲（`n == 0`）时先
    `requeue_stale`，没有可回收的才 `sleep(interval)`（`src/worker.py:874-879`）。
 
@@ -198,7 +195,7 @@ if 有在飞: requeue_stale; 等 0.5s  # src/worker.py:759-763
 ### 2.2 `MAX_HANDLERS`：三个槽位，不是线程池
 
 `MAX_HANDLERS = 3`（`src/worker.py:53`）。一个槽位的成本是「一个 worktree + 一个
-hermes 子进程 + 最多 13 项自检」，所以上限是资源闸门，不是吞吐旋钮。队列再长，
+hermes 子进程 + 全量自检」，所以上限是资源闸门，不是吞吐旋钮。队列再长，
 worker 同时跟踪（`inflight`）的 attempt 也不会超过三个（`src/worker.py:767-768`）；
 被看门狗放弃的僵尸线程不占槽位，但仍会短暂存在，见 2.4。
 
@@ -321,7 +318,7 @@ diff 逻辑算出两个答案。这份 patch 会进 progress 记录，也会成�
 | 字段 | 作用 |
 |---|---|
 | `event_id` | 这条审批属于哪次事件 |
-| `action` | 动作名；生产代码写两种：「提 PR」（`src/agent.py:68`）和发现层的「发现可做」（`src/discover.py:52`） |
+| `action` | 动作名；生产代码只写一种：「提 PR」（`src/agent.py:68`） |
 | `detail` | JSON：仓库、分支、base、worktree、文件列表、自检结果、attempt 号等 |
 | `status` | `waiting`（默认）/ `approved` / `rejected` / `expired`，CHECK 钉死（`src/db.py:126`） |
 | `created_at` / `decided_at` / `executed_at` | 何时排队、人何时决定、动作何时执行（成功或失败都写） |

@@ -20,7 +20,7 @@ GitHub 上至少有 5 个同赛道项目（都叫 nightshift 或含这个词：`
 | 跑到一半卡住看不出来 | **phase 进度心跳**：run 内分段报进度，超过阈值标 `STALLED`——区分「在忙」和「卡住」 |
 | 花费没有闸门 | **日预算闸门**：按美元或常见币种设上限，领取新任务前检查；已经开跑的任务不打断 |
 | 结果直接刷屏或散落 | **投递队列**：`deliveries` + outbox 退避重投；结果同时能在面板里查 |
-| 只消费别人派的任务 | **自己发现 + 自举**：worker 带 `--repo` 时，`src/discover.py` 扫 CI / issue / 依赖 / TODO，写「发现可做」审批；这个仓库的开发也走自己的 `events` 表。但决定改什么、审 diff、合并 PR 仍由人做 |
+| 只消费别人派的任务 | **自举**：这个仓库的开发也走自己的 `events` 表（`cli.py enqueue`）。但决定改什么、审 diff、合并 PR 仍由人做 |
 
 一句话：它们让 agent 干得更多，wick 让 agent **在你不管的时候不出错**。
 
@@ -106,7 +106,7 @@ hermes --version
 - `gh auth status` 不是 `✓ Logged in` 的话，最后一步「批准 → 提 PR」一定失败。
 - `hermes` 也必须在 PATH 上；worker 默认用 `wick-dev` profile（`src/adapters/hermes.py`），可用 `WICK_HERMES_PROFILE` 换。**没有 `wick-dev` 这个 profile 的话，先 `export WICK_HERMES_PROFILE=default`**（或你已有的 profile 名）；否则 worker 一起来就会因为 profile 不存在而失败。
 
-装完先跑一次全量自检（13 项，约 30 秒，无网络）：
+装完先跑一次全量自检（约 30 秒，无网络）：
 
 ```bash
 python src/agent.py --checks
@@ -181,7 +181,7 @@ worker 会把新 issue 的编号、标题、正文、标签写进 `events.payloa
 
 | 值 | 行为 |
 |---|---|
-| `fix`（默认） | 在一次性 worktree 里改文件、跑 13 项自检，有改动就问「提 PR」 |
+| `fix`（默认） | 在一次性 worktree 里改文件、跑全量自检，有改动就问「提 PR」 |
 | `analyze` | 只读分析，不建 worktree、不改文件、不产生审批，只投递报告 |
 
 ```bash
@@ -210,7 +210,7 @@ python src/cli.py status
 # deliveries   queued=1         ← 结果已进投递队列
 ```
 
-第一次 run 要起一个模型进程再跑 13 项自检，本机实测 85 秒；期间 `phase` 行会变，出现 `STALLED` 才说明卡住。失败会是 `events failed=1`，用 `python src/cli.py retry <id>` 重排——系统没有自动重试。
+第一次 run 要起一个模型进程再跑全量自检，本机实测 85 秒；期间 `phase` 行会变，出现 `STALLED` 才说明卡住。失败会是 `events failed=1`，用 `python src/cli.py retry <id>` 重排——系统没有自动重试。
 
 ### 6. 看审批、批准
 
@@ -341,7 +341,7 @@ SELECT
 
 完整分镜、命令、预期输出和 2026-12-07 的排练记录在 [`docs/DEMO.md`](./docs/DEMO.md)。三分钟只讲三段：
 
-1. **业务闭环**：GitHub 上开一条 issue → 面板出现事件 → 它读代码、改、跑 13 项自检 → 停下来问「要不要提 PR」→ 点批准 → 投递记录出现 PR 链接。
+1. **业务闭环**：GitHub 上开一条 issue → 面板出现事件 → 它读代码、改、跑全量自检 → 停下来问「要不要提 PR」→ 点批准 → 投递记录出现 PR 链接。
 2. **可靠性**：run 到一半 `taskkill` 掉 worker → 重启 → 同一条事件按租约重跑，`deliveries` 只有一条。面板上「重复处理率 0」。
 3. **自我进化**：这个仓库近期的 PR 是 wick 在自己的 `events` 表上派活、自己开的；但改什么、审 diff、合并 PR 仍由人决定（见上一节「边界」）。
 
@@ -363,7 +363,6 @@ wick/
 │   ├── sandbox.py     一次性 worktree 的创建与 diff
 │   ├── actions.py     审批通过后的真实动作（commit / push / 提 PR）
 │   ├── outbox.py      投递队列（指数退避重投 / 真实发消息，无日条数上限）
-│   ├── discover.py    从 CI / issue / 依赖 / TODO 发现可做项
 │   ├── progress.py    跨 run 记忆（~/.wick/progress/）
 │   ├── cli.py         status / approvals / approve / reject / retry / schedule / enqueue
 │   ├── sources/       事件源（github.py = since 增量轮询）

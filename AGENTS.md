@@ -25,7 +25,7 @@
 1. **结论必须能指认证据**：命令 + 原始输出 + 作用域。跑不出的句子不要写。
 2. **引用代码之前先确认它存在**：写「`agent.py:78` 的 `payload.get("number", "?")`」之前，当场 `grep` / `sed` 一遍。**不跑就不写。** 编造的行号和表达式比写错更坏 —— 读的人会以为已经核过。
 3. **生成物不手改**：`eval/report.md` 只能由 `python eval/reliability.py --all` 生成。
-4. **自检是唯一事实源**：`python src/agent.py --checks`（12 项，约 14 秒，无依赖无网络）。
+4. **自检是唯一事实源**：`python src/agent.py --checks`（约 14 秒，无依赖无网络）。
 
 ## 谁写代码
 

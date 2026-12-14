@@ -40,6 +40,24 @@ GH_CANDIDATES = [
 BODY_LIMIT = 4000  # issue bodies can be long; only the head is useful inside a prompt
 
 
+TRUSTED_ENV = "WICK_TRUSTED_AUTHORS"
+
+
+def trusted_authors(repo: str) -> set[str]:
+    """Authors whose issues skip approval entirely.
+
+    WICK_TRUSTED_AUTHORS (comma-separated) wins; an empty list falls back to the
+    repo owner -- the person who already owns the work.
+    """
+    raw = os.environ.get(TRUSTED_ENV, "")
+    names = {name.strip() for name in raw.split(",") if name.strip()}
+    if not names:
+        owner = repo.split("/")[0].strip()
+        if owner:
+            names.add(owner)
+    return names
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -150,14 +168,9 @@ def poll(conn, repo: str, fetch=None, token: str | None = None,
              "created": 0, "duplicate": 0}
 
     # Authors whose issues skip the approval gate get a real code task: a
-    # trusted author's "go do it" is not an .md-only errand. Same rule as
-    # discover.py:350 — without allow_code the agent claims the event, sees it
-    # may only touch .md, and returns "0 个文件 +0/-0" while the outbox still
-    # reports 完成. Imported here, not at module level: discover.py pulls in
-    # nothing from this file, but keeping it local avoids loading the scanner
-    # for callers that only need summarize().
-    from discover import trusted_authors  # noqa: E402
-
+    # trusted author's "go do it" is not an .md-only errand. Without allow_code
+    # the agent claims the event, sees it may only touch .md, and returns
+    # "0 个文件 +0/-0" while the outbox still reports 完成.
     trusted = trusted_authors(repo)
 
     for issue in raw:
