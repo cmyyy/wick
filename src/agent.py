@@ -57,7 +57,6 @@ CHECKS = [
     ["src/outbox.py"],
     ["eval/run.py", "--selftest"],
     ["eval/check-report.py", "--selftest"],
-    ["src/discover.py"],
 ]
 
 VERDICTS_FIX = ("已修复", "部分修复", "无法修复")
@@ -1020,7 +1019,6 @@ def _selftest() -> int:
 
     # The check list must actually run the new modules (else they rot unseen).
     assert ["src/progress.py"] in CHECKS, CHECKS
-    assert ["src/discover.py"] in CHECKS, CHECKS
 
     # Missing optional fields must not raise.
     minimal = render_issue_prompt({"repo": "a/b", "number": 1})

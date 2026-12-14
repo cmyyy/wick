@@ -45,7 +45,6 @@ import config  # noqa: E402
 config.load()
 
 import db  # noqa: E402
-import discover  # noqa: E402
 import outbox  # noqa: E402
 
 log = logging.getLogger("wick.worker")
@@ -91,7 +90,7 @@ HEARTBEAT_KEY = "worker:heartbeat"
 HEARTBEAT_STALE = 60
 
 # #144: a failure that only reaches the log is invisible -- nobody reads the log
-# at 7am. GitHub polling, discovery and the worker's own absence each get one
+# at 7am. GitHub polling and the worker's own absence each get one
 # visible event instead, with the same weight in the queue as real work.
 SELF_ALARM = "self_alarm"
 # Three consecutive failures, not one: a single hiccup is a hiccup, the third is
@@ -107,7 +106,6 @@ DEAD_ALARM_GAP = 3600
 # `status` can say how stale the readout is, and the recovery alarm can say what
 # the outage covered.
 POLL_OK_KEY = "poll:last_ok"
-SCAN_OK_KEY = "scan:last_ok"
 
 # #52: which phase the one running event is in. The heartbeat only proves the
 # process is alive; the phase proves it is moving. One meta key, overwritten at
@@ -422,7 +420,7 @@ def phase_timeout(phase: str) -> float:
 
 
 
-SUPPORTED_SOURCES = ("github_issue", "manual", "followup", "discovered")
+SUPPORTED_SOURCES = ("github_issue", "manual", "followup")
 
 
 def handle(conn, event) -> str:
@@ -446,10 +444,6 @@ def handle(conn, event) -> str:
         # just an event with a due time (#14), its payload title being the task.
         # Both carry the same prompt fields as an issue, so they take the same
         # path -- otherwise the whole point of queueing them is lost.
-        # discovered (#116) is a non-issue proposal (say a stale dependency) that
-        # a human approved; it carries the same fields and runs the same way. A
-        # trusted author's issue is NOT discovered: run_scan enqueues it as
-        # github_issue, the same identity poll uses (#124).
         import agent  # local import: keeps --selftest free of model deps
         if FIX_MODE == "analyze":
             return agent.handle_event(conn, event)
@@ -553,23 +547,6 @@ def process_approvals(conn) -> int:
     for row in db.approved_undone(conn):
         detail = json.loads(row["detail"] or "{}")
         detail.setdefault("action", row["action"])
-
-        if row["action"] == discover.ACTION:
-            # A proposal is work, not an irreversible action: the decision paths
-            # already queued its discovered event. This is the safety net for a
-            # decide path that flipped the row but failed to enqueue (same
-            # source_id, so it is still one event), and it keeps the row from
-            # reaching execute_approval. event_id is NULL here, which the PR
-            # fence below would otherwise read as "事件不存在".
-            event_id, _ = discover.enqueue_approved(conn, detail)
-            if event_id is None:
-                db.mark_executed(conn, row["id"], error="提议 detail 没有 key，无法转成事件")
-                log.warning("审批 %s 的 detail 没有 key，没能转成任务事件", row["id"])
-            else:
-                db.mark_executed(conn, row["id"], extra={"event_id": event_id})
-                log.info("审批 %s 已转成任务事件 %s", row["id"], event_id)
-            ran += 1
-            continue
 
         refusal = _refusal_reason(conn, row, detail)
         if refusal:
@@ -1100,7 +1077,6 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
     # #144: one counter per external source, memory only, so an outage becomes
     # one visible event instead of a log line nobody reads.
     poll_health = SourceHealth(conn, "GitHub 轮询", POLL_OK_KEY)
-    scan_health = SourceHealth(conn, "发现扫描", SCAN_OK_KEY)
 
     def _deliver() -> None:
         """One outbox drain: producing a delivery is not sending it, and a lost
@@ -1158,28 +1134,6 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
             else:
                 poll_health.record(None)
             next_poll = time.time() + github_interval
-
-        # #116: discovery rides the resident tick. run_scan isolates each signal
-        # source itself; this guard is only for DB errors, which must cost a tick
-        # rather than the worker. CI is gathered every pass, the other three are
-        # gated by run_scan's daily watermark. #144: the per-source exceptions
-        # cannot reach this frame -- isolation is run_scan's job -- so on_error
-        # is what feeds the consecutive-failure counter.
-        if repo:
-            found = 0
-            errors: list[str] = []
-
-            def _scan_error(name, exc, _errors=errors):
-                _errors.append(f"{name}: {exc}")
-
-            try:
-                found = discover.run_scan(conn, repo, on_error=_scan_error)
-            except Exception as exc:
-                log.exception("发现扫描失败，下一轮重试")
-                errors.append(str(exc) or exc.__class__.__name__)
-            scan_health.record(RuntimeError("; ".join(errors)) if errors else None)
-            if found:
-                log.info("发现 %s 条可做提议（approvals 里等待决定）", found)
 
         if process_approvals(conn):
             continue  # an approved action just produced deliveries; drain the queue too
@@ -2149,41 +2103,6 @@ def _selftest() -> int:
     assert sdetail.get("commit") == "deadbeef", sdetail
     assert "execution_error" not in sdetail, sdetail
     sx.close()
-
-    # #114: an approved "发现可做" proposal is work, not an action. Even if the
-    # decide path already queued the discovered event (simulated here), the
-    # worker must not route it to execute_approval (which only opens PRs): it
-    # records the decision as executed, keeps exactly one event, and a second
-    # pass has nothing left to do.
-    dx = db.connect(":memory:")
-    detail = {"signal": "ci-failure", "key": "ci-failure:cmyyy/wick:11",
-              "title": "checks #3 失败", "why": "CI 跑挂了", "repo": "cmyyy/wick",
-              "ref": "https://x/11"}
-    daid = db.request_approval(dx, None, discover.ACTION, detail)
-    assert daid is not None
-    db.decide_approval(dx, daid, True)
-
-    def _no_pr(*_a, **_kw):
-        raise AssertionError("发现可做 不是提 PR，不该走 execute_approval")
-
-    real_exec = actions.execute_approval
-    actions.execute_approval = _no_pr
-    try:
-        assert process_approvals(dx) == 1, "已批准的提议没被处理"
-        assert process_approvals(dx) == 0, "处理过的提议不该被再处理一次"
-    finally:
-        actions.execute_approval = real_exec
-    drow = dx.execute("SELECT detail, executed_at FROM approvals WHERE id=?",
-                      (daid,)).fetchone()
-    assert drow["executed_at"] is not None, dict(drow)
-    ddetail = json.loads(drow["detail"])
-    assert ddetail.get("event_id") is not None, ddetail
-    devents = dx.execute("SELECT source_id, payload FROM events WHERE source_type=?",
-                         (discover.DISCOVERED_SOURCE,)).fetchall()
-    assert len(devents) == 1 and devents[0]["source_id"] == detail["key"], \
-        [dict(r) for r in devents]
-    assert json.loads(devents[0]["payload"])["title"] == detail["title"], dict(devents[0])
-    dx.close()
 
     # #52: phase heartbeat. Missing and unreadable values both read as None --
     # same contract as read_heartbeat -- so `status` can say nothing instead of
