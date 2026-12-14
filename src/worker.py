@@ -687,8 +687,8 @@ def _requeue_attempt(conn, ev, note: str) -> bool:
     finish_event() only accepts done/failed, and a timeout is neither: the event
     needs another go, not a verdict. Same fence as finish_event (worker_id +
     attempts + still running), so an attempt whose claim already moved on writes
-    nothing. The error is recorded rather than cleared: the next attempt and the
-    panel both need to know why the row came back.
+    nothing. The error is recorded rather than cleared: the next attempt needs
+    to know why the row came back.
     """
     with db.LOCK:   # one shared connection: an execute/commit pair must not be split
         cur = conn.execute(

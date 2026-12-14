@@ -25,7 +25,6 @@ wick 是一个常驻进程加一个 SQLite 库。五张表（`events`、`deliver
 | `src/cli.py` | 人这一侧：status / approvals / approve / reject / retry / enqueue | 不替 worker 干活 |
 | `src/discover.py` | 扫四类信号（CI / issue / dep / TODO）、排序去重、把提议写进 `approvals` | 不执行动作；免批作者的 issue 例外，直接 `enqueue` 成 `github_issue` 事件（和 poll 同一身份） |
 | `src/sources/github.py` | 轮询 GitHub issue，转成事件 | 不处理事件 |
-| `src/server.py` + `src/panel.html` | 面板与 HTTP API：读状态，以及 approve/reject（只写 `approvals` 行，不执行动作） | 不执行不可逆动作 |
 
 一句话：**`db.py` 定义状态，`worker.py` 推进状态，`agent.py` 产生结果，`actions.py`
 执行不可逆动作，`outbox.py` 把结果送出去。**
@@ -54,8 +53,7 @@ GitHub / 手动 / 定时器
 ```
 
 `src/sandbox.py` 和 `src/worker.py` 不是第六、第七个原语：sandbox 是「一次 run 在哪个
-目录里改」，worker 是把前四个原语串起来的循环。`src/server.py` + `src/panel.html` 是
-权限原语的人机界面，不是独立状态机。
+目录里改」，worker 是把前四个原语串起来的循环。权限原语的人机界面是 `cli.py` 的 `approvals`/`approve`/`reject`，不是独立状态机。
 
 ---
 
@@ -540,8 +538,7 @@ flowchart TD
 1. **派活**（可选）：`python src/cli.py enqueue --title ...` 写一条 `manual` 事件
    （`src/cli.py:380-419`）。不派活时，事件来自 GitHub 轮询或 followup。
 2. **批准/拒绝**（不可省，且只对要开 PR 的修复）：`python src/cli.py approve <id>` /
-   `reject <id>`（`src/cli.py:318-323`），或面板的 `POST /approvals/<id>/approve|reject`
-   （`src/server.py:173-185`、`src/server.py:292-298`）。两条路都只调
+   `reject <id>`（`src/cli.py:318-323`），。这条路只调
    `db.decide_approval`，不改别的东西。`reject` 只是让行变成 `rejected`，
    `approved_undone` 不会捞它；`approve` 之后 worker 下一轮
    `process_approvals` 才执行。

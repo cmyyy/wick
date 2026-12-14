@@ -56,7 +56,6 @@ CHECKS = [
     ["src/cli.py", "selftest"],
     ["src/outbox.py"],
     ["eval/run.py", "--selftest"],
-    ["src/server.py", "--selftest"],
     ["eval/check-report.py", "--selftest"],
     ["src/discover.py"],
 ]

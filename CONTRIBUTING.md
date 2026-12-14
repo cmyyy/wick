@@ -179,7 +179,6 @@ python src/progress.py
 python src/cli.py selftest
 python src/outbox.py
 python eval/run.py --selftest
-python src/server.py --selftest
 python eval/check-report.py --selftest
 ```
 

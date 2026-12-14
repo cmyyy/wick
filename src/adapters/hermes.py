@@ -8,7 +8,7 @@ runtimes means adding one file here (see src/adapter.py), not editing the core.
 The child gets wick's environment minus wick's own credentials (#149).
 Provider keys stay -- the host needs them to call a model -- while the tokens
 for `git push` / GitHub / webhook signing do not, because those actions all run
-in the parent process (actions.py, sources/github.py, server.py). The agent
+in the parent process (actions.py, sources/github.py). The agent
 never needs them.
 """
 from __future__ import annotations

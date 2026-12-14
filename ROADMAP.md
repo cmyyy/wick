@@ -23,7 +23,7 @@
 |---|---|---|
 | D6 | #3 | outbox：投递、节流、失败重投 | ✅ 已合入 |
 | D7 | #4 | 跨 run 记忆 | ✅ 已合入（`src/progress.py`） |
-| D8 | #5 | 桌面端面板 | ✅ 已合入（实现为 `src/panel.html` + `src/server.py`，不是最初的 `desktop/plugin.js`） |
+| D8 | #5 | 桌面端面板 | ❌ 已删除（2026-12-14：`panel.html` + `server.py` 2181 行零使用；看状态走 `cli.py status`） |
 | D9 | #6 | 可靠性验收 + 三条硬指标 | ✅ 已验收（去重与崩溃恢复通过；假死回收按 `DECISIONS.md` 17 降级为已知上限；闭环成功率仍待样本，#29）；self-hosting 的触发条件已满足 |
 | D10 | #7 | 文档与三分钟 demo | 🔶 进行中：快速开始与 `docs/ARCHITECTURE.md` 已落地，差 demo 录制（#7 仍开） |
 | — | #14 | 定时器原语（第五个原语，排期外补入） | ✅ 已合入（`events.due_at` + `cli.py schedule`） |

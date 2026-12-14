@@ -1,7 +1,6 @@
 """wick CLI: the human side of approvals and retries.
 
-The D8 page (`python src/cli.py panel`) is the pretty path; this CLI is the
-scriptable one (and the only one that works over SSH). Commands:
+Commands:
 
 Usage:
     python src/cli.py init
@@ -15,7 +14,6 @@ Usage:
     python src/cli.py schedule <ISO 时间> <做什么>
     python src/cli.py enqueue --title "改什么" [--repo-dir 路径] [--number 12] [--allow-code]
     python src/cli.py pause [--off]
-    python src/cli.py panel [--port 9119]
 """
 from __future__ import annotations
 
@@ -743,12 +741,6 @@ def cmd_pause(args) -> int:
         return 0
     finally:
         conn.close()
-
-
-def cmd_panel(args) -> int:
-    """Serve the D8 page (src/server.py). Blocks until Ctrl+C."""
-    import server
-    return server.serve(args.port, args.db or db.DEFAULT_DB)
 
 
 def _ask(label: str, default: str, secret: bool = False) -> str:
@@ -1485,11 +1477,6 @@ def main() -> int:
     p = sub.add_parser("pause", help="暂停/恢复 manual 派活")
     p.add_argument("--off", action="store_true", help="恢复派活")
     p.set_defaults(func=cmd_pause)
-    p = sub.add_parser("panel", help="起本地面板（D8）")
-    p.add_argument("--port", type=int, default=9119, help="监听端口（0 = 让 OS 分配）")
-    p.add_argument("--db", default=None, help="数据库路径（默认 WICK_DB 或 ~/.wick/wick.db）")
-    p.set_defaults(func=cmd_panel)
-
     p = sub.add_parser("init", help="配 repo / token / 投递目标，其余环境变量走默认（#163）")
     p.add_argument("--repo", default=None, help="要轮询的 GitHub 仓库（owner/name）")
     p.add_argument("--token", default=None,
