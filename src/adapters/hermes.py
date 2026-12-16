@@ -28,6 +28,10 @@ BIN = os.environ.get("WICK_HERMES_BIN", "hermes")
 # separate profile means separate memory, so it cannot mistake the orchestrator's
 # assumptions for evidence (#30).
 PROFILE = os.environ.get("WICK_HERMES_PROFILE", "wick-dev")
+# The approval reviewer is a separate profile with its own memory, so it never
+# sees the implementing agent's reasoning or self-report (#184).
+REVIEWER_PROFILE = "wick-reviewer"
+REVIEW_TIMEOUT = 180
 # Exported so self-checks can point a child at a stub without spelling the
 # host's environment-variable name in the core.
 BIN_ENV = "WICK_HERMES_BIN"
@@ -113,6 +117,40 @@ def run(prompt: str, cwd: str | Path | None = None,
             usage_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def review(prompt: str, cwd: str | Path | None = None,
+           timeout: int = REVIEW_TIMEOUT) -> str:
+    """Run one prompt through the reviewer profile and return its final text.
+
+    Raises RuntimeError on a missing binary, a non-zero exit, a timeout, or an
+    empty answer, so the caller can fail closed and leave the approval waiting.
+    Same scrubbed env as `run`: the reviewer needs provider keys, not wick's
+    own GitHub/webhook/delivery credentials.
+    """
+    try:
+        p = subprocess.run(
+            [BIN, "-p", REVIEWER_PROFILE, "-z", prompt],
+            cwd=str(cwd or ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=actions._child_env(strip_agent_secrets=True),
+        )
+    except FileNotFoundError as e:
+        raise RuntimeError(f"找不到宿主 agent 可执行文件（{BIN}）") from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"reviewer 运行超时（{timeout}s）") from e
+
+    out = (p.stdout or "").strip()
+    if p.returncode != 0:
+        err = (p.stderr or "").strip().splitlines()[-3:]
+        raise RuntimeError(f"reviewer 退出码 {p.returncode}: {' | '.join(err)}")
+    if not out:
+        raise RuntimeError("reviewer 没有输出任何内容")
+    return out
 
 
 def context(files) -> str:
