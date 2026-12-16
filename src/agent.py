@@ -870,6 +870,12 @@ def _handle_issue_fix(conn, events) -> str:
                    else f"{checks['passed']}/{checks['total']}"),
         "checks_skipped": bool(checks.get("skipped")),
     }
+    # #183: the usage ledger the host already wrote carries the model session
+    # id; record it here so a future resume can find the conversation. Old or
+    # unreadable ledgers have no such key -- then the detail must stay without
+    # it rather than inventing one.
+    if usage.get("session_id"):
+        detail["session_id"] = usage["session_id"]
     if len(events) > 1:
         # The approval is the batch's one PR; name every row it settles so the
         # human can tell why several events went done at once.
@@ -1252,6 +1258,7 @@ def _selftest() -> int:
     # #109: the stub's report text is mutable so one block can drive both the
     # "agent wrote a PR 标题" and "it wrote 90 chars" cases through the handler.
     fix_report: dict[str, str] = {"text": fix_text}
+    fix_usage: dict = {}
     checks_line = f"{len(CHECKS)}/{len(CHECKS)} 通过"
 
     with tempfile.TemporaryDirectory() as td:
@@ -1286,6 +1293,8 @@ def _selftest() -> int:
         def fake_fix_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
             fix_prompts.append(prompt)
             assert live_phase["phase"] == "prompt", live_phase
+            if usage is not None:
+                usage.update(fix_usage)
             return fix_report["text"]
 
         seen_target_flags: list = []  # what handle_issue_fix passed as target_is_self (#56)
@@ -1369,6 +1378,24 @@ def _selftest() -> int:
                          "针对 cmyyy/wick#12 outbox 重复投递"):
                 assert must in second, (must, second[:600])
             assert NO_PROGRESS not in second, "第二轮还说这是第一次运行"
+
+            # #183: the ledger's session_id is copied into approvals.detail;
+            # when the ledger has no such key the key must be absent, not null.
+            assert "session_id" not in json.loads(row69["detail"]), \
+                "账本没有 session_id 时 detail 不该有这个键"
+            fix_usage["session_id"] = "sess-183-abc"
+            dbmod.enqueue(fconn, "github_issue", "cmyyy/wick#183",
+                          {"repo": "cmyyy/wick", "number": 183,
+                           "title": "审批行记下 session_id", "allow_code": True})
+            sid_event = dbmod.claim_next(fconn, "w-fix")
+            assert sid_event is not None
+            handle_issue_fix(fconn, sid_event)
+            fix_usage.clear()
+            srow = fconn.execute("SELECT detail FROM approvals WHERE event_id=?",
+                                 (sid_event["id"],)).fetchone()
+            assert srow is not None, "#183: 有改动的 run 没写审批"
+            assert json.loads(srow["detail"]).get("session_id") == "sess-183-abc", \
+                json.loads(srow["detail"]).get("session_id")
 
             # F4/B (#38): a read-only task changes nothing. It must NOT queue a
             # "提 PR" approval that is guaranteed to fail at commit_and_push --
