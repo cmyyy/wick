@@ -109,7 +109,7 @@ def _fmt_row(r) -> str:
     err = detail.get("execution_error")
     line = f"  #{r['id']:<3} [{r['status']:<8}] {r['action']:<6} {target}#{number} {title}"
     if r["executed_at"]:
-        line += f"  (已执行 {r['executed_at']}"
+        line += f"  ({'已处理' if r['status'] == 'rejected' else '已执行'} {r['executed_at']}"
         line += f", 失败: {err})" if err else ")"
     return line
 
@@ -373,7 +373,7 @@ def _decide(args, approved: bool) -> int:
         if row["status"] != "waiting":
             print(f"审批 #{args.id} 已经是 {row['status']}，不再改动", file=sys.stderr)
             return 1
-        db.decide_approval(conn, args.id, approved)
+        db.decide_approval(conn, args.id, approved, note=getattr(args, "note", None))
         verb = "已批准" if approved else "已拒绝"
         print(f"{verb} #{args.id}：{row['action']}")
         if approved:
@@ -1406,6 +1406,7 @@ def main() -> int:
     for name, fn, desc in (("approve", cmd_approve, "批准"), ("reject", cmd_reject, "拒绝")):
         p = sub.add_parser(name, help=desc)
         p.add_argument("id", type=int)
+        p.add_argument("--note", default=None, help="给原会话的说明（驳回时带回）")
         p.set_defaults(func=fn)
 
     p = sub.add_parser("retry", help="把 done/failed 事件重新排回 pending（保留 attempts）")

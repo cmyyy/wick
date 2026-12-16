@@ -870,6 +870,12 @@ def _handle_issue_fix(conn, events) -> str:
                    else f"{checks['passed']}/{checks['total']}"),
         "checks_skipped": bool(checks.get("skipped")),
     }
+    # #183/#185: the host's usage ledger carries the session this run used.
+    # Keep it with the approval so a human answer can be resumed into it; an
+    # old ledger without the key simply leaves the approval as it was.
+    session_id = usage.get("session_id")
+    if isinstance(session_id, str) and session_id.strip():
+        detail["session_id"] = session_id.strip()
     if len(events) > 1:
         # The approval is the batch's one PR; name every row it settles so the
         # human can tell why several events went done at once.
@@ -1252,6 +1258,8 @@ def _selftest() -> int:
     # #109: the stub's report text is mutable so one block can drive both the
     # "agent wrote a PR 标题" and "it wrote 90 chars" cases through the handler.
     fix_report: dict[str, str] = {"text": fix_text}
+    # #183: the approval must carry the session id the usage ledger reported.
+    fix_session: dict[str, str | None] = {"id": "local-fix-session-12"}
     checks_line = f"{len(CHECKS)}/{len(CHECKS)} 通过"
 
     with tempfile.TemporaryDirectory() as td:
@@ -1286,6 +1294,9 @@ def _selftest() -> int:
         def fake_fix_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
             fix_prompts.append(prompt)
             assert live_phase["phase"] == "prompt", live_phase
+            if usage is not None and fix_session["id"]:
+                usage.update({"session_id": fix_session["id"],
+                              "estimated_cost_usd": 0.01})
             return fix_report["text"]
 
         seen_target_flags: list = []  # what handle_issue_fix passed as target_is_self (#56)
@@ -1340,6 +1351,9 @@ def _selftest() -> int:
             assert row69["status"] == "approved", \
                 f"auto 级的审批该自动放行，实际 {row69['status']}"
             assert json.loads(row69["detail"])["risk"] == "auto", row69["detail"][:300]
+            assert json.loads(row69["detail"])["session_id"] == "local-fix-session-12", \
+                "usage 账本里的 session_id 没写进审批 detail"
+            fix_session["id"] = None   # later runs: ledger without session_id
             summary69 = json.loads(row69["detail"])["summary"]
             for must in ("判定：部分修复", "根因：outbox.drain", "遗留问题：eval 用例还没补"):
                 assert must in summary69, \
@@ -1434,6 +1448,8 @@ def _selftest() -> int:
             assert "未跑" in detail56["checks"], detail56["checks"]
             assert "0/0" not in detail56["checks"], detail56["checks"]
             assert detail56["checks_skipped"] is True, detail56["checks_skipped"]
+            assert "session_id" not in detail56, \
+                "usage 账本没有 session_id 时审批 detail 不该出现这个键"
             sandbox.diff = zero_diff
 
             # F6 (#38) / #55: the gate is "only .md", not "only outside src/".
@@ -1736,6 +1752,34 @@ def _selftest() -> int:
             direct: dict = {}
             assert adapter.run("hello", usage=direct) == "判定：可处理"
             assert direct["estimated_cost_usd"] == 0.25 and direct["api_calls"] == 4, direct
+
+            # #185: resume goes through the same adapter contract with
+            # --resume <session_id> before -z, the same cwd, and its own ledger.
+            seen_resume: dict = {}
+
+            def fake_resume_host(cmd, **kw):
+                seen_resume["cmd"] = list(cmd)
+                seen_resume["cwd"] = kw.get("cwd")
+                path = Path(cmd[list(cmd).index("--usage-file") + 1])
+                path.write_text(json.dumps(
+                    {"session_id": "local-xyz", "estimated_cost_usd": 0.03,
+                     "api_calls": 1, "total_tokens": 20}, ensure_ascii=False),
+                    encoding="utf-8")
+                return _HostProc(0)
+
+            subprocess.run = fake_resume_host
+            try:
+                rusage: dict = {}
+                assert adapter.resume("审批 #12 已批准", "local-xyz",
+                                      cwd="/tmp/wt-x", usage=rusage) == "判定：可处理"
+            finally:
+                subprocess.run = fake_host
+            rcmd = seen_resume["cmd"]
+            assert rcmd[rcmd.index("--resume") + 1] == "local-xyz", rcmd
+            assert rcmd[rcmd.index("-z") + 1] == "审批 #12 已批准", rcmd
+            assert rcmd.index("--resume") < rcmd.index("-z"), rcmd
+            assert seen_resume["cwd"] == "/tmp/wt-x", seen_resume
+            assert rusage["session_id"] == "local-xyz" and rusage["estimated_cost_usd"] == 0.03, rusage
 
             # No ledger written: empty dict, and the run itself is unaffected.
             mode["file"] = False
