@@ -533,13 +533,123 @@ def _refusal_reason(conn, row, detail: dict) -> str | None:
     return None
 
 
-def process_approvals(conn) -> int:
+def _resume_prompt(row, detail: dict, approved: bool, result: dict | None) -> str:
+    """The human answer handed back to the original session (#185)."""
+    note = str(detail.get("decision_note") or detail.get("note") or "").strip()
+    action = detail.get("action") or row["action"] or "提 PR"
+    if approved:
+        msg = f"审批 #{row['id']} 已批准：{action} 已执行"
+        if result:
+            parts = []
+            if result.get("url"):
+                parts.append(str(result["url"]))
+            if result.get("commit"):
+                parts.append(f"commit {result['commit']}")
+            if parts:
+                msg += "（" + "，".join(parts) + "）"
+        if note:
+            msg += f"\n人给的说明：{note}"
+        msg += "\n请接着这个结果收尾。"
+    else:
+        msg = f"审批 #{row['id']} 被驳回"
+        msg += f"（说明：{note}）" if note else "（人没有给说明）"
+    return msg
+
+
+def _resume_job(row, detail: dict, approved: bool,
+                result: dict | None = None) -> dict | None:
+    """One resume task; None when the approval predates session_id (#183)."""
+    sid = detail.get("session_id")
+    if not isinstance(sid, str) or not sid.strip():
+        return None
+    worktree = detail.get("worktree") or None
+    return {
+        "approval_id": row["id"],
+        "event_id": row["event_id"],
+        "approved": approved,
+        "session_id": sid.strip(),
+        "prompt": _resume_prompt(row, detail, approved, result),
+        "cwd": worktree,
+    }
+
+
+def _record_resume_usage(conn, job: dict, usage: dict) -> None:
+    """Add the resumed run's spend to the same event's cost columns (#51/#185)."""
+    if not usage:
+        return
+    try:
+        import agent
+        db.add_usage(conn, job["event_id"], **agent._usage_columns(usage))
+    except Exception as exc:  # noqa: BLE001 - accounting must not fail the resume
+        log.warning("审批 %s 的 resume 用量没记上：%s", job["approval_id"], exc)
+
+
+def _execute_resume(conn, job: dict) -> bool:
+    """Run one resumed session and feed its output back through the normal path.
+
+    Failures become one warning plus one delivery and are never retried; the
+    already-executed approval action (or a rejection) is untouched.
+    """
+    import adapter
+    import agent
+
+    log.info("审批 %s resume 会话 %s（cwd=%s）：%s", job["approval_id"],
+             job["session_id"], job.get("cwd"), job["prompt"].replace("\n", " "))
+    usage: dict = {}
+    try:
+        text = adapter.resume(job["prompt"], job["session_id"], cwd=job.get("cwd"),
+                              timeout=agent.FIX_TIMEOUT, usage=usage)
+    except Exception as exc:
+        _record_resume_usage(conn, job, usage)
+        log.warning("审批 %s 的会话恢复失败（session=%s）：%s",
+                    job["approval_id"], job["session_id"], exc)
+        if job.get("approved"):
+            body = (f"审批 #{job['approval_id']} 的会话恢复失败：{exc}\n"
+                    f"审批动作已执行成功，不受影响。")
+        else:
+            body = f"审批 #{job['approval_id']} 驳回后的会话恢复失败：{exc}"
+        try:
+            db.add_delivery(conn, job["event_id"], body)
+        except Exception as db_exc:  # noqa: BLE001
+            log.warning("审批 %s 的恢复失败投递没写进去：%s", job["approval_id"], db_exc)
+        return False
+
+    _record_resume_usage(conn, job, usage)
+    log.info("审批 %s 会话恢复成功（session=%s）", job["approval_id"], job["session_id"])
+    try:
+        agent._queue_followup(conn, text)
+        ev = conn.execute("SELECT * FROM events WHERE id=?", (job["event_id"],)).fetchone()
+        kind = _result_kind(conn, ev) if ev is not None else "needs_you"
+        db.add_delivery(conn, job["event_id"], text, kind=kind)
+    except Exception as exc:  # noqa: BLE001 - the resume itself already succeeded
+        log.warning("审批 %s 的恢复输出后处理失败：%s", job["approval_id"], exc)
+        try:
+            db.add_delivery(conn, job["event_id"],
+                            f"审批 #{job['approval_id']} 的会话已恢复，但输出处理失败：{exc}")
+        except Exception:  # noqa: BLE001
+            pass
+    return True
+
+
+def _dispatch_resume(conn, job: dict, on_resume) -> None:
+    if on_resume is None:
+        _execute_resume(conn, job)   # direct callers / selftests: deterministic
+    else:
+        on_resume(job)               # worker loop: queued into its concurrency slots
+
+
+def process_approvals(conn, *, on_resume=None) -> int:
     """Carry out approvals the user has granted. Returns how many ran.
 
     This is the only path that performs irreversible work, and it only ever
     looks at rows a human marked approved. It also refuses approvals that no
     longer describe reality: an attempt that queued an approval and then lost
     its lease must not open a PR from a worktree the next attempt has taken over.
+
+    Human decisions also send the answer back to the original session (#185):
+    after a successful action (or for a rejection) a row with `session_id` is
+    resumed through the worker's concurrency slots; a failed action and an old
+    approval without `session_id` skip resume.
     """
     import actions
 
@@ -576,7 +686,35 @@ def process_approvals(conn) -> int:
                         f"commit {result['commit']}（审批 #{row['id']} 已执行）",
                         kind="progress")
         log.info("审批 %s 已执行: %s", row["id"], result["url"])
+        job = _resume_job(row, detail, True, result)
+        if job is not None:
+            _dispatch_resume(conn, job, on_resume)
         ran += 1
+
+    for row in db.rejected_undone(conn):
+        detail = json.loads(row["detail"] or "{}")
+        detail.setdefault("action", row["action"])
+        ev = conn.execute("SELECT status, attempts FROM events WHERE id=?",
+                          (row["event_id"],)).fetchone()
+        if ev is None:
+            db.mark_executed(conn, row["id"])
+            continue
+        if ev["status"] not in ("done", "failed"):
+            # Same rule as an approved action: wait until the original attempt
+            # has settled, otherwise the resumed session races the running one.
+            continue
+        want = detail.get("attempts")
+        if want is not None and ev["attempts"] != want:
+            db.mark_executed(conn, row["id"])
+            log.warning("审批 %s 属于 attempt %s，事件已是 %s，跳过驳回后的 resume",
+                        row["id"], want, ev["attempts"])
+            continue
+        # Mark first: a failed resume must not be retried, and the row must not
+        # be dispatched twice while the thread is still in flight.
+        db.mark_executed(conn, row["id"])
+        job = _resume_job(row, detail, False)
+        if job is not None:
+            _dispatch_resume(conn, job, on_resume)
     return ran
 
 
@@ -703,7 +841,7 @@ def _settle_timeout(conn, ev, note: str) -> None:
         log.warning("事件 %s 已被回收并转交，丢弃本次超时结果", ev["id"])
 
 
-def _start_handler(conn, events, inflight: dict[int, dict]) -> None:
+def _start_handler(conn, events, inflight: dict[object, dict]) -> None:
     """Run one attempt (one event or one same-task batch) on its own thread.
 
     The thread calls handle_batch() and nothing else: it stores its outcome in
@@ -741,6 +879,33 @@ def _start_handler(conn, events, inflight: dict[int, dict]) -> None:
     threading.Thread(target=run, daemon=True, name=f"handler-{primary['id']}").start()
 
 
+def _start_resume_handler(conn, job: dict, inflight: dict[object, dict]) -> None:
+    """Run one approval resume on its own thread, counting against MAX_HANDLERS.
+
+    Same thread path as an event handler, but it owns no claim and never
+    touches the events state machine: the event is already done (#185). The
+    job is only removed from the pending list when this starts, so a full set
+    of slots leaves it waiting for the next free one.
+    """
+    entry = {
+        "kind": "resume", "job": job, "events": [],
+        "done": threading.Event(), "error": None,
+        "deadline": time.monotonic() + _handler_budget(),
+    }
+
+    def run():
+        try:
+            _execute_resume(conn, job)
+        except BaseException as exc:  # noqa: BLE001 - one bad resume must not take the worker down
+            log.exception("审批 %s 的 resume 线程失败", job["approval_id"])
+            entry["error"] = exc
+        finally:
+            entry["done"].set()
+
+    inflight[("resume", job["approval_id"])] = entry
+    threading.Thread(target=run, daemon=True, name=f"resume-{job['approval_id']}").start()
+
+
 def _result_kind(conn, ev) -> str:
     """needs_you vs progress for one settled event (#147).
 
@@ -759,7 +924,7 @@ def _result_kind(conn, ev) -> str:
     return "needs_you" if waiting is not None else "progress"
 
 
-def _collect(conn, inflight: dict[int, dict]) -> int:
+def _collect(conn, inflight: dict[object, dict]) -> int:
     """Settle every finished handler. Returns how many ended `done`.
 
     Counting keeps run_once's old contract: a failure is not "processed", and
@@ -770,6 +935,18 @@ def _collect(conn, inflight: dict[int, dict]) -> int:
         if not entry["done"].is_set():
             continue
         del inflight[eid]      # free the slot before any write: this tick may claim again
+        if entry.get("kind") == "resume":
+            job = entry["job"]
+            if entry.get("error") is not None:
+                log.warning("审批 %s 的 resume 线程异常结束：%s",
+                            job["approval_id"], entry["error"])
+                try:
+                    db.add_delivery(conn, job["event_id"],
+                                    f"审批 #{job['approval_id']} 的会话恢复失败："
+                                    f"{entry['error']}")
+                except Exception:  # noqa: BLE001
+                    pass
+            continue
         entry["stop"].set()    # the lease thread exits at its next wait
         entry["beat"].join()
         events, error = entry["events"], entry["error"]
@@ -800,7 +977,7 @@ def _collect(conn, inflight: dict[int, dict]) -> int:
     return processed
 
 
-def _watchdog(conn, inflight: dict[int, dict]) -> None:
+def _watchdog(conn, inflight: dict[object, dict]) -> None:
     """Give up on an attempt that outlived every legitimate run.
 
     This is not the kill the ticket pictured, and the difference is deliberate:
@@ -827,6 +1004,18 @@ def _watchdog(conn, inflight: dict[int, dict]) -> None:
     for eid, entry in list(inflight.items()):
         if entry["done"].is_set() or now < entry["deadline"]:
             continue
+        if entry.get("kind") == "resume":
+            job = entry["job"]
+            log.error("审批 %s 的 resume 超过 %gs 预算，放弃等待",
+                      job["approval_id"], _handler_budget())
+            try:
+                db.add_delivery(conn, job["event_id"],
+                                f"审批 #{job['approval_id']} 的会话恢复超时"
+                                f"（超过 {_handler_budget():g}s 预算）")
+            except Exception:  # noqa: BLE001
+                pass
+            del inflight[eid]
+            continue
         note = f"单次运行超过 {_handler_budget():g}s 预算，worker 放弃等待"
         log.error("事件 %s %s（子进程仍会按 agent 自己的超时结束）", eid, note)
         for ev in entry["events"]:
@@ -835,7 +1024,7 @@ def _watchdog(conn, inflight: dict[int, dict]) -> None:
         del inflight[eid]      # abandon the wait; the thread stays a daemon
 
 
-def _wait_any(inflight: dict[int, dict], timeout: float) -> None:
+def _wait_any(inflight: dict[object, dict], timeout: float) -> None:
     """Block until any in-flight handler finishes, or `timeout` passes.
 
     Waiting on the handlers rather than sleeping is what keeps a fast attempt
@@ -851,7 +1040,7 @@ def _wait_any(inflight: dict[int, dict], timeout: float) -> None:
             return  # something finished: collect it now instead of idling
 
 
-def run_once(conn, on_tick=None) -> int:
+def run_once(conn, on_tick=None, resumes: list | None = None) -> int:
     """Drain the queue, returning how many events were processed.
 
     Handlers run on their own threads (#26), so one hung subprocess costs a slot
@@ -888,8 +1077,11 @@ def run_once(conn, on_tick=None) -> int:
     collected; only new claims stop.
     """
     processed = 0
-    inflight: dict[int, dict] = {}
+    inflight: dict[object, dict] = {}
     while True:
+        if resumes:
+            while resumes and len(inflight) < MAX_HANDLERS:
+                _start_resume_handler(conn, resumes.pop(0), inflight)
         settled = _collect(conn, inflight)
         processed += settled
         _watchdog(conn, inflight)
@@ -1107,6 +1299,7 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
         _deliver()
 
     next_poll = 0.0
+    pending_resumes: list[dict] = []
     while not stopping["flag"]:
         # #49: one beat per resident pass, before the work, so a busy worker is
         # still visibly alive. A failed beat is logged and costs freshness only:
@@ -1135,10 +1328,11 @@ def serve(conn, interval: int = POLL_INTERVAL, repo: str | None = None,
                 poll_health.record(None)
             next_poll = time.time() + github_interval
 
-        if process_approvals(conn):
-            continue  # an approved action just produced deliveries; drain the queue too
-        n = run_once(conn, on_tick=_tick)
+        ran_actions = process_approvals(conn, on_resume=pending_resumes.append)
+        n = run_once(conn, on_tick=_tick, resumes=pending_resumes)
         _deliver()
+        if ran_actions:
+            continue  # an approved action just produced deliveries; loop straight back
         if n == 0:
             # Idle is when a dead worker's claim becomes visible: reclaim it and
             # loop again instead of sleeping on it. Recovery needs no restart.
@@ -2104,6 +2298,207 @@ def _selftest() -> int:
     assert "execution_error" not in sdetail, sdetail
     sx.close()
 
+    # ---- #185: a human decision resumes the original session ----
+    import adapter as adapter_mod
+    real_resume = adapter_mod.resume
+    real_exec_185 = actions.execute_approval
+    resume_calls: list[dict] = []
+    resume_mode = {"fail": False, "text": "已接着收尾"}
+
+    def fake_resume(prompt, session_id, cwd=None, **kw):
+        resume_calls.append({"prompt": prompt, "session_id": session_id, "cwd": cwd})
+        usage = kw.get("usage")
+        if usage is not None:
+            usage.update({
+                "estimated_cost_usd": 0.20, "cost_status": "estimated",
+                "api_calls": 2, "total_tokens": 300,
+                "total_including_auxiliary": {
+                    "estimated_cost_usd": 0.20, "api_calls": 2, "total_tokens": 300},
+            })
+        if resume_mode["fail"]:
+            raise RuntimeError("session gone")
+        return resume_mode["text"]
+
+    def _done_event_with_approval(conn, source_id, *, sid, approved,
+                                  note=None, worktree="/tmp/wt-185", cost=None):
+        eid, _ = db.enqueue(conn, "manual", source_id, {"title": source_id})
+        ev = db.claim_next(conn, "w-185")
+        assert ev is not None and ev["id"] == eid
+        if cost is not None:
+            assert db.record_usage(conn, eid, "w-185", ev["attempts"], **cost)
+        detail = {"repo": "a/b", "attempts": ev["attempts"], "worktree": worktree}
+        if sid is not None:
+            detail["session_id"] = sid
+        aid = db.request_approval(conn, eid, "提 PR", detail,
+                                  worker_id="w-185", attempts=ev["attempts"])
+        assert aid is not None
+        db.decide_approval(conn, aid, approved, note=note)
+        assert db.finish_event(conn, eid, "done", "w-185", ev["attempts"])
+        return eid, aid, ev
+
+    adapter_mod.resume = fake_resume
+    try:
+        # Approved: action runs, then resume gets the answer + PR link + cwd,
+        # its spend is added to the same event, and output follows the normal
+        # followup path; no second approval appears.
+        rc1 = db.connect(":memory:")
+        eid1, aid1, ev1 = _done_event_with_approval(
+            rc1, "resume-approve", sid="local-sess-approve", approved=True,
+            note="同意，开 PR", worktree="/tmp/wt-185-approve",
+            cost={"cost_usd": 0.10, "api_calls": 1, "total_tokens": 100})
+        resume_calls.clear()
+        resume_mode.update({"fail": False, "text":
+                            "已收尾\n下次跟进：2099-01-02T03:04:05+00:00 复查结果"})
+        actions.execute_approval = lambda _d, _w: {
+            "url": "https://example.invalid/pr/185", "commit": "cafe123"}
+        assert process_approvals(rc1) == 1, "已批准的审批没被执行"
+        assert len(resume_calls) == 1, f"批准后应恰好 resume 一次：{resume_calls}"
+        c1 = resume_calls[0]
+        assert c1["session_id"] == "local-sess-approve", c1
+        assert c1["cwd"] == "/tmp/wt-185-approve", c1
+        assert "https://example.invalid/pr/185" in c1["prompt"] and "cafe123" in c1["prompt"], c1
+        assert "同意，开 PR" in c1["prompt"], c1
+        row1 = rc1.execute(
+            "SELECT cost_usd, api_calls, total_tokens, status FROM events WHERE id=?",
+            (eid1,)).fetchone()
+        assert abs(row1["cost_usd"] - 0.30) < 1e-9, dict(row1)
+        assert (row1["api_calls"], row1["total_tokens"], row1["status"]) == (3, 400, "done"), dict(row1)
+        fu = rc1.execute("SELECT payload FROM events WHERE source_type='followup'").fetchall()
+        assert len(fu) == 1 and "复查结果" in fu[0]["payload"], [dict(r) for r in fu]
+        assert "已收尾" in (db.get_meta(rc1, db.DIGEST_PENDING) or ""), "resume 输出没走正常投递"
+        assert rc1.execute("SELECT COUNT(*) c FROM approvals").fetchone()["c"] == 1, \
+            "resume 不该产生二次审批"
+        assert process_approvals(rc1) == 0 and len(resume_calls) == 1, "resume 不能被重复触发"
+        rc1.close()
+
+        # Rejected: action is NOT run, but the same session gets the rejection
+        # and the human's note; handling is once-and-only-once.
+        rc2 = db.connect(":memory:")
+        eid2, aid2, _ev2 = _done_event_with_approval(
+            rc2, "resume-reject", sid="local-sess-reject", approved=False,
+            note="先别动，换个做法")
+        resume_calls.clear()
+        resume_mode.update({"fail": False, "text": "收到，换个做法"})
+        actions.execute_approval = lambda _d, _w: (_ for _ in ()).throw(
+            AssertionError("驳回不该执行动作"))
+        assert process_approvals(rc2) == 0
+        assert len(resume_calls) == 1, f"驳回后应恰好 resume 一次：{resume_calls}"
+        assert resume_calls[0]["session_id"] == "local-sess-reject", resume_calls[0]
+        assert "驳回" in resume_calls[0]["prompt"] and "先别动，换个做法" in resume_calls[0]["prompt"], \
+            resume_calls[0]
+        assert rc2.execute("SELECT executed_at FROM approvals WHERE id=?",
+                           (aid2,)).fetchone()["executed_at"], "驳回处理过就该标记"
+        assert process_approvals(rc2) == 0 and len(resume_calls) == 1, "驳回的 resume 不该重复"
+        rc2.close()
+
+        # Old approvals without session_id: skip resume quietly, keep the action
+        # and still mark the rejection as handled.
+        rc3 = db.connect(":memory:")
+        eid3a, aid3a, _ = _done_event_with_approval(
+            rc3, "no-session-approve", sid=None, approved=True)
+        eid3r, aid3r, _ = _done_event_with_approval(
+            rc3, "no-session-reject", sid=None, approved=False, note="不需要了")
+        resume_calls.clear()
+        actions.execute_approval = lambda _d, _w: {
+            "url": "https://example.invalid/pr/3", "commit": "abc"}
+        assert process_approvals(rc3) == 1
+        assert resume_calls == [], f"没有 session_id 时不该 resume：{resume_calls}"
+        detail3 = json.loads(rc3.execute(
+            "SELECT detail FROM approvals WHERE id=?", (aid3a,)).fetchone()["detail"])
+        assert detail3["url"] == "https://example.invalid/pr/3", detail3
+        assert rc3.execute("SELECT executed_at FROM approvals WHERE id=?",
+                           (aid3r,)).fetchone()["executed_at"]
+        rc3.close()
+
+        # Resume failure: warning + one delivery, action stays executed, no retry.
+        rc4 = db.connect(":memory:")
+        eid4, aid4, _ev4 = _done_event_with_approval(
+            rc4, "resume-fail", sid="local-sess-fail", approved=True)
+        resume_calls.clear()
+        resume_mode["fail"] = True
+        actions.execute_approval = lambda _d, _w: {
+            "url": "https://example.invalid/pr/fail", "commit": "bad"}
+        caught.clear()
+        grab185 = _Grab()
+        log.addHandler(grab185)
+        try:
+            assert process_approvals(rc4) == 1
+        finally:
+            log.removeHandler(grab185)
+        assert len(resume_calls) == 1, resume_calls
+        assert any("会话恢复失败" in r.getMessage() for r in caught), \
+            [r.getMessage() for r in caught]
+        detail4 = json.loads(rc4.execute(
+            "SELECT detail FROM approvals WHERE id=?", (aid4,)).fetchone()["detail"])
+        assert detail4["url"] == "https://example.invalid/pr/fail" and detail4["commit"] == "bad", detail4
+        fail_rows = rc4.execute(
+            "SELECT body FROM deliveries WHERE body LIKE '%会话恢复失败%'").fetchall()
+        assert len(fail_rows) == 1 and "session gone" in fail_rows[0]["body"] \
+            and "不受影响" in fail_rows[0]["body"], [dict(r) for r in fail_rows]
+        resume_mode["fail"] = False
+        assert process_approvals(rc4) == 0 and len(resume_calls) == 1, "resume 失败不该重试"
+        assert rc4.execute(
+            "SELECT COUNT(*) c FROM deliveries WHERE body LIKE '%会话恢复失败%'"
+        ).fetchone()["c"] == 1, "失败说明应只有一条"
+        rc4.close()
+
+        # Resume is a model run on a worker slot: while it blocks, another
+        # event is still claimed and finished; run_once waits for it to settle.
+        rc5 = db.connect(":memory:")
+        eid5, aid5, _ev5 = _done_event_with_approval(
+            rc5, "resume-slow", sid="local-sess-slow", approved=True)
+        actions.execute_approval = lambda _d, _w: {
+            "url": "https://example.invalid/pr/slow", "commit": "slow"}
+        pending5: list = []
+        resume_calls.clear()
+        assert process_approvals(rc5, on_resume=pending5.append) == 1
+        assert len(pending5) == 1 and resume_calls == [], \
+            "on_resume 应把 resume 排进槽位而不是同步执行"
+        started5, release5 = threading.Event(), threading.Event()
+
+        def slow_resume(prompt, session_id, cwd=None, **kw):
+            resume_calls.append({"prompt": prompt, "session_id": session_id, "cwd": cwd})
+            started5.set()
+            assert release5.wait(10), "测试自己等超时了"
+            return "resume done"
+
+        adapter_mod.resume = slow_resume
+        db.enqueue(rc5, "manual", "during-resume", {"title": "resume 期间另一条"})
+        saved_handle185 = handle
+        handle = lambda conn, ev: f"[test] 处理了 {ev['source_id']}"
+        results5: dict = {}
+
+        def _drive185():
+            results5["n"] = run_once(rc5, resumes=pending5)
+
+        t5 = threading.Thread(target=_drive185, daemon=True)
+        t5.start()
+        row5 = None
+        try:
+            assert started5.wait(5), "resume 没开始"
+            deadline5 = time.monotonic() + 5
+            while time.monotonic() < deadline5:
+                row5 = rc5.execute(
+                    "SELECT status FROM events WHERE source_id='during-resume'").fetchone()
+                if row5 and row5["status"] == "done":
+                    break
+                time.sleep(0.02)
+            assert row5 is not None and row5["status"] == "done", \
+                "resume 期间 worker 没领取别的事件（堵队列了）"
+        finally:
+            release5.set()
+            t5.join(10)
+            handle = saved_handle185
+        assert not t5.is_alive(), "resume 完成后 run_once 没退出"
+        assert results5.get("n") == 1, results5
+        assert len(resume_calls) == 1 and resume_calls[0]["session_id"] == "local-sess-slow", resume_calls
+        assert rc5.execute("SELECT status FROM events WHERE id=?",
+                           (eid5,)).fetchone()["status"] == "done"
+        rc5.close()
+    finally:
+        adapter_mod.resume = real_resume
+        actions.execute_approval = real_exec_185
+
     # #52: phase heartbeat. Missing and unreadable values both read as None --
     # same contract as read_heartbeat -- so `status` can say nothing instead of
     # crashing or showing half a dict. Thresholds must differ per phase: one
@@ -2368,13 +2763,14 @@ def main() -> int:
                 log.warning("回收了 %s 条心跳超时的事件", n)
             if repo:
                 poll_github(conn, repo)  # --once also refreshes the source
-            ran = process_approvals(conn)
+            pending_resumes: list[dict] = []
+            ran = process_approvals(conn, on_resume=pending_resumes.append)
             if ran:
                 print(f"执行了 {ran} 个已批准的动作")
             # --once goes through run_once, which is the one place that reads the
             # pause switch (#38 S2); running a one-shot while paused must not pick
             # up the work the escape hatch was meant to park (#30).
-            n = run_once(conn)
+            n = run_once(conn, resumes=pending_resumes)
             print(f"处理了 {n} 条事件")
             print(f"投递: {outbox.drain(conn)}")
             return 0

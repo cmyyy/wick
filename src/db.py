@@ -536,6 +536,30 @@ def record_usage(conn: sqlite3.Connection, event_id: int, worker_id: str,
     return cur.rowcount == 1
 
 
+@locked
+def add_usage(conn: sqlite3.Connection, event_id: int, *,
+              cost_usd: float | None = None,
+              api_calls: int | None = None,
+              total_tokens: int | None = None) -> bool:
+    """Add another run's spend onto an already-finished event (#185).
+
+    A resumed session runs after the event is done, so the claim fence in
+    record_usage would refuse it. Its cost still belongs to the same event:
+    sum whatever the ledger knows, leaving fields the new run did not price
+    untouched. No status or timestamp changes -- only the cost columns.
+    """
+    cur = conn.execute(
+        "UPDATE events SET "
+        "cost_usd = CASE WHEN ? IS NULL THEN cost_usd ELSE COALESCE(cost_usd, 0) + ? END, "
+        "api_calls = CASE WHEN ? IS NULL THEN api_calls ELSE COALESCE(api_calls, 0) + ? END, "
+        "total_tokens = CASE WHEN ? IS NULL THEN total_tokens ELSE COALESCE(total_tokens, 0) + ? END "
+        "WHERE id=?",
+        (cost_usd, cost_usd, api_calls, api_calls, total_tokens, total_tokens, event_id),
+    )
+    conn.commit()
+    return cur.rowcount == 1
+
+
 def day_cutoff() -> str:
     """Start of the local calendar day, as a UTC stamp comparable to updated_at.
 
@@ -747,12 +771,25 @@ def request_approval(conn: sqlite3.Connection, event_id: int | None, action: str
 
 
 @locked
-def decide_approval(conn: sqlite3.Connection, approval_id: int, approved: bool) -> None:
+def decide_approval(conn: sqlite3.Connection, approval_id: int, approved: bool,
+                    note: str | None = None) -> None:
     status = "approved" if approved else "rejected"
-    cur = conn.execute(
-        "UPDATE approvals SET status=?, decided_at=? WHERE id=? AND status='waiting'",
-        (status, now(), approval_id),
-    )
+    if note:
+        row = conn.execute("SELECT detail FROM approvals WHERE id=? AND status='waiting'",
+                           (approval_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"审批 {approval_id} 不在 waiting 状态，无法决策")
+        detail = json.loads(row["detail"] or "{}")
+        detail["decision_note"] = note
+        cur = conn.execute(
+            "UPDATE approvals SET status=?, decided_at=?, detail=? WHERE id=? AND status='waiting'",
+            (status, now(), json.dumps(detail, ensure_ascii=False), approval_id),
+        )
+    else:
+        cur = conn.execute(
+            "UPDATE approvals SET status=?, decided_at=? WHERE id=? AND status='waiting'",
+            (status, now(), approval_id),
+        )
     conn.commit()
     if cur.rowcount == 0:
         raise ValueError(f"审批 {approval_id} 不在 waiting 状态，无法决策")
@@ -763,6 +800,14 @@ def approved_undone(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     """Approvals the user said yes to that have not been carried out yet."""
     return conn.execute(
         "SELECT * FROM approvals WHERE status='approved' AND executed_at IS NULL ORDER BY id"
+    ).fetchall()
+
+
+@locked
+def rejected_undone(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Rejected decisions the worker has not yet answered back to the session (#185)."""
+    return conn.execute(
+        "SELECT * FROM approvals WHERE status='rejected' AND executed_at IS NULL ORDER BY id"
     ).fetchall()
 
 
@@ -905,6 +950,28 @@ def _selftest() -> int:
                        (ev2["id"],)).fetchone()
     assert row["cost_usd"] is None and row["api_calls"] == 3, dict(row)
 
+    # #185: a resumed session runs after the event is done, so add_usage has no
+    # claim fence and sums onto the same event's cost columns without touching
+    # status / updated_at. None fields leave the existing ledger alone.
+    before_finish = conn.execute(
+        "SELECT status, updated_at FROM events WHERE id=?", (ev["id"],)).fetchone()
+    assert add_usage(conn, ev["id"], cost_usd=0.10, api_calls=1, total_tokens=100) is True
+    assert add_usage(conn, ev["id"], cost_usd=0.05, api_calls=2, total_tokens=50) is True
+    row = conn.execute(
+        "SELECT cost_usd, api_calls, total_tokens, status, updated_at FROM events WHERE id=?",
+        (ev["id"],)).fetchone()
+    assert abs(row["cost_usd"] - 0.15) < 1e-9, dict(row)
+    assert (row["api_calls"], row["total_tokens"]) == (3, 150), dict(row)
+    assert (row["status"], row["updated_at"]) == (before_finish["status"],
+                                                   before_finish["updated_at"]), dict(row)
+    assert add_usage(conn, ev["id"], cost_usd=None, api_calls=1, total_tokens=None) is True
+    row = conn.execute(
+        "SELECT cost_usd, api_calls, total_tokens FROM events WHERE id=?",
+        (ev["id"],)).fetchone()
+    assert abs(row["cost_usd"] - 0.15) < 1e-9, dict(row)
+    assert (row["api_calls"], row["total_tokens"]) == (4, 150), dict(row)
+    assert add_usage(conn, 999999, cost_usd=1.0) is False
+
     # A live worker renews its lease, so a long run never ages into "stale".
     stale = (datetime.now(timezone.utc)
              - timedelta(seconds=LEASE_SECONDS + 60)).isoformat(timespec="seconds")
@@ -1030,6 +1097,21 @@ def _selftest() -> int:
     x_detail2 = json.loads(xc.execute(
         "SELECT detail FROM approvals WHERE id=?", (x_aid2,)).fetchone()["detail"])
     assert x_detail2 == {"repo": "a/b", "execution_error": "boom"}, x_detail2
+
+    # #185: a human decision note lands in detail without changing the status
+    # transition or the existing fields; rejected_undone lists only rejected
+    # rows not handled yet, and handling them removes them from the list.
+    r_aid = request_approval(xc, x_eid, "提 PR",
+                             {"repo": "a/b", "session_id": "local-sess-1"})
+    decide_approval(xc, r_aid, False, note="先别提，换个做法")
+    rrow = xc.execute("SELECT detail, status FROM approvals WHERE id=?", (r_aid,)).fetchone()
+    rdetail = json.loads(rrow["detail"])
+    assert rrow["status"] == "rejected", rrow["status"]
+    assert rdetail["decision_note"] == "先别提，换个做法", rdetail
+    assert rdetail["session_id"] == "local-sess-1", rdetail
+    assert [r["id"] for r in rejected_undone(xc)] == [r_aid]
+    mark_executed(xc, r_aid)
+    assert rejected_undone(xc) == []
 
     # error 和 extra 都不传：detail 一个字节都不变（老路径不许重写 JSON）。
     x_aid3 = request_approval(xc, x_eid, "提 PR", {"repo": "a/b"})

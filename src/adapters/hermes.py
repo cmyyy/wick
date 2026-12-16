@@ -57,20 +57,11 @@ def _read_usage_file(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def run(prompt: str, cwd: str | Path | None = None,
-        timeout: int = DEFAULT_TIMEOUT,
-        usage: dict | None = None) -> str:
-    """Run one prompt via the host CLI and return its final text.
-
-    Raises RuntimeError on a non-zero exit, a timeout, or empty output: a failed
-    run must be recorded as failed, never delivered as an empty success.
-
-    `usage`, when given, is filled from the `--usage-file` ledger the host
-    writes -- on a failed run too, because a failed run spends money. The file
-    is read in `finally` for exactly that reason; a missing or malformed file
-    leaves the dict untouched (no invented zeros) and never changes the run's
-    outcome.
-    """
+def _invoke(prompt: str, cwd: str | Path | None = None,
+            timeout: int = DEFAULT_TIMEOUT,
+            usage: dict | None = None,
+            session_id: str | None = None) -> str:
+    """Run one prompt, optionally resuming an existing session, and return its text."""
     fd, usage_name = tempfile.mkstemp(prefix="wick-usage-", suffix=".json")
     os.close(fd)
     usage_path = Path(usage_name)
@@ -78,12 +69,14 @@ def run(prompt: str, cwd: str | Path | None = None,
     # not that this process created one.
     usage_path.unlink(missing_ok=True)
     try:
+        cmd = [BIN, "-p", PROFILE, "--usage-file", str(usage_path)]
+        if session_id:
+            cmd += ["--resume", session_id]
+        # --usage-file / --resume must precede -z: -z's PROMPT is the value after it.
+        cmd += ["-z", prompt]
         try:
             p = subprocess.run(
-                # --usage-file must precede -z: the flag takes no positional
-                # argument, and -z's PROMPT is the value after it.
-                [BIN, "-p", PROFILE, "--usage-file", str(usage_path),
-                 "-z", prompt],
+                cmd,
                 cwd=str(cwd or ROOT),
                 capture_output=True,
                 text=True,
@@ -117,6 +110,34 @@ def run(prompt: str, cwd: str | Path | None = None,
             usage_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def run(prompt: str, cwd: str | Path | None = None,
+        timeout: int = DEFAULT_TIMEOUT,
+        usage: dict | None = None) -> str:
+    """Run one prompt via the host CLI and return its final text.
+
+    Raises RuntimeError on a non-zero exit, a timeout, or empty output: a failed
+    run must be recorded as failed, never delivered as an empty success.
+
+    `usage`, when given, is filled from the `--usage-file` ledger the host
+    writes -- on a failed run too, because a failed run spends money. The file
+    is read in `finally` for exactly that reason; a missing or malformed file
+    leaves the dict untouched (no invented zeros) and never changes the run's
+    outcome.
+    """
+    return _invoke(prompt, cwd=cwd, timeout=timeout, usage=usage)
+
+
+def resume(prompt: str, session_id: str, cwd: str | Path | None = None,
+           timeout: int = DEFAULT_TIMEOUT,
+           usage: dict | None = None) -> str:
+    """Resume one existing session with a new prompt (approval answer, #185).
+
+    Same ledger, timeout and error contract as `run`; only `--resume` is added.
+    """
+    return _invoke(prompt, cwd=cwd, timeout=timeout, usage=usage,
+                   session_id=session_id)
 
 
 def review(prompt: str, cwd: str | Path | None = None,
