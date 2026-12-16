@@ -245,6 +245,26 @@ def _spend_line(conn) -> str:
             f"{_fmt_tokens(today['tokens'])} tokens（近 7 天 {_fmt_spend(week)}）")
 
 
+def _decisions_line(conn) -> str:
+    """`status`'s human-decision count over the last 30 days (#182).
+
+    Only rows a person decided count: `mark_auto_approved` records
+    `auto_approved_because` in detail, and those grants were never a decision.
+    The window is fixed at 30 days, so "is human intervention dropping?" is
+    readable day to day.
+    """
+    cutoff = ((datetime.now(timezone.utc) - timedelta(days=30))
+              .isoformat(timespec="seconds"))
+    n = conn.execute(
+        "SELECT COUNT(*) c FROM approvals "
+        "WHERE status IN ('approved','rejected') AND decided_at IS NOT NULL "
+        "AND decided_at >= ? "
+        "AND COALESCE(detail, '') NOT LIKE '%auto_approved_because%'",
+        (cutoff,),
+    ).fetchone()["c"]
+    return f"{'decisions':<12} 近 30 天人工决定 {n} 次"
+
+
 _MONEY_SYMBOL = {"USD": "$", "CNY": "¥", "EUR": "€", "GBP": "£",
                 "JPY": "¥", "HKD": "HK$"}
 
@@ -318,6 +338,7 @@ def cmd_status(args) -> int:
         parts = ", ".join(f"{r['status']}={r['c']}" for r in rows)
         print(f"{table:<12} {parts}")
     print(_spend_line(conn))
+    print(_decisions_line(conn))
     budget = _budget_line(conn)
     if budget:
         print(budget)
@@ -1010,6 +1031,43 @@ def _selftest() -> int:
             assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
         spent = spend_buf.getvalue()
         assert "$0.41 · 37 次调用 · 214k tokens（近 7 天 $0.41）" in spent, spent
+
+        # #182: decisions line counts only human approve/reject in the last 30
+        # days. Auto-approved, expired and older decisions do not count.
+        dec_path = Path(td) / "decisions.db"
+        dconn = db.connect(dec_path)
+        d_ok = db.request_approval(dconn, None, "提 PR", {"n": 1})
+        d_no = db.request_approval(dconn, None, "提 PR", {"n": 2})
+        d_auto = db.request_approval(dconn, None, "提 PR", {"n": 3})
+        d_old = db.request_approval(dconn, None, "提 PR", {"n": 4})
+        assert d_ok and d_no and d_auto and d_old
+        db.decide_approval(dconn, d_ok, True)
+        db.decide_approval(dconn, d_no, False)
+        db.mark_auto_approved(dconn, d_auto, "risk 判定可逆")
+        db.decide_approval(dconn, d_old, True)
+        old_at = ((datetime.now(timezone.utc) - timedelta(days=31))
+                  .isoformat(timespec="seconds"))
+        dconn.execute("UPDATE approvals SET decided_at=? WHERE id=?", (old_at, d_old))
+        dconn.execute(
+            "INSERT INTO approvals (event_id, action, detail, status, created_at, decided_at) "
+            "VALUES (NULL, '提 PR', '{}', 'expired', ?, ?)", (old_at, old_at))
+        dconn.commit()
+        dconn.close()
+        dec_buf = io.StringIO()
+        with redirect_stdout(dec_buf):
+            assert cmd_status(argparse.Namespace(db=str(dec_path))) == 0
+        dec_line = next(ln for ln in dec_buf.getvalue().splitlines()
+                        if ln.startswith("decisions"))
+        assert dec_line == "decisions    近 30 天人工决定 2 次", dec_line
+        # Nobody decided anything: the line still shows 0, not an error/omission.
+        zero_path = Path(td) / "decisions-zero.db"
+        db.connect(zero_path).close()
+        zero_buf = io.StringIO()
+        with redirect_stdout(zero_buf):
+            assert cmd_status(argparse.Namespace(db=str(zero_path))) == 0
+        zero_line = next(ln for ln in zero_buf.getvalue().splitlines()
+                         if ln.startswith("decisions"))
+        assert zero_line == "decisions    近 30 天人工决定 0 次", zero_line
 
         # #73: the remaining spend states. An empty window prints "0" (never ran,
         # so never spent) and a fully priced window prints a plain amount; adding
