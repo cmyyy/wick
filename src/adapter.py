@@ -30,3 +30,4 @@ ADAPTER = load()
 run = ADAPTER.run
 context = ADAPTER.context
 gate = ADAPTER.gate
+review = ADAPTER.review

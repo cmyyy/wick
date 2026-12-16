@@ -161,6 +161,103 @@ def risk(changes: dict, checks: dict | None = None) -> tuple[str, str]:
     return "auto", f"{len(files)} 个文件 +{added}/-{removed}，自检全绿，PR 未合可弃"
 
 
+REVIEW_PATCH_LIMIT = 6000
+_REVIEW_DECISION_RE = re.compile(
+    r"(?im)^\s*(?:[-*•>#]+\s*)?(?:\*\*)?\s*(?:判定|决定|结论|verdict|decision)"
+    r"\s*(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*(auto|ask)\b")
+_REVIEW_REASON_RE = re.compile(
+    r"(?im)^\s*(?:[-*•>#]+\s*)?(?:\*\*)?\s*(?:理由|原因|reason)"
+    r"\s*(?:\*\*)?\s*[:：]\s*(.+)$")
+
+
+def render_reviewer_prompt(payload: dict, changes: dict, checks: dict) -> str:
+    """The reviewer's entire input: task, diff summary, checks -- nothing else.
+
+    Explicitly reasoning-blind (#184): the implementing agent's report, verdict,
+    leftover and progress history are not passed in. The reviewer sees what was
+    asked, what changed, and whether the checks ran; it forms its own view.
+    """
+    title = payload.get("title") or "(无标题)"
+    body = payload.get("body") or "(正文为空)"
+    patch = changes.get("patch") or ""
+    if len(patch) > REVIEW_PATCH_LIMIT:
+        patch = (patch[:REVIEW_PATCH_LIMIT]
+                 + f"\n...（patch 已截断，原长 {len(patch)} 字符）")
+    files = changes.get("files") or []
+    return (
+        "你是 wick 的审批复核者，只看下面给出的材料，判断这次审批应该自动放行"
+        "（auto）还是留给人批（ask）。\n\n"
+        "判断标准：改动是否可逆、是否会改变 agent 以后的行为或数据库 schema、"
+        "是否删多于加、是否改动了不该由 agent 自己改的文件。不要猜测实现过程，"
+        "也不要依赖任何自述报告。\n\n"
+        "## 原始任务\n\n"
+        f"标题：{title}\n\n正文：\n{body}\n\n"
+        "## diff 摘要\n\n"
+        f"文件清单（{len(files)} 个）：\n"
+        + ("\n".join(f"- {f}" for f in files) if files else "（无文件）")
+        + f"\n\n行数：+{changes.get('lines_added') or 0}/-{changes.get('lines_removed') or 0}\n\n"
+        f"patch：\n```diff\n{patch}\n```\n\n"
+        "## checks 结果\n\n"
+        f"{_checks_line(checks)}\n\n"
+        "## 输出格式（严格遵守）\n\n"
+        "判定：auto 或 ask\n"
+        "理由：一句话说明\n"
+    )
+
+
+def parse_reviewer(text: str | None) -> tuple[str | None, str]:
+    """Extract `(decision, reason)` from reviewer output; decision None if absent."""
+    raw = (text or "").strip()
+    decision = None
+    m = _REVIEW_DECISION_RE.search(raw)
+    if m:
+        decision = m.group(1).lower()
+    else:
+        for line in raw.splitlines():
+            simple = line.strip().lstrip("-*•#> ").strip().strip("*").strip().lower()
+            if simple in ("auto", "ask"):
+                decision = simple
+                break
+    if decision is None:
+        return None, ""
+    reason = ""
+    m2 = _REVIEW_REASON_RE.search(raw)
+    if m2:
+        reason = m2.group(1).strip().strip("*").strip()
+    if not reason:
+        others = []
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if _REVIEW_DECISION_RE.match(stripped):
+                continue
+            if stripped:
+                others.append(stripped)
+        reason = " ".join(others).strip()
+    return decision, reason[:500]
+
+
+def review_change(payload: dict, changes: dict, checks: dict) -> dict:
+    """Ask the reviewer profile for auto/ask. Fail closed: any problem -> ask.
+
+    Returns the dict recorded in `approvals.detail["reviewer"]`. Timeout,
+    non-zero exit, missing binary, empty output and unparseable output all turn
+    into an `ask` with the failure as the reason, so nothing passes unapproved
+    by accident (#184).
+    """
+    prompt = render_reviewer_prompt(payload, changes, checks)
+    try:
+        out = adapter.review(prompt)
+    except Exception as exc:  # noqa: BLE001 - fail closed on every failure mode
+        return {"decision": "ask",
+                "reason": f"reviewer 调用失败，按 ask 处理：{exc}"}
+    decision, reason = parse_reviewer(out)
+    if decision is None:
+        snippet = " ".join((out or "").split())[:200]
+        return {"decision": "ask",
+                "reason": f"reviewer 输出解析不出判定，按 ask 处理：{snippet}"}
+    return {"decision": decision, "reason": reason or f"reviewer 判定 {decision}"}
+
+
 def _issue_number(payload: dict):
     """The issue number from a payload, or None when the task has no number.
 
@@ -877,6 +974,11 @@ def _handle_issue_fix(conn, events) -> str:
     level, why = risk(changes, checks)
     detail["risk"] = level
     detail["risk_reason"] = why
+    if level == "auto" and os.environ.get("WICK_REVIEWER") == "1":
+        review = review_change(payload, changes, checks)
+        detail["reviewer"] = review
+        if review["decision"] != "auto":
+            level = "ask"
     approval_id = dbmod.request_approval(conn, event["id"], _ACTION_LABEL, detail,
                                          worker_id=event["worker_id"],
                                          attempts=event["attempts"])
@@ -903,6 +1005,11 @@ def _selftest() -> int:
     import progress as progressmod
 
     global run_checks
+
+    # The reviewer layer is off unless WICK_REVIEWER=1. Clear any host value
+    # for the existing checks, and restore it at the end; the new block below
+    # turns it on explicitly (#184).
+    saved_reviewer_env = os.environ.pop("WICK_REVIEWER", None)
 
     payload = {
         "repo": "cmyyy/wick", "number": 7, "title": "outbox 节流算错",
@@ -1033,6 +1140,19 @@ def _selftest() -> int:
     assert verdict_of("判定：已修复", "fix") == "已修复"
     assert verdict_of("判定：部分修复", "fix") == "部分修复"
     assert verdict_of("判定：可处理", "fix") is None  # analysis verdict is not a fix verdict
+
+    # #184: reviewer output parsing and truncation of the patch handed to it.
+    assert parse_reviewer("判定：auto\n理由：改动小而可逆") == ("auto", "改动小而可逆")
+    assert parse_reviewer("**判定：ask**\n**理由**：动了提示词") == ("ask", "动了提示词")
+    assert parse_reviewer("ask")[0] == "ask"
+    assert parse_reviewer("没有按格式输出")[0] is None
+    long_changes = {"files": ["src/x.py"], "lines_added": 1, "lines_removed": 0,
+                    "patch": "x" * (REVIEW_PATCH_LIMIT + 50)}
+    review_prompt_long = render_reviewer_prompt({"title": "t", "body": "b"},
+                                                 long_changes, {"all_ok": True,
+                                                                "passed": 1, "total": 1})
+    assert "patch 已截断" in review_prompt_long
+    assert len(review_prompt_long) < REVIEW_PATCH_LIMIT + 1000
 
     # #109: the PR subject is the agent's own summary, not a cut of the ticket.
     # All three spellings a model actually emits must parse.
@@ -1695,6 +1815,155 @@ def _selftest() -> int:
                 adapter.run = saved_rp
                 sandbox.diff = fake_diff
             gconn.close()
+
+            # ---- #184: the reviewer layer. Off by default; with WICK_REVIEWER=1
+            # it runs after risk() says auto, sees only task + diff + checks,
+            # and its decision flips the approval to ask unless it says auto.
+            # Fail closed on timeout, non-zero exit and unparseable output.
+            review_prompts: list[str] = []
+            review_reply = {"text": "判定：auto\n理由：改动小且可逆"}
+            review_error = {"exc": None}
+
+            def fake_review(prompt, cwd=None, timeout=None, **kw):
+                review_prompts.append(prompt)
+                if review_error["exc"] is not None:
+                    raise review_error["exc"]
+                return review_reply["text"]
+
+            saved_adapter_review = adapter.review
+            saved_env_block = os.environ.get("WICK_REVIEWER")
+            adapter.review, os.environ["WICK_REVIEWER"] = fake_review, "1"
+            try:
+                def review_row(event):
+                    return fconn.execute(
+                        "SELECT detail, status FROM approvals WHERE event_id=?",
+                        (event["id"],)).fetchone()
+
+                def review_event(label, title, body=None):
+                    payload = {"title": title, "allow_code": True}
+                    if body is not None:
+                        payload["body"] = body
+                    dbmod.enqueue(fconn, "manual", f"manual:rv-{label}", payload)
+                    ev = dbmod.claim_next(fconn, "w-rv")
+                    assert ev is not None, label
+                    return ev
+
+                fix_report["text"] = fix_text
+
+                # 1) Off by default: not a single reviewer call, same approval.
+                os.environ.pop("WICK_REVIEWER", None)
+                ev_off = review_event("off", "reviewer 关闭", "任务正文")
+                off_report = handle_issue_fix(fconn, ev_off)
+                assert review_prompts == [], "WICK_REVIEWER 未设时不该调用 reviewer"
+                assert "已自动批准" in off_report, off_report[:300]
+                off_row = review_row(ev_off)
+                assert off_row["status"] == "approved", off_row["status"]
+                assert "reviewer" not in json.loads(off_row["detail"]), \
+                    "开关没开时不该改变 detail 的结构"
+
+                # 2) Reviewer auto: stays auto-approved, records decision+reason.
+                os.environ["WICK_REVIEWER"] = "1"
+                ev_auto = review_event("auto", "reviewer 复核", "请改 outbox 的投递顺序")
+                auto_report = handle_issue_fix(fconn, ev_auto)
+                assert "已自动批准" in auto_report, auto_report[:300]
+                auto_row = review_row(ev_auto)
+                assert auto_row["status"] == "approved", auto_row["status"]
+                auto_detail = json.loads(auto_row["detail"])
+                assert auto_detail["reviewer"]["decision"] == "auto", auto_detail["reviewer"]
+                assert "改动小且可逆" in auto_detail["reviewer"]["reason"], auto_detail["reviewer"]
+                rp_text = review_prompts[-1]
+                for must in ("reviewer 复核", "请改 outbox 的投递顺序",
+                             "src/outbox.py", "+12/-3", "标记 sent 再提交",
+                             f"{len(CHECKS)}/{len(CHECKS)} 通过"):
+                    assert must in rp_text, (must, rp_text[:500])
+                for banned in ("根因：outbox.drain", "遗留问题：eval 用例还没补",
+                               "判定：部分修复"):
+                    assert banned not in rp_text, \
+                        f"reviewer 输入里混进了实现 agent 的自述：{banned}"
+
+                # 3) Reviewer ask: approval stays waiting for a human.
+                review_reply["text"] = "判定：ask\n理由：改了投递顺序，想让人看一眼"
+                calls_before = len(review_prompts)
+                ev_ask = review_event("ask", "reviewer 要人批")
+                ask_report = handle_issue_fix(fconn, ev_ask)
+                assert "待批准" in ask_report and "已自动批准" not in ask_report, ask_report[:300]
+                ask_row = review_row(ev_ask)
+                assert ask_row["status"] == "waiting", ask_row["status"]
+                ask_detail = json.loads(ask_row["detail"])
+                assert ask_detail["reviewer"]["decision"] == "ask", ask_detail["reviewer"]
+                assert "想让人看一眼" in ask_detail["reviewer"]["reason"], ask_detail["reviewer"]
+                assert len(review_prompts) == calls_before + 1
+
+                # 4) Unparseable output -> ask (fail closed).
+                review_reply["text"] = "我觉得这条可以放行"
+                ev_bad = review_event("bad", "reviewer 输出乱七八糟")
+                bad_report = handle_issue_fix(fconn, ev_bad)
+                assert "待批准" in bad_report, bad_report[:300]
+                bad_row = review_row(ev_bad)
+                assert bad_row["status"] == "waiting", bad_row["status"]
+                bad_detail = json.loads(bad_row["detail"])
+                assert bad_detail["reviewer"]["decision"] == "ask", bad_detail["reviewer"]
+                assert "解析不出" in bad_detail["reviewer"]["reason"], bad_detail["reviewer"]
+
+                # 5) Timeout and non-zero exit -> ask (fail closed).
+                for label, exc in (
+                        ("timeout", RuntimeError("reviewer 运行超时（180s）")),
+                        ("nonzero", RuntimeError("reviewer 退出码 1: boom"))):
+                    review_error["exc"] = exc
+                    ev_err = review_event(label, f"reviewer {label}")
+                    err_report = handle_issue_fix(fconn, ev_err)
+                    assert "待批准" in err_report, err_report[:300]
+                    err_row = review_row(ev_err)
+                    assert err_row["status"] == "waiting", (label, err_row["status"])
+                    err_detail = json.loads(err_row["detail"])
+                    assert err_detail["reviewer"]["decision"] == "ask", (label, err_detail["reviewer"])
+                    assert err_detail["reviewer"]["reason"], err_detail["reviewer"]
+                review_error["exc"] = None
+
+                # 6) A hard-rule ask never calls the reviewer at all.
+                def guarded_diff(repo, worktree, base="HEAD"):
+                    return {"file_count": 1, "files": ["src/prompts/issue_fix.md"],
+                            "lines_added": 3, "lines_removed": 0, "patch_lines": 1,
+                            "patch": "+规则\n"}
+
+                sandbox.diff = guarded_diff
+                review_prompts.clear()
+                ev_guard = review_event("guarded", "改提示词")
+                guard_report = handle_issue_fix(fconn, ev_guard)
+                assert "待批准" in guard_report, guard_report[:300]
+                assert review_prompts == [], "risk() 硬规则判 ask 时不该调用 reviewer"
+                guard_row = review_row(ev_guard)
+                assert guard_row["status"] == "waiting", guard_row["status"]
+                guard_detail = json.loads(guard_row["detail"])
+                assert guard_detail["risk"] == "ask", guard_detail["risk"]
+                assert "reviewer" not in guard_detail, guard_detail.get("reviewer")
+
+                # 7) The real adapter.review builds `hermes -p wick-reviewer -z`.
+                sandbox.diff = fake_diff
+                real_sub = subprocess.run
+                rv_cmds = []
+
+                class _RvProc:
+                    returncode, stdout, stderr = 0, "判定：auto\n理由：ok", ""
+
+                def fake_subproc(cmd, **kw):
+                    rv_cmds.append(cmd)
+                    return _RvProc()
+
+                subprocess.run = fake_subproc
+                try:
+                    assert saved_adapter_review("hello") == "判定：auto\n理由：ok"
+                finally:
+                    subprocess.run = real_sub
+                assert rv_cmds and rv_cmds[0][1:3] == ["-p", "wick-reviewer"], rv_cmds
+                assert "-z" in rv_cmds[0] and rv_cmds[0][-1] == "hello", rv_cmds
+            finally:
+                adapter.review = saved_adapter_review
+                if saved_env_block is None:
+                    os.environ.pop("WICK_REVIEWER", None)
+                else:
+                    os.environ["WICK_REVIEWER"] = saved_env_block
+                sandbox.diff = fake_diff
         finally:
             (progressmod.PROGRESS_DIR, adapter.run, run_checks,
              sandbox.create, sandbox.diff) = saved
@@ -1991,8 +2260,11 @@ def _selftest() -> int:
           "payload 的 repo_dir 真被传给了 sandbox.create / "
           "审批 detail 的 repo 回退与短 pr_title / "
           "完成通知四行以内且 approval summary 仍是完整报告 / "
+          "reviewer 开关默认关·auto/ask/解析失败/超时/非零都按 ask·硬规则旁路·输入无自述 / "
           "run_checks 自己给子进程设 PYTHONIOENCODING=utf-8 / "
           "宿主与自检子进程都不带 wick 的凭据、但仍带 provider key")
+    if saved_reviewer_env is not None:
+        os.environ["WICK_REVIEWER"] = saved_reviewer_env
     return 0
 
 
