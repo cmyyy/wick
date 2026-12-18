@@ -33,7 +33,7 @@
 | 终端 A | 常驻 worker：`python src/worker.py --repo cmyyy/wick --github-interval 10` |
 | 终端 B | `python src/cli.py status` / `approvals` / `approve`，以及 `eval/reliability.py` |
 
-`--github-interval 10` 只是为了让演示不用等默认的 5 分钟轮询；真实常驻用默认值。
+`--github-interval 10` 只是为了让演示不用等默认的 1 分钟轮询；真实常驻用默认值。
 
 ### 1.4 时间轴
 

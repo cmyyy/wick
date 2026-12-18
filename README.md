@@ -172,7 +172,7 @@ python src/cli.py status
 
 ```bash
 python src/worker.py --repo cmyyy/wick --github-interval 60
-# 默认 5 分钟轮询一次；演示或调试可以 --github-interval 10
+# 默认 1 分钟轮询一次；演示或调试可以 --github-interval 10
 ```
 
 worker 会把新 issue 的编号、标题、正文、标签写进 `events.payload`，后续和手派任务走同一条 fix / analyze 路径。
@@ -197,7 +197,7 @@ python src/cli.py enqueue --title "数一下 README.md 里有多少个二级标�
 
 `enqueue` 默认只允许改 `*.md`；任务确实要改代码时才加 `--allow-code`（见坑 2）。重复派同一条要显式给 `--id`，否则每次都是新事件。
 
-不手派也行：在 `cmyyy/wick` 开一条 issue，让带 `--repo cmyyy/wick` 的 worker 轮询进来，后续步骤完全一样。演示时用 `--github-interval 10` 就不用等 5 分钟。
+不手派也行：在 `cmyyy/wick` 开一条 issue，让带 `--repo cmyyy/wick` 的 worker 轮询进来，后续步骤完全一样。演示时用 `--github-interval 10` 就不用等 1 分钟。
 
 ### 5. 等它跑完
 

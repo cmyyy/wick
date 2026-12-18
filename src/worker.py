@@ -50,7 +50,7 @@ import outbox  # noqa: E402
 log = logging.getLogger("wick.worker")
 
 POLL_INTERVAL = 5        # seconds between queue checks
-GITHUB_INTERVAL = 300    # seconds between GitHub polls
+GITHUB_INTERVAL = 60     # seconds between GitHub polls
 HEARTBEAT_INTERVAL = 30  # seconds between lease renewals; must stay well under db.LEASE_SECONDS
 FIX_MODE = os.environ.get("WICK_MODE", "fix")  # "fix" edits code, "analyze" only reports
 
