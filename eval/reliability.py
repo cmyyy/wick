@@ -4,6 +4,7 @@
     python eval/reliability.py --zombie   # hung handler: does anything reclaim it within 3 minutes?
     python eval/reliability.py --dup      # same event enqueued 3x -> 1 row, 1 attempt, 1 delivery
     python eval/reliability.py --all      # all three, then write eval/report.md
+    python eval/reliability.py --selftest # metric queries + fallbacks, no subprocesses
 
 Everything is real: a real worker subprocess, a real sqlite file in a temp dir,
 a real `taskkill /F`. Nothing is mocked except the model call — `WICK_HERMES_BIN`
@@ -408,6 +409,174 @@ def check_zombie(tmp: Path) -> dict:
             "repro": "python eval/reliability.py --zombie"}
 
 
+# ------------------------------------------------------------------- metrics
+
+# #192: the two acceptance numbers come from the real DB, never hardcoded.
+# A fix event is one that went through the fix path (approval action 提 PR);
+# read-only analyses produce other actions (发现可做) and stay out of the sample.
+CLOSED_LOOP_OK_SQL = """
+SELECT COUNT(DISTINCT e.id) FROM events e
+JOIN approvals a ON a.event_id = e.id
+WHERE a.action = '提 PR'
+  AND a.decided_at IS NOT NULL
+  AND a.executed_at IS NOT NULL
+  AND COALESCE(json_extract(a.detail, '$.execution_error'), '') = ''
+  AND EXISTS (SELECT 1 FROM deliveries d
+               WHERE d.event_id = e.id AND d.body LIKE '%已提 PR：http%')
+"""
+CLOSED_LOOP_TOTAL_SQL = """
+SELECT COUNT(DISTINCT e.id) FROM events e
+JOIN approvals a ON a.event_id = e.id
+WHERE a.action = '提 PR'
+"""
+CLOSED_LOOP_NOTE = (
+    "a 段 = 该事件有过 approval 行（decided_at IS NOT NULL）；"
+    "b 段 = 批准后 executed_at 非空且 detail.execution_error 为空且 deliveries 有「已提 PR：http」；"
+    "分子 = a 且 b 都成功；分母 = 有过 approval 的 fix 事件数；只读分析不进样本；"
+    "无自动重试（定义见 README，issue #29）"
+)
+FP_NOTE = "口径：按 approvals 驳回率（rejected / approvals 总行数），不是前 20 条人工标注"
+
+
+def metrics_db_path() -> Path:
+    raw = os.environ.get("WICK_DB")
+    return Path(raw).expanduser() if raw else Path.home() / ".wick" / "wick.db"
+
+
+def read_metrics(path: Path | None = None) -> dict | None:
+    """Read the real DB (WICK_DB or ~/.wick/wick.db); None when unreadable."""
+    db_path = path or metrics_db_path()
+    if not db_path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return None
+    try:
+        closed_ok = conn.execute(CLOSED_LOOP_OK_SQL).fetchone()[0]
+        closed_total = conn.execute(CLOSED_LOOP_TOTAL_SQL).fetchone()[0]
+        approvals = conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
+        rejected = conn.execute(
+            "SELECT COUNT(*) FROM approvals WHERE status='rejected'").fetchone()[0]
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return {"closed_ok": closed_ok, "closed_total": closed_total,
+            "approvals": approvals, "rejected": rejected}
+
+
+def metric_rows(m: dict | None) -> list[str]:
+    if m is None:
+        return [
+            f"| 闭环成功率 | 待测：n/0 ｜{CLOSED_LOOP_NOTE} | 待测 | — |",
+            f"| 投递误报率 ≤20% | 待测（{FP_NOTE}） | 待测 | — |",
+        ]
+    cn, cd = m["closed_ok"], m["closed_total"]
+    if cd == 0:
+        closed_measured = f"0/0 ｜{CLOSED_LOOP_NOTE}"
+        closed_verdict = "待测"
+    else:
+        closed_measured = f"{cn}/{cd} ｜{CLOSED_LOOP_NOTE}"
+        closed_verdict = "已测"
+    rn, rd = m["rejected"], m["approvals"]
+    if rd == 0:
+        fp_measured = f"0/0（{FP_NOTE}）"
+        fp_verdict = "待测"
+    else:
+        pct = rn / rd * 100
+        fp_measured = f"{rn}/{rd} = {pct:.1f}%（{FP_NOTE}）"
+        fp_verdict = "✅ 达标" if pct <= 20 else "❌ 超标"
+    return [
+        f"| 闭环成功率 | {closed_measured} | {closed_verdict} | — |",
+        f"| 投递误报率 ≤20% | {fp_measured} | {fp_verdict} | — |",
+    ]
+
+
+def _metrics_selftest() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="wick-metrics-"))
+    try:
+        # unreadable: missing file and a non-database file both fall back to 待测.
+        missing = tmp / "missing.db"
+        assert read_metrics(missing) is None
+        corrupt = tmp / "corrupt.db"
+        corrupt.write_text("not a sqlite database", encoding="utf-8")
+        assert read_metrics(corrupt) is None
+        for row in metric_rows(None):
+            assert "待测" in row, row
+        assert "0.0%" not in "\n".join(metric_rows(None))
+
+        # empty DB: closed loop must be 0/0, never 0%.
+        empty = tmp / "empty.db"
+        db.connect(empty).close()
+        em = read_metrics(empty)
+        assert em == {"closed_ok": 0, "closed_total": 0, "approvals": 0, "rejected": 0}, em
+        empty_rows = metric_rows(em)
+        assert "| 闭环成功率 | 0/0 ｜" in empty_rows[0], empty_rows[0]
+        assert "0.0%" not in empty_rows[0], empty_rows[0]
+        assert "| 投递误报率 ≤20% | 0/0" in empty_rows[1], empty_rows[1]
+        assert "0.0%" not in empty_rows[1], empty_rows[1]
+
+        # populated DB: success needs decided + executed + no error + PR delivery;
+        # rejected/execution_error/waiting count in the denominator, read-only
+        # analysis is excluded; false-positive rate = rejected / all approvals.
+        populated = tmp / "populated.db"
+        conn = db.connect(populated)
+        ts = db.now()
+
+        def add_event(sid: str) -> int:
+            eid, _ = db.enqueue(conn, "github_issue", sid, {"title": sid})
+            assert eid is not None
+            return eid
+
+        def add_approval(eid: int, action: str, status: str, detail: str,
+                         decided: str | None, executed: str | None) -> None:
+            conn.execute(
+                "INSERT INTO approvals (event_id, action, detail, status, created_at, "
+                "decided_at, executed_at) VALUES (?,?,?,?,?,?,?)",
+                (eid, action, detail, status, ts, decided, executed))
+
+        def add_delivery(eid: int, body: str) -> None:
+            conn.execute(
+                "INSERT INTO deliveries (event_id, channel, body, status, created_at) "
+                "VALUES (?,?,?,?,?)", (eid, "feishu", body, "sent", ts))
+
+        # a & b both pass (empty-string execution_error also counts as empty).
+        ok = add_event("ok")
+        add_approval(ok, "提 PR", "approved",
+                     '{"execution_error": ""}', ts, ts)
+        add_delivery(ok, "已提 PR：https://github.com/cmyyy/wick/pull/1")
+        # executed but execution_error non-empty -> fails b.
+        err = add_event("err")
+        add_approval(err, "提 PR", "approved",
+                     '{"execution_error": "boom"}', ts, ts)
+        add_delivery(err, "已提 PR：https://github.com/cmyyy/wick/pull/2")
+        # rejected, never produced a PR -> fails b, counts in false positives.
+        rej = add_event("rej")
+        add_approval(rej, "提 PR", "rejected", "{}", ts, ts)
+        # waiting (no decided_at) -> fails a but remains in the denominator.
+        wait = add_event("wait")
+        add_approval(wait, "提 PR", "waiting", "{}", None, None)
+        # read-only analysis (发现可做) is not a fix event -> excluded from sample.
+        read = add_event("read")
+        add_approval(read, "发现可做", "approved", "{}", ts, ts)
+        add_delivery(read, "已提 PR：https://github.com/cmyyy/wick/pull/9")
+        conn.commit()
+        conn.close()
+
+        pm = read_metrics(populated)
+        assert pm == {"closed_ok": 1, "closed_total": 4,
+                      "approvals": 5, "rejected": 1}, pm
+        rows = metric_rows(pm)
+        assert rows[0].startswith("| 闭环成功率 | 1/4 ｜"), rows[0]
+        assert "| 投递误报率 ≤20% | 1/5 = 20.0%" in rows[1], rows[1]
+        print("metrics selftest OK: 读不到回退待测 / 空库 0/0 / 真库口径 1/4、1/5")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return 0
+
+
 # ------------------------------------------------------------------- report
 
 def write_report(results: list[dict], path: Path) -> None:
@@ -429,11 +598,14 @@ def write_report(results: list[dict], path: Path) -> None:
             mark = "❌ "
         close = "**" if (not r["ok"] and r.get("known_limit")) else ""
         lines.append(f"| {r['name']} | {r['measured']} | {mark}{r['verdict']}{close} | `{r['repro']}` |")
+    metrics = read_metrics()
+    if metrics is None:
+        print("真库指标：读不到（回退待测）")
+    else:
+        print(f"真库指标：闭环 {metrics['closed_ok']}/{metrics['closed_total']}；"
+              f"驳回 {metrics['rejected']}/{metrics['approvals']}")
+    lines += metric_rows(metrics)
     lines += [
-        "| 闭环成功率 | 待测：n/0 ｜a 段 = waiting approval + 自检全绿（worker 实跑）；"
-        "b 段 = 批准后 executed_at 非空且 detail.execution_error 为空且 deliveries 有 PR URL；"
-        "分子 = a 且 b 都成功；只读分析不进样本；无自动重试（定义见 README，issue #29） | 待测 | — |",
-        "| 投递误报率 ≤20% | 待补（前 20 条人工标注明细） | 待测 | — |",
         "",
         "## 假死恢复：为什么 3 分钟做不到（计算过程）",
         "",
@@ -509,8 +681,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--report", default=str(PROJECT_ROOT / "eval" / "report.md"),
                     help="报告输出路径（默认 eval/report.md）")
     ap.add_argument("--keep", action="store_true", help="保留临时目录（查日志用）")
+    ap.add_argument("--selftest", action="store_true", help="自检：指标查询与回退，不起子进程")
     args = ap.parse_args(argv)
 
+    if args.selftest:
+        return _metrics_selftest()
     if not any((args.crash, args.zombie, args.dup, args.all)):
         ap.error("至少给一个：--crash / --zombie / --dup / --all")
 
