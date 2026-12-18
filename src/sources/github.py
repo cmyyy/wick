@@ -4,10 +4,13 @@ Design notes:
 - stdlib only (urllib); a few dozen lines of HTTP do not justify a dependency.
 - The token is reused from the gh CLI (`gh auth token`) before falling back to
   GITHUB_TOKEN, so the project never keeps a second copy of a credential.
-- The watermark lives in the DB meta table and records the START of the poll,
-  not the last issue's updated_at. The latter can silently skip items updated
-  while a paged fetch is in flight; using the start time costs at most one
-  redundant fetch, which dedupe absorbs.
+- The watermark lives in the DB meta table and records the START of the poll
+  minus POLL_MARGIN, not the last issue's updated_at. The latter can silently
+  skip items updated while a paged fetch is in flight. The margin covers
+  GitHub's list-index lag: an issue created just before the poll started may
+  not show up until the next poll, and without the overlap its created_at
+  would already be behind the watermark and it would be missed forever.
+  Re-fetching the overlap window is absorbed by dedupe.
 - The issues endpoint also returns pull requests. They must be filtered by the
   `pull_request` key or they get processed as issues.
 - `state=all` is deliberate: a closed issue that was opened after the watermark
@@ -38,6 +41,10 @@ GH_CANDIDATES = [
     "gh",
 ]
 BODY_LIMIT = 4000  # issue bodies can be long; only the head is useful inside a prompt
+# GitHub's issue list can lag behind creation/update by a few seconds. Back the
+# watermark off by this much so an item that becomes visible one poll late is
+# still inside the next `since`; duplicates are absorbed by source_id dedupe.
+POLL_MARGIN = timedelta(seconds=60)
 
 
 TRUSTED_ENV = "WICK_TRUSTED_AUTHORS"
@@ -153,11 +160,12 @@ def poll(conn, repo: str, fetch=None, token: str | None = None,
 
     `fetch` is injectable so the self-check never hits the network.
     """
-    started = _now()  # watermark = poll start: worst case one redundant fetch, never a gap
+    started = _now()
+    watermark = started - POLL_MARGIN  # overlap window for GitHub list-index lag
     meta_key = f"github:{repo}:last_poll"
     since = db.get_meta(conn, meta_key)
     if not since:
-        since = _iso(started - timedelta(days=lookback_days))
+        since = _iso(started - timedelta(days=lookback_days) - POLL_MARGIN)
 
     if fetch is None:
         token = token if token is not None else resolve_token()
@@ -188,9 +196,9 @@ def poll(conn, repo: str, fetch=None, token: str | None = None,
         )
         stats["created" if created else "duplicate"] += 1
 
-    db.set_meta(conn, meta_key, _iso(started))
+    db.set_meta(conn, meta_key, _iso(watermark))
     stats["since"] = since
-    stats["next_since"] = _iso(started)
+    stats["next_since"] = _iso(watermark)
     return stats
 
 
@@ -256,8 +264,12 @@ def _selftest() -> int:
         captured["since"] = since
         return []
 
+    before = _now()
     poll(conn, repo, fetch=capture_fetch)
     assert captured["since"].endswith("Z"), captured
+    captured_dt = datetime.strptime(captured["since"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc)
+    assert captured_dt < before, (captured["since"], before)  # margin > 0
 
     conn.close()
     print("github.py selftest OK: PR 过滤 / 关闭过滤 / 去重 / 水位推进 / 正文截断")
