@@ -1,14 +1,14 @@
 # wick 可靠性验收（D9 / issue #6）
 
-实测生成：2026-12-18 08:34（本机实跑，非 agent 自报）。每条数字都能用第三列的复现命令重新跑出来。
+实测生成：2026-12-18 08:52（本机实跑，非 agent 自报）。每条数字都能用第三列的复现命令重新跑出来。
 
 | 验收项 | 实测值 | 判定 | 复现命令 |
 | --- | --- | --- | --- |
-| 重复处理率 0（同一事件灌 3 次） | events=1 行（status=done，attempts=1），deliveries=0 条，实际发出=0 次 | ❌ 不通过 | `python eval/reliability.py --dup` |
-| 崩溃恢复（kill /F 后重跑、不重复投递） | 最终 status=done，attempts=2（1 次被 kill + 1 次重跑），deliveries=0 条，实际发出=0 次 | ❌ 不通过 | `python eval/reliability.py --crash` |
-| 假死恢复（不重启，3 分钟内放回 pending） | observed latency ≥200s（灌入后 200s 窗口用满，状态一直是 running，本窗口没观察到回收/完成）；心跳年龄在 2.7–22.8s 之间反复归零（每 30s 续一次，租约 90s），从未被回收，事件没回到 pending | ⚠️ **已知上限** | `python eval/reliability.py --zombie` |
-| 闭环成功率 | 63/82 ｜a 段 = 该事件有过 approval 行（decided_at IS NOT NULL）；b 段 = 批准后 executed_at 非空且 detail.execution_error 为空且 deliveries 有「已提 PR：http」；分子 = a 且 b 都成功；分母 = 有过 approval 的 fix 事件数；只读分析不进样本；无自动重试（定义见 README，issue #29） | 已测 | — |
-| 投递误报率 ≤20% | 9/86 = 10.5%（口径：按 approvals 驳回率（rejected / approvals 总行数），不是前 20 条人工标注） | ✅ 达标 | — |
+| 重复处理率 0（同一事件灌 3 次） | events=1 行（status=done，attempts=1），deliveries=0 条，digest 待发=1 条，实际发出=0 次（投递口径：deliveries 行 或 meta outbox:digest_pending 里该 event 的条目（progress 先攒着，digest drain 后才计实际发出）） | ✅ 通过 | `python eval/reliability.py --dup` |
+| 崩溃恢复（kill /F 后重跑、不重复投递） | 最终 status=done，attempts=2（1 次被 kill + 1 次重跑），deliveries=0 条，digest 待发=1 条，实际发出=0 次（投递口径：deliveries 行 或 meta outbox:digest_pending 里该 event 的条目（progress 先攒着，digest drain 后才计实际发出）） | ✅ 通过 | `python eval/reliability.py --crash` |
+| 假死恢复（不重启，3 分钟内放回 pending） | observed latency ≥200s（灌入后 200s 窗口用满，状态一直是 running，本窗口没观察到回收/完成）；心跳年龄在 2.2–22.3s 之间反复归零（每 30s 续一次，租约 90s），从未被回收，事件没回到 pending | ⚠️ **已知上限** | `python eval/reliability.py --zombie` |
+| 闭环成功率 | 72/84 ｜a 段 = 该事件有过 approval 行（decided_at IS NOT NULL）；b 段 = 批准后 executed_at 非空且 detail.execution_error 为空，且 PR 已开（主判据 approvals.detail.url 非空，mark_executed 写入；无 url 时回退看meta outbox:digest_pending 里的「已提 PR：http」；不再依赖 deliveries 表）；分子 = a 且 b 都成功；分母 = 有过 approval 的 fix 事件数；只读分析不进样本；无自动重试（定义见 README，issue #29） | 已测 | — |
+| 投递误报率 ≤20% | 9/88 = 10.2%（口径：按 approvals 驳回率（rejected / approvals 总行数），不是前 20 条人工标注） | ✅ 达标 | — |
 
 ## 假死恢复：为什么 3 分钟做不到（计算过程）
 
@@ -37,9 +37,15 @@ $ grep -rn "FIX_TIMEOUT + 4" src/
 - 崩溃恢复：假 hermes 卡住 → `taskkill /F /T` → 心跳停在最后一拍 → 重启的 worker 在
   `serve()` 启动和每次空闲时调用 `db.requeue_stale()`，租约过期后把行放回 `pending`，
   第二次尝试用会立刻返回的假 hermes 跑完 → `done`。
-  注意「deliveries 仍 1 条」有一半是**结构性保证**：`add_delivery` 在 `handle()` 返回之后才调用，被 kill 的 attempt 根本没机会写投递。fence 本身（旧 attempt 晚到被拒）由 `db.py` 的 selftest 覆盖，**本演练没有覆盖它**。
+  投递口径（#147 之后）：一次结果的投递 = `deliveries` 行 **或** meta `outbox:digest_pending`
+  里该 event 的条目（progress 先攒着）；`sent_count` 只算真正发出去的，digest drain 后才计。
+  注意「投递仍 1 条」有一半是**结构性保证**：`add_delivery` 在 `handle()` 返回之后才调用，
+被 kill 的 attempt 根本没机会写投递。fence 本身（旧 attempt 晚到被拒）由 `db.py` 的 selftest 覆盖，
+**本演练没有覆盖它**。
 - 假死恢复：见 `--zombie` 输出；仍然没有「续租预算」，卡死的 attempt 会一直持有租约，直到 `worker._handler_budget`（5160s）到期后主线程放弃等待、按 attempts 放回 pending，或者子进程自己超时（900s/1500s）。两种情况都远在 3 分钟之外。
 - 重复灌入：`events.dedupe_key` 是 `UNIQUE` + `INSERT OR IGNORE`，三次 enqueue 只有第一次落行。
+  投递口径同崩溃恢复：`deliveries` 行 或 meta `outbox:digest_pending` 里该 event 的条目；
+  analyze 演练的结果是 progress，停在 digest 待发，所以实际发出 0 次（drain 后才计）。
 
 ```sql
 -- 任意时刻自查（把 wick.db 换成你的库）

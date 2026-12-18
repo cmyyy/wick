@@ -227,6 +227,33 @@ def sent_count(log: Path) -> int:
     return len([line for line in log.read_text(encoding="utf-8").splitlines() if line.strip()])
 
 
+def digest_pending(db_path: Path, event_id: int | None = None) -> list[dict]:
+    """Parked progress notices (#147): the delivery side for `progress` results.
+
+    A result is delivered either as a `deliveries` row (needs_you) or as an
+    entry in meta `outbox:digest_pending` (progress, sent only after a digest
+    drain). This reads the latter; unreadable values count as empty, same as
+    db._digest_entries.
+    """
+    rows = sql(db_path, "SELECT key, value FROM meta WHERE key=?", (db.DIGEST_PENDING,))
+    if not rows:
+        return []
+    try:
+        data = json.loads(rows[0]["value"])
+    except ValueError:
+        return []
+    entries = [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
+    if event_id is not None:
+        entries = [e for e in entries if e.get("event_id") == event_id]
+    return entries
+
+
+DELIVERY_NOTE = (
+    "投递口径：deliveries 行 或 meta outbox:digest_pending 里该 event 的条目"
+    "（progress 先攒着，digest drain 后才计实际发出）"
+)
+
+
 # ------------------------------------------------------------------- checks
 
 def check_dup(tmp: Path) -> dict:
@@ -249,17 +276,26 @@ def check_dup(tmp: Path) -> dict:
 
     events = sql(db_path, "SELECT id, source_type, source_id, status, attempts, error FROM events")
     deliveries = sql(db_path, "SELECT id, event_id, status, attempts, substr(body,1,40) AS body FROM deliveries")
+    pending = digest_pending(db_path, events[0]["id"] if events else None)
     evidence("灌了三次之后 events 里有几行", "SELECT * FROM events", events)
-    evidence("处理后的投递", "SELECT id, event_id, status, attempts, body FROM deliveries", deliveries)
+    evidence("处理后的投递（deliveries 行）", "SELECT id, event_id, status, attempts, body FROM deliveries", deliveries)
+    evidence("digest 待发", "SELECT key, value FROM meta WHERE key='outbox:digest_pending'",
+             sql(db_path, "SELECT key, value FROM meta WHERE key=?", (db.DIGEST_PENDING,)))
     print(f"  worker 输出尾部：")
     for line in (tmp / "worker-dup.log").read_text(encoding="utf-8").strip().splitlines()[-3:]:
         print(f"    {line}")
 
+    # Parked progress is only sent once the digest drains; a deliveries row is
+    # sent once by drain. Under the #147 semantics both count as one delivery.
+    delivery_entries = len(deliveries) + len(pending)
+    sends = sent_count(log)
+    expected_sends = len(deliveries)
     ok = (len(events) == 1 and events[0]["status"] == "done" and events[0]["attempts"] == 1
-          and len(deliveries) == 1 and sent_count(log) == 1)
+          and delivery_entries == 1 and sends == expected_sends)
     measured = (f"events={len(events)} 行（status={events[0]['status'] if events else '?'}，"
                 f"attempts={events[0]['attempts'] if events else '?'}），"
-                f"deliveries={len(deliveries)} 条，实际发出={sent_count(log)} 次")
+                f"deliveries={len(deliveries)} 条，digest 待发={len(pending)} 条，"
+                f"实际发出={sends} 次（{DELIVERY_NOTE}）")
     print(f"  判定：{'通过' if ok else '不通过'} — {measured}")
     return {"ok": ok, "name": "重复处理率 0（同一事件灌 3 次）", "measured": measured,
             "verdict": "通过" if ok else "不通过", "repro": "python eval/reliability.py --dup"}
@@ -307,18 +343,23 @@ def check_crash(tmp: Path) -> dict:
 
     events = sql(db_path, "SELECT id, status, worker_id, attempts, error FROM events")
     deliveries = sql(db_path, "SELECT id, event_id, status, attempts FROM deliveries")
+    pending = digest_pending(db_path, events[0]["id"] if events else None)
     stop_worker(second, hard=False)
     evidence("最终事件行", "SELECT id,status,worker_id,attempts,error FROM events", events)
-    evidence("投递条数（不重复投递 = 1）", "SELECT id,event_id,status FROM deliveries", deliveries)
-    print(f"  实际发出投递 {sent_count(log)} 次")
+    evidence("投递条数（不重复投递 = 1，deliveries 行）", "SELECT id,event_id,status FROM deliveries", deliveries)
+    evidence("digest 待发", "SELECT key, value FROM meta WHERE key='outbox:digest_pending'",
+             sql(db_path, "SELECT key, value FROM meta WHERE key=?", (db.DIGEST_PENDING,)))
+    sends = sent_count(log)
+    print(f"  实际发出投递 {sends} 次（{DELIVERY_NOTE}）")
     for line in (tmp / "worker-crash-2.log").read_text(encoding="utf-8").strip().splitlines()[-4:]:
         print(f"    worker B: {line}")
 
+    delivery_entries = len(deliveries) + len(pending)
     ok = (final is not None and final["status"] == "done" and final["attempts"] == 2
-          and len(deliveries) == 1 and sent_count(log) == 1)
+          and delivery_entries == 1 and sends == len(deliveries))
     measured = (f"最终 status={final['status'] if final else '?'}，attempts={final['attempts'] if final else '?'}"
                 f"（1 次被 kill + 1 次重跑），deliveries={len(deliveries)} 条，"
-                f"实际发出={sent_count(log)} 次")
+                f"digest 待发={len(pending)} 条，实际发出={sends} 次（{DELIVERY_NOTE}）")
     print(f"  判定：{'通过' if ok else '不通过'} — {measured}")
     return {"ok": ok, "name": "崩溃恢复（kill /F 后重跑、不重复投递）", "measured": measured,
             "verdict": "通过" if ok else "不通过", "repro": "python eval/reliability.py --crash"}
@@ -421,8 +462,16 @@ WHERE a.action = '提 PR'
   AND a.decided_at IS NOT NULL
   AND a.executed_at IS NOT NULL
   AND COALESCE(json_extract(a.detail, '$.execution_error'), '') = ''
-  AND EXISTS (SELECT 1 FROM deliveries d
-               WHERE d.event_id = e.id AND d.body LIKE '%已提 PR：http%')
+  AND (
+    COALESCE(json_extract(a.detail, '$.url'), '') <> ''
+    OR EXISTS (
+      SELECT 1 FROM meta m,
+           json_each(CASE WHEN json_valid(m.value) THEN m.value ELSE '[]' END) je
+      WHERE m.key = 'outbox:digest_pending'
+        AND json_extract(je.value, '$.event_id') = e.id
+        AND COALESCE(json_extract(je.value, '$.body'), '') LIKE '%已提 PR：http%'
+    )
+  )
 """
 CLOSED_LOOP_TOTAL_SQL = """
 SELECT COUNT(DISTINCT e.id) FROM events e
@@ -431,7 +480,9 @@ WHERE a.action = '提 PR'
 """
 CLOSED_LOOP_NOTE = (
     "a 段 = 该事件有过 approval 行（decided_at IS NOT NULL）；"
-    "b 段 = 批准后 executed_at 非空且 detail.execution_error 为空且 deliveries 有「已提 PR：http」；"
+    "b 段 = 批准后 executed_at 非空且 detail.execution_error 为空，且 PR 已开"
+    "（主判据 approvals.detail.url 非空，mark_executed 写入；无 url 时回退看"
+    "meta outbox:digest_pending 里的「已提 PR：http」；不再依赖 deliveries 表）；"
     "分子 = a 且 b 都成功；分母 = 有过 approval 的 fix 事件数；只读分析不进样本；"
     "无自动重试（定义见 README，issue #29）"
 )
@@ -518,7 +569,8 @@ def _metrics_selftest() -> int:
         assert "| 投递误报率 ≤20% | 0/0" in empty_rows[1], empty_rows[1]
         assert "0.0%" not in empty_rows[1], empty_rows[1]
 
-        # populated DB: success needs decided + executed + no error + PR delivery;
+        # populated DB: success needs decided + executed + no error + PR open;
+        # PR open = detail.url (primary) or digest pending fallback (not deliveries);
         # rejected/execution_error/waiting count in the denominator, read-only
         # analysis is excluded; false-positive rate = rejected / all approvals.
         populated = tmp / "populated.db"
@@ -542,15 +594,27 @@ def _metrics_selftest() -> int:
                 "INSERT INTO deliveries (event_id, channel, body, status, created_at) "
                 "VALUES (?,?,?,?,?)", (eid, "feishu", body, "sent", ts))
 
-        # a & b both pass (empty-string execution_error also counts as empty).
+        # old deliveries-only success no longer counts: #196 moved the criterion to detail.url.
         ok = add_event("ok")
         add_approval(ok, "提 PR", "approved",
                      '{"execution_error": ""}', ts, ts)
         add_delivery(ok, "已提 PR：https://github.com/cmyyy/wick/pull/1")
+        # #196: mark_executed writes detail.url; no deliveries row (progress is
+        # parked in the digest) and still counts as PR open.
+        urlok = add_event("urlok")
+        add_approval(urlok, "提 PR", "approved",
+                     '{"execution_error": "", "url": "https://github.com/cmyyy/wick/pull/3"}',
+                     ts, ts)
+        # #196 fallback: no url, no deliveries row, but digest pending has the message.
+        digestok = add_event("digestok")
+        add_approval(digestok, "提 PR", "approved",
+                     '{"execution_error": ""}', ts, ts)
+        db.add_progress(conn, digestok, "已提 PR：https://github.com/cmyyy/wick/pull/4")
         # executed but execution_error non-empty -> fails b.
         err = add_event("err")
         add_approval(err, "提 PR", "approved",
-                     '{"execution_error": "boom"}', ts, ts)
+                     '{"execution_error": "boom", "url": "https://github.com/cmyyy/wick/pull/5"}',
+                     ts, ts)
         add_delivery(err, "已提 PR：https://github.com/cmyyy/wick/pull/2")
         # rejected, never produced a PR -> fails b, counts in false positives.
         rej = add_event("rej")
@@ -566,12 +630,34 @@ def _metrics_selftest() -> int:
         conn.close()
 
         pm = read_metrics(populated)
-        assert pm == {"closed_ok": 1, "closed_total": 4,
-                      "approvals": 5, "rejected": 1}, pm
+        assert pm == {"closed_ok": 2, "closed_total": 6,
+                      "approvals": 7, "rejected": 1}, pm
         rows = metric_rows(pm)
-        assert rows[0].startswith("| 闭环成功率 | 1/4 ｜"), rows[0]
-        assert "| 投递误报率 ≤20% | 1/5 = 20.0%" in rows[1], rows[1]
-        print("metrics selftest OK: 读不到回退待测 / 空库 0/0 / 真库口径 1/4、1/5")
+        assert rows[0].startswith("| 闭环成功率 | 2/6 ｜"), rows[0]
+        assert "| 投递误报率 ≤20% | 1/7 = 14.3%" in rows[1], rows[1]
+
+        # malformed digest meta must not break the query (digest fallback drops,
+        # url still counts; deliveries-only stays excluded).
+        conn = db.connect(populated)
+        db.set_meta(conn, db.DIGEST_PENDING, "not json")
+        conn.close()
+        pm2 = read_metrics(populated)
+        assert pm2 == {"closed_ok": 1, "closed_total": 6,
+                       "approvals": 7, "rejected": 1}, pm2
+
+        # delivery criterion helper: deliveries row OR digest entry for that event.
+        assert digest_pending(populated, digestok) == []
+        conn = db.connect(populated)
+        db.set_meta(conn, db.DIGEST_PENDING, json.dumps([
+            {"kind": "progress", "event_id": 42, "body": "进展 42"},
+            {"kind": "progress", "event_id": 43, "body": "进展 43"},
+        ], ensure_ascii=False))
+        conn.close()
+        assert [e["event_id"] for e in digest_pending(populated, 42)] == [42]
+        assert len(digest_pending(populated)) == 2
+        assert digest_pending(populated, 99) == []
+        print("metrics selftest OK: 读不到回退待测 / 空库 0/0 / "
+              "url·digest 两种 PR 判据 2/6、1/7 / deliveries-only 不再算 / digest 投递口径")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 0
@@ -652,13 +738,17 @@ def write_report(results: list[dict], path: Path) -> None:
         "- 崩溃恢复：假 hermes 卡住 → `taskkill /F /T` → 心跳停在最后一拍 → 重启的 worker 在",
         "  `serve()` 启动和每次空闲时调用 `db.requeue_stale()`，租约过期后把行放回 `pending`，",
         "  第二次尝试用会立刻返回的假 hermes 跑完 → `done`。",
-        "  注意「deliveries 仍 1 条」有一半是**结构性保证**：`add_delivery` 在 `handle()` 返回之后才调用，"
-        "被 kill 的 attempt 根本没机会写投递。fence 本身（旧 attempt 晚到被拒）由 `db.py` 的 selftest 覆盖，"
+        "  投递口径（#147 之后）：一次结果的投递 = `deliveries` 行 **或** meta `outbox:digest_pending`",
+        "  里该 event 的条目（progress 先攒着）；`sent_count` 只算真正发出去的，digest drain 后才计。",
+        "  注意「投递仍 1 条」有一半是**结构性保证**：`add_delivery` 在 `handle()` 返回之后才调用，",
+        "被 kill 的 attempt 根本没机会写投递。fence 本身（旧 attempt 晚到被拒）由 `db.py` 的 selftest 覆盖，",
         "**本演练没有覆盖它**。",
         "- 假死恢复：见 `--zombie` 输出；仍然没有「续租预算」，卡死的 attempt 会一直持有租约，"
         "直到 `worker._handler_budget`（5160s）到期后主线程放弃等待、按 attempts 放回 pending，"
         "或者子进程自己超时（900s/1500s）。两种情况都远在 3 分钟之外。",
         "- 重复灌入：`events.dedupe_key` 是 `UNIQUE` + `INSERT OR IGNORE`，三次 enqueue 只有第一次落行。",
+        "  投递口径同崩溃恢复：`deliveries` 行 或 meta `outbox:digest_pending` 里该 event 的条目；",
+        "  analyze 演练的结果是 progress，停在 digest 待发，所以实际发出 0 次（drain 后才计）。",
         "",
         "```sql",
         "-- 任意时刻自查（把 wick.db 换成你的库）",
