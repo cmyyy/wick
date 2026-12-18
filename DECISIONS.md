@@ -15,7 +15,7 @@
 | 3 | **演示场景** | GitHub issue 自动处理（求职场景已废弃） |
 | 4 | **issue 来源** | 自己仓库，开发中真实积累 ≥10 条；Hermes 上游二期 |
 | 5 | **worker 形态** | 独立 Python 进程，开机自启 |
-| 6 | **数据模型** | 三张表：events / deliveries / approvals |
+| 6 | **数据模型** | 五张表：events / deliveries / approvals / meta / worker_leases |
 | 7 | **deferred 实现** | 土办法：写 approvals → run 结束 → 批准后起新 run |
 | 8 | **MVP 范围** | 砍掉薄 Router |
 | 9 | **UI** | Hermes 桌面插件面板，能批准 / 拒绝 |
@@ -68,13 +68,15 @@ Hermes 上游 issue 放到二期——处理大仓库要先满足它的 AGENTS.m
 | 靠 cron 每分钟触发 | 浪费 LLM 调用，延迟最多 1 分钟，且不是事件驱动 |
 | **独立进程** ✅ | 只有一个进程要管，日志独立，崩了重启即可，和网关同样的开机自启方式 |
 
-### 6. 为什么三张表而不是一张
+### 6. 为什么五张表而不是一张
 
 状态机不同，塞一张表会得到一堆互斥的空字段：
 
 - `events`：pending → running → done / failed
 - `deliveries`：queued → sent / throttled / failed
 - `approvals`：waiting → approved / rejected / expired
+
+另外两张表不参与状态机，各有独立职责：`meta` 存键值元数据（轮询水位、心跳、统计计数、每日摘要暂存），`worker_leases` 是单行进程锁（`id=1`，持锁者续 `beat_at`，进程死了租约过期）。塞进上面任何一张表都会多出与那些行无关的列。
 
 去重键统一：`sha256(source_type + source_id)` 建唯一索引。
 

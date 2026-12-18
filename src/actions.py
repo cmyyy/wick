@@ -513,7 +513,7 @@ def _selftest() -> int:
     report = ("判定：已修复\n\n根因：actions.py 的兜底文案\n"
               "遗留问题：无\n下次跟进：无")
     cleaned = _pr_body({"summary": report, "files": ["a.py"], "diff": "+1/-0",
-                        "checks": "12/12"}, "b", "sha", 5, "a/b")
+                        "checks": "9/9"}, "b", "sha", 5, "a/b")
     for gone in ("判定：", "遗留问题：无", "下次跟进：无"):
         assert gone not in cleaned, f"记账行 {gone!r} 漏进了 PR body"
     assert "根因：actions.py 的兜底文案" in cleaned, "删记账行不能连带删说明"
@@ -521,7 +521,7 @@ def _selftest() -> int:
     # the file list may reach the body.
     assert "改动文件（" not in cleaned and "+1/-0" not in cleaned, cleaned[:400]
     assert "- `a.py`" not in cleaned, cleaned[:400]
-    assert "自检，12/12 项全绿" in cleaned
+    assert "自检，9/9 项全绿" in cleaned
     # #56: a run aimed at another checkout ran nothing. The body must carry the
     # skipped sentence and must not append "项全绿" to it -- that is the claim
     # the sentence exists to deny.
@@ -530,7 +530,7 @@ def _selftest() -> int:
          "checks": "未跑（目标仓库不是本仓库，没有可用的自检清单）—— 本次改动没有经过自动验证"},
         "b", "sha", 5, "a/b")
     assert "未跑（目标仓库不是本仓库" in skipped_body, skipped_body[:400]
-    assert "全绿" not in skipped_body and "12/12" not in skipped_body, skipped_body[:400]
+    assert "全绿" not in skipped_body and "9/9" not in skipped_body, skipped_body[:400]
     assert "没有经过自动验证" in skipped_body, skipped_body[:400]
     # A 遗留问题 that carries prose keeps the prose (label dropped), and the
     # word 遗留 in ordinary prose is not a key at all.

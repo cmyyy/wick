@@ -37,7 +37,7 @@ $ grep -rn "FIX_TIMEOUT + 4" src/
 - 崩溃恢复：假 hermes 卡住 → `taskkill /F /T` → 心跳停在最后一拍 → 重启的 worker 在
   `serve()` 启动和每次空闲时调用 `db.requeue_stale()`，租约过期后把行放回 `pending`，
   第二次尝试用会立刻返回的假 hermes 跑完 → `done`。
-  注意「deliveries 仍 1 条」有一半是**结构性保证**：`add_delivery` 在 `handle()` 返回之后才调用，被 kill 的 attempt 根本没机会写投递。fence 本身（旧 attempt 晚到被拒）由 `db.py` 的 selftest 覆盖，**本演练没有覆盖它** —— 要覆盖需慢 handler + 第二个 worker 抢租约。
+  注意「deliveries 仍 1 条」有一半是**结构性保证**：`add_delivery` 在 `handle()` 返回之后才调用，被 kill 的 attempt 根本没机会写投递。fence 本身（旧 attempt 晚到被拒）由 `db.py` 的 selftest 覆盖，**本演练没有覆盖它**。
 - 假死恢复：见 `--zombie` 输出；仍然没有「续租预算」，卡死的 attempt 会一直持有租约，直到 `worker._handler_budget`（5160s）到期后主线程放弃等待、按 attempts 放回 pending，或者子进程自己超时（900s/1500s）。两种情况都远在 3 分钟之外。
 - 重复灌入：`events.dedupe_key` 是 `UNIQUE` + `INSERT OR IGNORE`，三次 enqueue 只有第一次落行。
 

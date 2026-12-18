@@ -1140,8 +1140,8 @@ def _alarm(conn, source_id: str, title: str) -> int | None:
 
     It rides the ordinary queue instead of a direct delivery on purpose: the
     outbox, its retries and its "gave up" state are what already make a message
-    arrive. No `kind` field exists yet (the C ticket), so none is invented here:
-    the alarm is a normal event whose payload is its own text.
+    arrive. The alarm is a normal event whose payload is its own text; `_result_kind`
+    classifies self_alarm as `needs_you` (#147/#158), so no per-event kind is needed.
     """
     event_id, created = db.enqueue(conn, SELF_ALARM, source_id,
                                    {"title": title, "text": title})
