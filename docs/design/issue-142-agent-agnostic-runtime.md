@@ -68,8 +68,7 @@ worker 不再 poll / scan，CI 失败和依赖更新就没有生产者了。可�
 **D. 砍 poll 会改掉自检清单，验收 2 的「13 项」就保不住。** `CHECKS` 现在 13 项
 （`src/agent.py:46-60`），其中一项是 `src/sources/github.py`（`src/agent.py:49`）；
 README 也写 13/13（`README.md:104`）。把 poll 删了，这一项要么变成空壳，要么删掉变 12。
-建议用一个 adapter 自检换掉它，保持 13 项——否则验收 2 自相矛盾。顺带：
-`AGENTS.md:28` 的「12 项」过期了，实际是 13（本文不改 AGENTS.md，避免混入无关改动）。
+建议用一个 adapter 自检换掉它，保持 13 项——否则验收 2 自相矛盾。
 
 **E. `context(files)` 没有调用点，也补不上「past messages」。** 协议里定义了它，但方案
 正文没有说谁调用、`files` 是什么、返回值注入哪一段。更关键的是：`hermes -z` 没有会话
