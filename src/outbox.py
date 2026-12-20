@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -92,8 +93,31 @@ def digest_message(conn: sqlite3.Connection, entries: list[dict]) -> str:
         for row in conn.execute(
                 f"SELECT id, source_id FROM events WHERE id IN ({marks})", tuple(ids)):
             labels[row["id"]] = row["source_id"]
-    lines = [f"[wick] 进展摘要：{len(entries)} 件"]
-    for entry in entries:
+
+    # #200: one event contributes one line. A fix run emits several progress
+    # notices for the same event (completion, "已提 PR", resume verdict); fold
+    # them so the digest stays scannable. Prefer the entry carrying a PR link
+    # (last one if several), otherwise fall back to the first entry.
+    def has_pr(entry: dict) -> bool:
+        body = str(entry.get("body") or "")
+        return bool(re.search(r"/pull/\d+", body)
+                    or re.search(r"已提 PR[：:]\s*https?://", body))
+
+    groups: dict[object, list[dict]] = {}
+    order: list[object] = []
+    for idx, entry in enumerate(entries):
+        eid = entry.get("event_id")
+        key = eid if isinstance(eid, int) else ("entry", idx)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(entry)
+
+    lines = [f"[wick] 进展摘要：{len(order)} 件"]
+    for key in order:
+        group = groups[key]
+        with_pr = [e for e in group if has_pr(e)]
+        entry = with_pr[-1] if with_pr else group[0]
         body = str(entry.get("body") or "").strip().splitlines()
         text = " ".join(body[0].split()) if body else "（无正文）"
         eid = entry.get("event_id")
@@ -393,6 +417,35 @@ def _selftest() -> int:
     assert flush_digest(conn) is not None
     assert drain(conn, now_dt=later, send_fn=send_mine)["sent"] == 1
     assert "cmyyy/wick#701" in got[-1][1], got[-1][1]
+
+    # 2c. #200: several progress entries for one event fold into one line; a
+    #     PR link wins (last one if several), otherwise the first entry stays.
+    conn = db.connect(":memory:")
+    eid_a, _ = db.enqueue(conn, "github_issue", "cmyyy/wick#191", {"title": "A"})
+    eid_b, _ = db.enqueue(conn, "github_issue", "cmyyy/wick#192", {"title": "B"})
+    assert eid_a is not None and eid_b is not None
+    folded = [
+        {"event_id": eid_a, "body": "#191 完成 · 3 个文件 +4/-4"},
+        {"event_id": eid_a, "body": "已提 PR：https://github.com/cmyyy/wick/pull/193"},
+        {"event_id": eid_a, "body": "判定：已修复"},
+        {"event_id": eid_b, "body": "#192 完成 · 2 个文件 +1/-1"},
+        {"event_id": eid_b, "body": "收尾完成：没有改动"},
+    ]
+    msg = digest_message(conn, folded)
+    lines = msg.splitlines()
+    assert lines[0] == "[wick] 进展摘要：2 件", lines[0]
+    assert lines[1] == "- cmyyy/wick#191 · 已提 PR：https://github.com/cmyyy/wick/pull/193", lines[1]
+    assert lines[2] == "- cmyyy/wick#192 · #192 完成 · 2 个文件 +1/-1", lines[2]
+    # Multiple PR entries: the last one wins. A bare PR URL in the body counts too.
+    multi = digest_message(conn, [
+        {"event_id": eid_a, "body": "已提 PR：https://github.com/cmyyy/wick/pull/1"},
+        {"event_id": eid_a, "body": "见 https://github.com/cmyyy/wick/pull/2 的说明"},
+        {"event_id": eid_b, "body": "没提 PR"},
+    ])
+    ml = multi.splitlines()
+    assert ml[0] == "[wick] 进展摘要：2 件", ml
+    assert ml[1] == "- cmyyy/wick#191 · 见 https://github.com/cmyyy/wick/pull/2 的说明", ml[1]
+    assert ml[2] == "- cmyyy/wick#192 · 没提 PR", ml[2]
 
     # 3. Backoff is exponential and capped (asserting the formula, not the
     # default: WICK_BACKOFF_BASE may legitimately be tuned from the environment).
