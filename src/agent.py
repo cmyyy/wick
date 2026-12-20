@@ -55,6 +55,7 @@ CHECKS = [
     ["src/progress.py"],
     ["src/cli.py", "selftest"],
     ["src/outbox.py"],
+    ["src/board.py", "--selftest"],
     ["eval/run.py", "--selftest"],
     ["eval/check-report.py", "--selftest"],
 ]
