@@ -1,14 +1,15 @@
-"""wick board: a small, read-only HTML view of wick.db (#202, #204).
+"""wick board: a small, read-only HTML view of wick.db (#202, #204, #206).
 
-Three blocks, refreshed by a plain `<meta refresh>` every 30 seconds:
+Two-pane monitor, refreshed by a plain `<meta refresh>` every 30 seconds:
 
-- 进度: the last 20 business events (self_alarm excluded) by updated_at, each
-  with a status badge, title, PR anchor and local time; the latest alarm sits
-  on its own line underneath.
-- 待批准: approvals still in `waiting`, with the CLI command to decide them.
-- 概览: worker heartbeat age, poll last ok, event counts, spend / budget and
-  the 30-day human-decision count as key-value rows -- read through cli.py's
-  own helpers so the values cannot drift from `cli.py status`.
+- header: worker heartbeat, poll last ok, today's spend / cap, render time.
+- 待批准条: green when nothing waits, yellow listing waiting approvals with
+  the CLI command that decides them (the page has no buttons).
+- 进度 · 最近 12 件: last 12 business events (self_alarm excluded) by
+  updated_at, each with a status badge, title, source_id, PR anchor and
+  local + relative time.
+- sidebar: today's spend (bar + 7-local-day history), last 5 decisions, last
+  3 failures, newest self_alarm.
 
 The connection is opened with SQLite's `mode=ro` URI and `query_only=ON`: the
 board never creates or writes the database, and there is no approval button in
@@ -27,7 +28,7 @@ import os
 import re
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -41,6 +42,7 @@ DEFAULT_DB = Path(os.environ.get("WICK_DB") or (Path.home() / ".wick" / "wick.db
 DEFAULT_PORT = 8765
 BIND_HOST = "127.0.0.1"
 REFRESH_SECONDS = 30
+PROGRESS_LIMIT = 12
 
 # Only a real http(s) PR URL becomes a link. The approval detail stores the
 # URL the worker got back from `gh pr create` in `url`.
@@ -123,19 +125,145 @@ def _relative_time(dt: datetime) -> str:
     return f"{int(seconds // 86400)} 天前"
 
 
+def _clip(text: str, limit: int) -> str:
+    """One-line text clipped with an ellipsis; never multi-line."""
+    flat = " ".join(str(text).split())
+    if len(flat) <= limit:
+        return flat
+    return flat[: limit - 1] + "…"
+
+
+def _split_label(line: str) -> tuple[str, str]:
+    parts = line.split(None, 1)
+    if len(parts) == 2:
+        return parts[0], parts[1]
+    return (parts[0], "") if parts else ("", "")
+
+
+# ------------------------------------------------------------------ header
+
+def _heartbeat_pill_html(conn: sqlite3.Connection | None) -> str:
+    if conn is None:
+        return '<span class="pill"><span class="dot bad"></span>worker 未知 · 心跳 未知</span>'
+    import worker
+    try:
+        beat = worker.read_heartbeat(conn)
+    except Exception:  # noqa: BLE001 - the header must still render
+        beat = None
+    if beat is None:
+        return '<span class="pill"><span class="dot bad"></span>worker 未知 · 心跳 未知</span>'
+    age = max(0.0, (datetime.now(timezone.utc) - beat["at"]).total_seconds())
+    alive = age <= worker.HEARTBEAT_STALE
+    dot = "dot" if alive else "dot bad"
+    state = "alive" if alive else "STALE"
+    age_text = f"{age:.0f}s" if age < 60 else f"{age / 60:.1f}m"
+    return (f'<span class="pill"><span class="{dot}"></span>'
+            f'worker {state} · 心跳 {age_text}</span>')
+
+
+def _poll_pill_html(conn: sqlite3.Connection | None) -> str:
+    if conn is None:
+        return '<span class="pill">poll 未知</span>'
+    import cli
+    import worker
+    try:
+        last = worker.read_last_ok(conn, worker.POLL_OK_KEY)
+    except Exception:  # noqa: BLE001
+        last = None
+    if last is None:
+        return '<span class="pill">poll 未知 · 没有成功记录</span>'
+    age = max(0.0, (datetime.now(timezone.utc) - last).total_seconds())
+    return f'<span class="pill">poll ok · {html.escape(cli._fmt_ok_age(age))}</span>'
+
+
+def _today_spend_pill_html(conn: sqlite3.Connection | None) -> str:
+    if conn is None:
+        return '<span class="pill">今日 —</span>'
+    import cli
+    import worker
+    try:
+        state = worker.budget_state(conn)
+    except Exception:  # noqa: BLE001 - bad budget config must not blank the page
+        return '<span class="pill">今日 配置错误</span>'
+    cap = cli._fmt_cap(state["amount"], state["currency"])
+    return f'<span class="pill">今日 ${state["spent"]:.2f} / {html.escape(cap)}</span>'
+
+
+# ------------------------------------------------------------ pending strip
+
+def _approval_counts(conn: sqlite3.Connection | None) -> tuple[int, int]:
+    rows = _query(
+        conn,
+        "SELECT status, COUNT(*) c FROM approvals "
+        "WHERE status IN ('approved','rejected') GROUP BY status",
+    )
+    counts = {str(row["status"]): int(row["c"]) for row in rows}
+    return counts.get("approved", 0), counts.get("rejected", 0)
+
+
+def _human_decisions(conn: sqlite3.Connection | None) -> int:
+    if conn is None:
+        return 0
+    try:
+        from cli import _decisions_line
+        _, value = _split_label(str(_decisions_line(conn)))
+        match = re.search(r"(\d+)\s*次", value)
+        return int(match.group(1)) if match else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _need_html(conn: sqlite3.Connection | None) -> str:
+    waiting = _query(
+        conn,
+        "SELECT id, action, detail FROM approvals WHERE status='waiting' ORDER BY id",
+    )
+    approved, rejected = _approval_counts(conn)
+    human = _human_decisions(conn)
+    stats = (f"没有等待中的审批 · 已批 {approved} · 已拒 {rejected} · "
+             f"近 30 天人工决定 {human} 次")
+    if not waiting:
+        return ('<div class="need" id="need">'
+                '<span class="tag">无需批准</span>'
+                f'<span>{html.escape(stats)}</span></div>')
+
+    lines = []
+    for row in waiting:
+        detail = _detail(row["detail"])
+        title = detail.get("title") or detail.get("pr_title") or "（无标题）"
+        aid = row["id"]
+        lines.append(
+            '<div class="need-line">'
+            f'#{html.escape(str(aid))} · {html.escape(str(row["action"]))} · '
+            f'{html.escape(str(title))}　'
+            f'<code>python src/cli.py approve {html.escape(str(aid))}</code>'
+            "</div>"
+        )
+    hint = ('<div class="need-hint">批准：'
+            '<code>python src/cli.py approve &lt;id&gt;</code>　拒绝：'
+            '<code>python src/cli.py reject &lt;id&gt;</code></div>')
+    return ('<div class="need attention" id="need">'
+            '<span class="tag">需要批准</span>'
+            '<div class="need-body">'
+            + "\n".join(lines) + "\n" + hint +
+            "</div></div>")
+
+
+# ----------------------------------------------------------------- progress
+
 def _event_badge(status: str, approvals: list[tuple[str, dict]]) -> tuple[str, str]:
     """Status badge text and CSS class, checked in the order the issue fixes."""
     if any(a_status == "waiting" for a_status, _ in approvals):
-        return "待批准", "badge-wait"
+        return "待批准", "wait"
     if any(_pr_url(detail) for _, detail in approvals):
-        return "已提 PR", "badge-pr"
+        return "已提 PR", "pr"
     if status == "failed":
-        return "失败", "badge-fail"
+        return "失败", "fail"
     if status == "running":
-        return "进行中", "badge-run"
+        return "进行中", "run"
     if status == "pending":
-        return "排队", "badge-muted"
-    return "完成", "badge-muted"
+        return "排队", "done"
+    return "完成", "done"
 
 
 def _progress_row_html(row, approvals: list[tuple[str, dict]]) -> str:
@@ -164,7 +292,7 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]]) -> str:
     if ts is not None:
         time_html = (
             f'<time class="when" datetime="{safe_raw}" title="{safe_raw}">'
-            f'<span class="local">{html.escape(_short_local(ts))}</span> '
+            f'<b>{html.escape(_short_local(ts))}</b><br>'
             f'<span class="rel">{html.escape(_relative_time(ts))}</span></time>'
         )
     else:
@@ -172,12 +300,12 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]]) -> str:
 
     return (
         '<div class="row progress-row">'
-        f'<span class="badge {badge_cls}">{html.escape(badge_text)}</span>'
-        f'<span class="title" title="{html.escape(title, quote=True)}">'
-        f'{html.escape(title)}</span>'
-        f'<span class="sid">{html.escape(source_id)}</span>'
+        f'<span><span class="badge {badge_cls}">{html.escape(badge_text)}</span></span>'
+        f'<span><div class="title" title="{html.escape(title, quote=True)}">'
+        f'{html.escape(title)}</div>'
+        f'<div class="sub">{html.escape(source_id)}</div></span>'
         f'<span class="pr">{pr_html}</span>'
-        f'{time_html}'
+        f"{time_html}"
         "</div>"
     )
 
@@ -187,7 +315,8 @@ def _progress_html(conn: sqlite3.Connection | None) -> str:
         conn,
         "SELECT id, source_type, source_id, status, payload, updated_at "
         "FROM events WHERE source_type != 'self_alarm' "
-        "ORDER BY updated_at DESC, id DESC LIMIT 20",
+        "ORDER BY updated_at DESC, id DESC LIMIT ?",
+        (PROGRESS_LIMIT,),
     )
     if not rows:
         return '<p class="empty">（还没有事件）</p>'
@@ -209,6 +338,144 @@ def _progress_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
+# ----------------------------------------------------------------- sidebar
+
+def _spend_html(conn: sqlite3.Connection | None) -> str:
+    if conn is None:
+        return '<p class="empty">（数据库不存在或无法只读打开）</p>'
+    import cli
+    import db
+    import worker
+
+    today = db.spend_since(conn, db.day_cutoff())
+    week_cutoff = ((datetime.now(timezone.utc) - timedelta(days=7))
+                   .isoformat(timespec="seconds"))
+    week = db.spend_since(conn, week_cutoff)
+    try:
+        state = worker.budget_state(conn)
+    except Exception:  # noqa: BLE001
+        state = None
+    if state is not None:
+        spent = float(state["spent"])
+        cap = float(state["budget"])
+        cap_text = cli._fmt_cap(state["amount"], state["currency"])
+    else:
+        spent = float(today["cost"] or 0)
+        cap = 0.0
+        cap_text = "?"
+    pct = 0.0 if cap <= 0 else max(0.0, min(100.0, spent / cap * 100.0))
+    calls = int(today["calls"] or 0)
+    tokens = cli._fmt_tokens(today["tokens"])
+    week_cost = float(week["cost"] or 0)
+
+    # 7 local calendar days ending today, zero days included.
+    today_local = datetime.now().astimezone().date()
+    days = [today_local - timedelta(days=i) for i in range(6, -1, -1)]
+    day_set = set(days)
+    by_day: dict = {d: 0.0 for d in days}
+    start_local = datetime(days[0].year, days[0].month, days[0].day).astimezone()
+    start_utc = start_local.astimezone(timezone.utc).isoformat(timespec="seconds")
+    for row in _query(
+        conn,
+        "SELECT updated_at, cost_usd FROM events "
+        "WHERE status IN ('done','failed') AND updated_at >= ?",
+        (start_utc,),
+    ):
+        ts = _parse_ts(row["updated_at"])
+        if ts is None:
+            continue
+        day = ts.astimezone().date()
+        if day in day_set:
+            by_day[day] += float(row["cost_usd"] or 0)
+    peak = max(by_day.values()) if by_day else 0.0
+    cols = []
+    for day in days:
+        value = by_day[day]
+        height = 2
+        if peak > 0 and value > 0:
+            height = max(2, int(round(36 * value / peak)))
+        cls = "b top" if day == today_local else "b"
+        cols.append(
+            f'<div class="d"><div class="{cls}" style="height:{height}px"></div>'
+            f'<div class="l">{day.day}</div></div>'
+        )
+    return (
+        '<div class="spend">'
+        f'<span class="num">${spent:.2f}</span>'
+        f'<span class="cap">/ {html.escape(cap_text)} 上限</span>'
+        "</div>"
+        f'<div class="bar"><i style="width:{pct:.1f}%"></i></div>'
+        f'<div class="note">{calls} 次调用 · {html.escape(tokens)} tokens · '
+        f'近 7 天 ${week_cost:.2f}</div>'
+        f'<div class="days">{"".join(cols)}</div>'
+    )
+
+
+def _decisions_html(conn: sqlite3.Connection | None) -> str:
+    rows = _query(
+        conn,
+        "SELECT id, status, detail, decided_at FROM approvals "
+        "WHERE status IN ('approved','rejected') AND decided_at IS NOT NULL "
+        "ORDER BY decided_at DESC, id DESC LIMIT 5",
+    )
+    if not rows:
+        return '<p class="empty">（暂无决定）</p>'
+    today_local = datetime.now().astimezone().date()
+    out = []
+    for row in rows:
+        detail = _detail(row["detail"])
+        if str(row["status"]) == "approved":
+            label, cls = "已批", "y"
+        else:
+            label, cls = "已拒", "n"
+        number = detail.get("number")
+        title = str(detail.get("title") or detail.get("pr_title") or "（无标题）")
+        what = f"#{number} {title}" if number is not None else title
+        what = _clip(what, 26)
+        ts = _parse_ts(row["decided_at"])
+        if ts is not None:
+            local = ts.astimezone()
+            when = (local.strftime("%H:%M") if local.date() == today_local
+                    else local.strftime("%m-%d"))
+        else:
+            when = str(row["decided_at"] or "")
+        out.append(
+            '<div class="dec">'
+            f'<span class="verdict {cls}">{label}</span>'
+            f'<span class="what" title="{html.escape(what, quote=True)}">'
+            f'{html.escape(what)}</span>'
+            f'<span class="t">{html.escape(when)}</span>'
+            "</div>"
+        )
+    return "\n".join(out)
+
+
+def _failures_html(conn: sqlite3.Connection | None) -> str:
+    rows = _query(
+        conn,
+        "SELECT source_id, error, updated_at FROM events "
+        "WHERE status='failed' ORDER BY updated_at DESC, id DESC LIMIT 3",
+    )
+    if not rows:
+        return '<p class="empty">（暂无失败）</p>'
+    out = []
+    for row in rows:
+        error = str(row["error"] or "").strip()
+        first = error.splitlines()[0] if error else "（无错误信息）"
+        why = _clip(first, 42)
+        raw_ts = str(row["updated_at"])
+        ts = _parse_ts(raw_ts)
+        when = _short_local(ts) if ts is not None else raw_ts
+        who = f"{row['source_id']} · {when}"
+        out.append(
+            '<div class="fail">'
+            f'<div class="why">{html.escape(why)}</div>'
+            f'<div class="who">{html.escape(who)}</div>'
+            "</div>"
+        )
+    return "\n".join(out)
+
+
 def _alarm_html(conn: sqlite3.Connection | None) -> str:
     rows = _query(
         conn,
@@ -217,7 +484,7 @@ def _alarm_html(conn: sqlite3.Connection | None) -> str:
         "ORDER BY updated_at DESC, id DESC LIMIT 1",
     )
     if not rows:
-        return ""
+        return '<p class="empty">无</p>'
     row = rows[0]
     payload = _detail(row["payload"])
     title = str(payload.get("title") or "").strip() or str(row["source_id"])
@@ -225,215 +492,172 @@ def _alarm_html(conn: sqlite3.Connection | None) -> str:
     ts = _parse_ts(raw_ts)
     when = _short_local(ts) if ts is not None else raw_ts
     return (
-        '<p class="alarm">最近告警：'
-        f"{html.escape(title)} · "
-        f'<time title="{html.escape(raw_ts, quote=True)}">{html.escape(when)}</time>'
-        "</p>"
+        '<div class="alarm">'
+        f'<div>{html.escape(title)}</div>'
+        f'<div class="t">{html.escape(when)} · 最近一条</div>'
+        "</div>"
     )
 
 
-def _pending_html(conn: sqlite3.Connection | None) -> str:
-    rows = _query(
-        conn,
-        "SELECT id, action, detail FROM approvals WHERE status='waiting' ORDER BY id",
-    )
-    hint = ('<p class="hint">批准：<code>python src/cli.py approve &lt;id&gt;</code>'
-            '　拒绝：<code>python src/cli.py reject &lt;id&gt;</code></p>')
-    if not rows:
-        return '<p class="empty">（没有待批准项）</p>\n' + hint
-    lines = []
-    for row in rows:
-        detail = _detail(row["detail"])
-        title = detail.get("title") or detail.get("pr_title") or "（无标题）"
-        aid = row["id"]
-        lines.append(
-            '<div class="row approval-row">'
-            f'<span>#{html.escape(str(aid))} · '
-            f'{html.escape(str(row["action"]))} · '
-            f'{html.escape(str(title))}</span> · '
-            f'<code>python src/cli.py approve {html.escape(str(aid))}</code>'
-            "</div>"
-        )
-    return "\n".join(lines) + "\n" + hint
+# -------------------------------------------------------------------- page
 
-
-def _split_label(line: str) -> tuple[str, str]:
-    parts = line.split(None, 1)
-    if len(parts) == 2:
-        return parts[0], parts[1]
-    return (parts[0], "") if parts else ("", "")
-
-
-def _overview_rows(conn: sqlite3.Connection | None,
-                   db_path: Path) -> list[tuple[str, str]]:
-    if conn is None:
-        return [("", f"(数据库不存在或无法只读打开：{db_path})")]
-
-    from cli import (_budget_line, _decisions_line, _source_lines,
-                     _spend_line, _worker_line)  # reuse status's exact wording
-
-    rows: list[tuple[str, str]] = []
-
-    def add(producer) -> None:
-        try:
-            out = producer()
-        except Exception as exc:  # noqa: BLE001 - one bad line must not blank the page
-            rows.append(("", f"(读取失败：{exc})"))
-            return
-        if isinstance(out, (list, tuple)):
-            for line in out:
-                rows.append(_split_label(str(line)))
-        elif out:
-            rows.append(_split_label(str(out)))
-
-    add(lambda: _worker_line(conn))
-    add(lambda: _source_lines(conn))
-
-    try:
-        counts = conn.execute(
-            "SELECT status, COUNT(*) c FROM events GROUP BY status ORDER BY status"
-        ).fetchall()
-        if counts:
-            parts = ", ".join(f"{row['status']}={row['c']}" for row in counts)
-            rows.append(("events", parts))
-        else:
-            rows.append(("events", "(空)"))
-    except sqlite3.Error as exc:
-        rows.append(("events", f"(读取失败：{exc})"))
-
-    add(lambda: _spend_line(conn))
-    add(lambda: _decisions_line(conn))
-    add(lambda: _budget_line(conn))
-    return rows
-
-
-def _overview_html(conn: sqlite3.Connection | None, db_path: Path) -> str:
-    lines = []
-    for label, value in _overview_rows(conn, db_path):
-        if label == "worker":
-            match = re.match(r"^(alive|STALE)\s+(.*)$", value)
-            if match:
-                token = match.group(1)
-                cls = "badge-ok" if token == "alive" else "badge-bad"
-                value_html = (f'<span class="badge {cls}">{token}</span> '
-                              f"{html.escape(match.group(2))}")
-            else:
-                value_html = html.escape(value)
-        else:
-            value_html = html.escape(value)
-        lines.append(
-            '<div class="kv-row">'
-            f'<span class="label">{html.escape(label)}</span>'
-            f'<span class="value">{value_html}</span>'
-            "</div>"
-        )
-    return "\n".join(lines)
-
-
-def _worker_badge_html(conn: sqlite3.Connection | None) -> str:
-    if conn is None:
-        return '<span class="badge badge-muted">未知</span>'
-    from cli import _worker_line
-    try:
-        _, value = _split_label(str(_worker_line(conn)))
-    except Exception as exc:  # noqa: BLE001 - the header must still render
-        return f'<span class="badge badge-muted">{html.escape(str(exc))}</span>'
-    match = re.match(r"^(alive|STALE)\b", value)
-    if match:
-        token = match.group(1)
-        cls = "badge-ok" if token == "alive" else "badge-bad"
-        return f'<span class="badge {cls}">{token}</span>'
-    token = value.split()[0] if value.split() else "未知"
-    return f'<span class="badge badge-muted">{html.escape(token)}</span>'
+_CSS = """
+:root{
+  --bg:#f3f3f0; --panel:#fff; --ink:#15171a; --muted:#6a6f76; --line:#e2e3e5;
+  --accent:#1c5f8a; --ok:#1a7a53; --warn:#8a5a00; --bad:#a32a2a;
+  --mono:"Cascadia Mono",Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);
+  font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;
+  font-variant-numeric:tabular-nums;}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+header{display:flex;align-items:center;gap:16px;padding:12px 28px;
+  background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{font-weight:700;letter-spacing:.14em;font-size:13px;text-transform:uppercase}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok)}
+.dot.bad{background:var(--bad)}
+.sep{color:#c4c6c9}
+header .right{margin-left:auto;font-size:12.5px;color:var(--muted)}
+main{max-width:1240px;margin:0 auto;padding:22px 28px 48px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:24px;align-items:start}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:6px}
+.panel h2{margin:0;padding:12px 16px 10px;font-size:12px;letter-spacing:.1em;
+  text-transform:uppercase;color:var(--muted);font-weight:600;
+  border-bottom:1px solid var(--line)}
+.panel .body{padding:6px 16px 14px}
+.need{display:flex;align-items:center;gap:12px;padding:11px 16px;margin-bottom:20px;
+  border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:13.5px}
+.need .tag{font-weight:600;color:var(--ok);white-space:nowrap}
+.need.attention{border-color:#e3c27a;background:#fdf8ec;align-items:flex-start}
+.need.attention .tag{color:var(--warn)}
+.need-body{display:flex;flex-direction:column;gap:4px;min-width:0}
+.need-line{font-size:13px;overflow-wrap:anywhere}
+.need-hint{font-size:12.5px;color:var(--muted)}
+.need code,footer code,.foot code{font-family:var(--mono);font-size:12px}
+.row{display:grid;grid-template-columns:68px minmax(0,1fr) 96px 112px;gap:12px;
+  align-items:baseline;padding:9px 0;border-top:1px solid var(--line)}
+.row:first-child{border-top:0}
+.badge{display:inline-block;padding:1px 7px;border-radius:3px;font-size:11.5px;
+  font-weight:600;white-space:nowrap;text-align:center}
+.badge.pr{color:var(--ok);background:#e5f3ea;border:1px solid #c3dfcc}
+.badge.done{color:#4d5359;background:#eff0f1;border:1px solid #dcdfe2}
+.badge.fail{color:var(--bad);background:#f7e8e8;border:1px solid #e6c4c4}
+.badge.wait{color:var(--warn);background:#fbf0d9;border:1px solid #e8d3a2}
+.badge.run{color:var(--accent);background:#e8f0f5;border:1px solid #c5d8e4}
+.title{font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub{font-size:12px;color:var(--muted);font-family:var(--mono)}
+.pr{font-size:12.5px;font-weight:600}
+.when{font-size:12px;color:var(--muted);text-align:right;white-space:nowrap}
+.when b{font-weight:500;color:#3c4045}
+.spend{display:flex;align-items:baseline;gap:8px}
+.spend .num{font-size:22px;font-weight:650}
+.spend .cap{color:var(--muted);font-size:12.5px}
+.bar{height:6px;border-radius:3px;background:#e9eaec;margin:9px 0 6px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--accent)}
+.days{display:flex;align-items:flex-end;gap:6px;height:52px;margin-top:12px}
+.days .d{flex:1;display:flex;flex-direction:column;justify-content:flex-end;
+  align-items:center;gap:3px}
+.days .b{width:100%;background:#c9d3da;border-radius:2px}
+.days .b.top{background:var(--accent)}
+.days .l{font-size:10px;color:var(--muted)}
+.note{font-size:12px;color:var(--muted);margin:10px 0 0}
+.dec{display:grid;grid-template-columns:44px 1fr auto;gap:8px;font-size:12.5px;
+  padding:7px 0;border-top:1px solid var(--line);align-items:baseline}
+.dec:first-child{border-top:0}
+.dec .verdict{font-weight:600}
+.dec .verdict.y{color:var(--ok)}
+.dec .verdict.n{color:var(--bad)}
+.dec .what{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#33383d}
+.dec .t{color:var(--muted);font-size:11.5px;white-space:nowrap}
+.fail{font-size:12.5px;padding:7px 0;border-top:1px solid var(--line)}
+.fail:first-child{border-top:0}
+.fail .why{color:var(--bad);overflow-wrap:anywhere}
+.fail .who{color:var(--muted);font-size:12px}
+.alarm{font-size:12.5px;padding:4px 0}
+.alarm .t{color:var(--muted);font-size:11.5px}
+.empty{color:var(--muted);font-size:12.5px}
+.foot{margin-top:20px;font-size:12px;color:var(--muted)}
+"""
 
 
 def render_page(db_path: Path | str) -> str:
     path = Path(db_path)
     conn = connect_ro(path)
     try:
-        worker_badge = _worker_badge_html(conn)
+        heartbeat = _heartbeat_pill_html(conn)
+        poll = _poll_pill_html(conn)
+        today_pill = _today_spend_pill_html(conn)
+        need = _need_html(conn)
         progress = _progress_html(conn)
+        spend = _spend_html(conn)
+        decisions = _decisions_html(conn)
+        failures = _failures_html(conn)
         alarm = _alarm_html(conn)
-        pending = _pending_html(conn)
-        overview = _overview_html(conn, path)
     finally:
         if conn is not None:
             conn.close()
     rendered_at = datetime.now().strftime("%H:%M:%S")
-    alarm_html = f"\n{alarm}" if alarm else ""
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="refresh" content="{REFRESH_SECONDS}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>wick board</title>
-<style>
-html {{ background: #f1f3f5; }}
-body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0 auto;
-  padding: 1.25rem 1.5rem 2rem; max-width: 1000px; color: #222; }}
-h1 {{ font-size: 1.4rem; margin: 0; }}
-h2 {{ font-size: 1.05rem; margin: 0 0 .5rem; }}
-.topbar {{ display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }}
-.topbar .meta {{ color: #666; font-size: .85rem; }}
-.card {{ background: #fff; border: 1px solid #ddd; border-radius: 8px;
-  padding: .85rem 1rem; margin-top: 1rem; }}
-.row {{ padding: .25rem 0; }}
-.progress-row {{ display: flex; align-items: center; gap: .6rem;
-  padding: .45rem 0; border-bottom: 1px solid #eee; }}
-.progress-row:last-child {{ border-bottom: none; }}
-.badge {{ display: inline-block; padding: .08rem .5rem; border-radius: 999px;
-  font-size: .75rem; font-weight: 600; white-space: nowrap;
-  border: 1px solid transparent; }}
-.badge-wait {{ background: #fff3e0; color: #b45309; border-color: #f5c78a; }}
-.badge-pr {{ background: #e8f5e9; color: #1b5e20; border-color: #a5d6a7; }}
-.badge-fail {{ background: #fdecea; color: #b71c1c; border-color: #ef9a9a; }}
-.badge-run {{ background: #e3f2fd; color: #0d47a1; border-color: #90caf9; }}
-.badge-muted {{ background: #eceff1; color: #455a64; border-color: #cfd8dc; }}
-.badge-ok {{ background: #e8f5e9; color: #1b5e20; border-color: #a5d6a7; }}
-.badge-bad {{ background: #fdecea; color: #b71c1c; border-color: #ef9a9a; }}
-.title {{ flex: 1 1 auto; min-width: 0; overflow: hidden;
-  text-overflow: ellipsis; white-space: nowrap; }}
-.sid {{ font-family: ui-monospace, Consolas, monospace; font-size: .75rem;
-  color: #777; white-space: nowrap; }}
-.pr {{ white-space: nowrap; font-size: .85rem; }}
-.pr a {{ color: #0b65c2; text-decoration: none; }}
-.pr a:hover {{ text-decoration: underline; }}
-.when {{ font-family: ui-monospace, Consolas, monospace; font-size: .78rem;
-  color: #555; white-space: nowrap; }}
-.when .rel {{ color: #888; }}
-.alarm {{ color: #666; font-size: .85rem; margin: .5rem .25rem 0; }}
-.approval-row {{ border-bottom: 1px dashed #eee; }}
-.approval-row code {{ font-family: ui-monospace, Consolas, monospace;
-  font-size: .8rem; }}
-.kv-row {{ display: flex; gap: .75rem; padding: .2rem 0; font-size: .88rem; }}
-.kv-row .label {{ flex: 0 0 90px; color: #555; font-weight: 600; }}
-.kv-row .value {{ flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }}
-.kv-row .value .badge {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }}
-.empty {{ color: #777; }}
-.hint {{ color: #555; font-size: .9rem; }}
-</style>
+<title>wick · monitor</title>
+<style>{_CSS}</style>
 </head>
 <body>
-<header class="topbar">
-<h1>wick 看板</h1>
-{worker_badge}
-<span class="meta">每 {REFRESH_SECONDS} 秒自动刷新</span>
-<span class="meta">渲染时间 {rendered_at}</span>
+<header>
+<span class="brand">wick</span>
+{heartbeat}
+<span class="sep">/</span>
+{poll}
+<span class="sep">/</span>
+{today_pill}
+<span class="right">每 {REFRESH_SECONDS} 秒刷新 · 渲染 {rendered_at}</span>
 </header>
-<section class="card" id="progress">
-<h2>进度</h2>
+<main>
+{need}
+<div class="grid">
+<section class="panel" id="progress">
+<h2>进度 · 最近 {PROGRESS_LIMIT} 件</h2>
+<div class="body">
 {progress}
-</section>{alarm_html}
-<section class="card" id="approvals">
-<h2>待批准</h2>
-{pending}
+</div>
 </section>
-<section class="card" id="overview">
-<h2>概览</h2>
-{overview}
+<aside style="display:flex;flex-direction:column;gap:16px">
+<section class="panel" id="spend">
+<h2>今日花费</h2>
+<div class="body">
+{spend}
+</div>
 </section>
-<p class="empty">只读看板：每 {REFRESH_SECONDS} 秒自动刷新，不带审批按钮；批准仍走 CLI。</p>
+<section class="panel" id="decisions">
+<h2>最近决定</h2>
+<div class="body">
+{decisions}
+</div>
+</section>
+<section class="panel" id="failures">
+<h2>最近失败</h2>
+<div class="body">
+{failures}
+</div>
+</section>
+<section class="panel" id="alarm">
+<h2>告警</h2>
+<div class="body">
+{alarm}
+</div>
+</section>
+</aside>
+</div>
+<p class="foot">只读 · 每 {REFRESH_SECONDS} 秒自动刷新 · 批准走 <code>python src/cli.py approve &lt;id&gt;</code></p>
+</main>
 </body>
 </html>
 """
@@ -488,7 +712,8 @@ def _selftest() -> int:
             missing = root / "missing.db"
             missing_html = render_page(missing)
             assert not missing.exists(), "看板不该创建数据库文件"
-            for marker in ("进度", "待批准", "概览", "python src/cli.py approve"):
+            for marker in ("进度 · 最近 12 件", "今日花费", "最近决定", "最近失败",
+                           "告警", "无需批准", "python src/cli.py approve"):
                 assert marker in missing_html, (marker, missing_html)
 
             # Empty DB (schema present, no rows) renders without writing.
@@ -497,7 +722,9 @@ def _selftest() -> int:
             empty_before = digest(empty)
             empty_html = render_page(empty)
             assert digest(empty) == empty_before, "空库渲染改动了数据库文件"
-            for marker in ("进度", "待批准", "概览", "没有待批准项"):
+            for marker in ("进度 · 最近 12 件", "无需批准", "没有等待中的审批",
+                           "已批 0 · 已拒 0", "近 30 天人工决定 0 次",
+                           "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>'):
                 assert marker in empty_html, (marker, empty_html)
             assert "最近告警" not in empty_html
 
@@ -554,7 +781,7 @@ def _selftest() -> int:
             ev3 = dbmod.claim_next(conn, "board-selftest")
             assert ev3 is not None and ev3["id"] == e_fail
             assert dbmod.finish_event(conn, e_fail, "failed", "board-selftest",
-                                      ev3["attempts"], "boom")
+                                      ev3["attempts"], "第一行错误\n第二行不该出现")
 
             e_run, _ = dbmod.enqueue(conn, "manual", "正在跑", {"title": "正在跑"})
             ev4 = dbmod.claim_next(conn, "board-selftest-2")
@@ -567,19 +794,49 @@ def _selftest() -> int:
             assert aid_rej is not None
             dbmod.decide_approval(conn, aid_rej, False)
 
-            # 25 older events exercise the LIMIT 20 progress list.
+            # Four old decided approvals: exercise the LIMIT 5 decisions list
+            # and the 已批 count without inflating the 30-day human count.
+            for i in range(1, 5):
+                conn.execute(
+                    "INSERT INTO approvals (event_id, action, detail, status, created_at, decided_at) "
+                    "VALUES (NULL, '提 PR', ?, 'approved', ?, ?)",
+                    (json.dumps({"number": 100 + i, "title": f"旧决定-{i}"},
+                                ensure_ascii=False),
+                     f"2021-01-0{i}T00:00:00+00:00",
+                     f"2021-01-0{i}T00:00:00+00:00"),
+                )
+
+            # A yesterday event contributes to the 7-day chart but not today.
+            yesterday_local = (datetime.now().astimezone() - timedelta(days=1))
+            yesterday_noon = yesterday_local.replace(hour=12, minute=0, second=0,
+                                                    microsecond=0)
+            conn.execute(
+                "INSERT INTO events (dedupe_key, source_type, source_id, payload, status, "
+                "created_at, updated_at, cost_usd) VALUES (?, 'manual', '昨日花费', '{}', "
+                "'done', ?, ?, ?)",
+                ("selftest-yesterday-cost", yesterday_noon.astimezone(timezone.utc).isoformat(),
+                 yesterday_noon.astimezone(timezone.utc).isoformat(), 0.50),
+            )
+
+            # Three older failures: only the newest 3 failures are shown.
+            for i in range(1, 4):
+                stamp = f"2020-01-0{i}T00:00:00+00:00"
+                conn.execute(
+                    "INSERT INTO events (dedupe_key, source_type, source_id, payload, status, "
+                    "created_at, updated_at, error) VALUES (?, 'manual', ?, '{}', 'failed', ?, ?, ?)",
+                    (f"selftest-fail-{i}", f"old-fail-{i}", stamp, stamp, f"旧失败 {i}"),
+                )
+
+            # 25 older events exercise the LIMIT 12 progress list.
             for i in range(25):
                 dbmod.enqueue(conn, "manual", f"bulk-{i:02d}", {"title": f"批量 {i}"})
             conn.execute(
                 "UPDATE events SET updated_at='2020-01-01T00:00:00+00:00' "
                 "WHERE source_id LIKE 'bulk-%'"
             )
-            conn.execute(
-                "UPDATE events SET status='done' WHERE source_id='bulk-10'"
-            )
 
             # Alarms stay out of the progress list; only the newest one shows
-            # on the dedicated alarm line.
+            # in the sidebar alarm panel.
             e_alarm_old, _ = dbmod.enqueue(
                 conn, "self_alarm", "poll:recovered",
                 {"title": "GitHub 轮询:recovered"})
@@ -603,8 +860,10 @@ def _selftest() -> int:
 
             for marker in (
                 "<meta http-equiv=\"refresh\" content=\"30\">",
-                "<h2>进度</h2>", "<h2>待批准</h2>", "<h2>概览</h2>",
-                "wick 看板", "每 30 秒自动刷新", "渲染时间",
+                '<span class="brand">wick</span>',
+                "进度 · 最近 12 件", "今日花费", "最近决定", "最近失败", "告警",
+                "每 30 秒刷新", "渲染",
+                "worker alive", "心跳", "poll ok ·", "今日 $0.12 / $5.00",
                 "cmyyy/wick#10", "cmyyy/wick#11",
                 "有 PR 那条", "等待批准的活",
                 "失败的活", "正在跑", "排队的活",
@@ -612,38 +871,51 @@ def _selftest() -> int:
                 'href="https://github.com/cmyyy/wick/pull/4242"',
                 'title="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242</a>",
-                "https://github.com/cmyyy/wick/pull/4242",
-                "最近告警：GitHub 轮询:down:SSL",
+                "GitHub 轮询:down:SSL", "· 最近一条",
+                '<div class="need attention" id="need">',
                 f"#{aid_wait} · 提 PR · 等待批准的标题",
                 f"python src/cli.py approve {aid_wait}",
                 "python src/cli.py approve &lt;id&gt;",
-                "alive", "poll", "last ok", "events",
-                "spend", "$0.12", "budget", "未超",
-                "近 30 天人工决定 2 次",
-                '<span class="label">worker</span>',
-                '<span class="label">poll</span>',
-                '<span class="label">events</span>',
-                '<span class="label">spend</span>',
-                '<span class="label">decisions</span>',
-                '<span class="label">budget</span>',
+                # Spend panel: bar, calls/tokens/week, 7-day chart with today lit.
+                '<span class="num">$0.12</span>',
+                "/ $5.00 上限",
+                "2 次调用 · 1.2k tokens · 近 7 天 $0.62",
+                'style="width:2.4%"',
+                'class="b top"',
+                # Decisions: approved + rejected + old rows up to the limit.
+                'class="verdict y">已批<',
+                'class="verdict n">已拒<',
+                "被驳回", "旧决定-4",
+                # Failures: first line only, newest failures.
+                "第一行错误", "失败的活 ·",
+                # Footer
+                "只读 · 每 30 秒自动刷新 · 批准走",
             ):
                 assert marker in data_html, (marker, data_html)
-            assert data_html.count('class="row progress-row"') == 20, \
-                data_html.count('class="row progress-row"')
-            progress_block = data_html.split('<section class="card" id="progress"', 1)[1] \
+
+            progress_block = data_html.split('<section class="panel" id="progress">', 1)[1] \
                 .split("</section>", 1)[0]
+            assert data_html.count('class="row progress-row"') == 12, \
+                data_html.count('class="row progress-row"')
+            assert "bulk-24" in data_html and "bulk-17" not in data_html
             assert "GitHub 轮询" not in progress_block, progress_block
             assert "self_alarm" not in progress_block, progress_block
             assert "GitHub 轮询:recovered" not in data_html
-            assert "<pre" not in data_html, "概览不该还是 pre"
+            assert "第二行不该出现" not in data_html
+            assert "old-fail-1" not in data_html
+            assert data_html.count('class="fail"') == 3, data_html.count('class="fail"')
+            assert data_html.count('class="dec"') == 5, data_html.count('class="dec"')
+            assert "旧决定-1" not in data_html
+            assert data_html.count('class="d"') == 7, data_html.count('class="d"')
+            assert "已批 5 · 已拒 1 · 近 30 天人工决定 2 次" not in data_html
             assert re.search(r'<time[^>]*title="\d{4}-\d{2}-\d{2}T[^"]+"', data_html), \
                 "时间缺少完整 ISO title"
             assert re.search(r"\d{2}-\d{2} \d{2}:\d{2}", data_html), "时间缺少本地短格式"
             assert "刚刚" in data_html and "天前" in data_html, "缺少相对时间"
-            assert "bulk-10" in data_html and "bulk-09" not in data_html
             low = data_html.lower()
             assert "<script" not in low and "<form" not in low and "<button" not in low, \
                 "看板不该有脚本或审批按钮"
+            assert "gradient" not in low, "不该用渐变"
 
             # Real HTTP GET on loopback, and only loopback.
             server = BoardServer(data, 0)
@@ -660,7 +932,9 @@ def _selftest() -> int:
                 assert resp.status == 200, resp.status
                 assert resp.getheader("Content-Type", "").startswith("text/html"), \
                     resp.getheader("Content-Type")
-                assert "进度" in body and "待批准" in body and "概览" in body
+                for marker in ("进度 · 最近 12 件", "今日花费", "最近决定",
+                               "最近失败", "告警"):
+                    assert marker in body, marker
                 assert "https://github.com/cmyyy/wick/pull/4242" in body
                 hc.request("GET", "/nope")
                 missing_resp = hc.getresponse()
@@ -673,7 +947,17 @@ def _selftest() -> int:
                 thread.join(timeout=10)
             assert digest(data) == data_before, "HTTP GET 改动了数据库文件"
 
-            # Heartbeat staleness also renders (STALE) without writing.
+            # Settling the last waiting approval turns the banner green.
+            conn = dbmod.connect(data)
+            dbmod.decide_approval(conn, aid_wait, True)
+            conn.close()
+            settled_html = render_page(data)
+            assert '<div class="need" id="need">' in settled_html, settled_html
+            assert 'class="need attention"' not in settled_html
+            assert '<span class="tag">无需批准</span>' in settled_html
+            assert "已批 6 · 已拒 1 · 近 30 天人工决定 3 次" in settled_html, settled_html
+
+            # Heartbeat staleness also renders (STALE) with a bad dot.
             conn = dbmod.connect(data)
             old_stamp = (datetime.now(timezone.utc)
                          - timedelta(seconds=worker_mod.HEARTBEAT_STALE + 5)
@@ -682,16 +966,18 @@ def _selftest() -> int:
                            f"board-selftest#1|fix|{old_stamp}")
             conn.close()
             stale_html = render_page(data)
-            assert "STALE" in stale_html and "alive" not in stale_html, stale_html
-            assert 'class="badge badge-bad">STALE<' in stale_html, stale_html
+            assert "worker STALE" in stale_html and "worker alive" not in stale_html, \
+                stale_html
+            assert '<span class="dot bad"></span>' in stale_html, stale_html
     finally:
         if original_daily is None:
             os.environ.pop("WICK_DAILY_BUDGET", None)
         else:
             os.environ["WICK_DAILY_BUDGET"] = original_daily
 
-    print("board.py selftest OK: 空库与有数据渲染 / 进度徽章与 PR 锚文本、告警行 / "
-          "概览键值 / 只绑 127.0.0.1 / 只读不写库")
+    print("board.py selftest OK: 两栏布局 / 待批准条绿黄两态 / 侧栏花费+7 天柱图、"
+          "最近决定、最近失败、告警 / 进度 12 条与 self_alarm 过滤 / "
+          "只绑 127.0.0.1 / 只读不写库")
     return 0
 
 

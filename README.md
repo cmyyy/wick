@@ -66,7 +66,7 @@ GitHub 上至少有 5 个同赛道项目（都叫 nightshift 或含这个词：`
 
 这一节只做一件事：从空环境走到「一条事件跑完、审批出现过」。命令在 Git Bash / macOS / Linux 下可直接复制，PowerShell 里把 `export X=Y` 换成 `$env:X="Y"`。每段命令后面写了预期输出——对不上，就是卡在这一步。
 
-**没有 Hermes 插件要装。** wick 只起普通进程：worker 是 `worker.py`。看状态用 `python src/cli.py status`；只读看板（进度 / 待批准 / 概览）用 `python src/board.py` 起，浏览器打开 `http://127.0.0.1:8765/`。
+**没有 Hermes 插件要装。** wick 只起普通进程：worker 是 `worker.py`。看状态用 `python src/cli.py status`；只读看板（两栏监控：待批准条 + 进度 + 花费/最近决定/最近失败/告警）用 `python src/board.py` 起，浏览器打开 `http://127.0.0.1:8765/`。
 
 ### 0. 安装
 
@@ -230,7 +230,7 @@ python src/cli.py approve 1
 
 批准只把行改成 `approved`；真正 commit / push / 开 PR 的是 worker 的下一轮（`worker.process_approvals`，`worker.py:431`），前提是 `gh auth` 和投递目标都已配好。执行完再跑 `python src/cli.py approvals --all`，会看到 `(已执行 <时间>)`。
 
-只读看板（进度 / 待批准 / 概览）用 `python src/board.py` 起，浏览器打开 `http://127.0.0.1:8765/`；换端口用 `--port`，指库用 `--db`（默认 `WICK_DB` 或 `~/.wick/wick.db`）。它只绑 `127.0.0.1`，页面上没有审批按钮，批准仍走上面的 CLI。
+只读看板（两栏监控：待批准条 + 进度 + 花费/最近决定/最近失败/告警）用 `python src/board.py` 起，浏览器打开 `http://127.0.0.1:8765/`；换端口用 `--port`，指库用 `--db`（默认 `WICK_DB` 或 `~/.wick/wick.db`）。它只绑 `127.0.0.1`，页面上没有审批按钮，批准仍走上面的 CLI。
 
 > **这一节按 README 走过一遍（2026-12-07）**：Windows 11 + Git Bash + Python 3.14.9 / SQLite 3.53.1，用临时 DB（不碰 `~/.wick/wick.db`）。`python src/agent.py --checks` 是 13/13、31 秒；`status` / `enqueue` / `outbox.py --drain` / worker 心跳 / `panel` 的 HTTP 200 都和上面的预期一致。唯一被替身替换的是模型调用（`WICK_HERMES_BIN` 指向假 hermes），完整命令和输出记在 [`docs/DEMO.md`](./docs/DEMO.md) 的「排练记录」。真机上把假 hermes 换回 `hermes` 就是第一段演示。
 
