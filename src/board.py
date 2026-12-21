@@ -100,6 +100,64 @@ def _query(conn: sqlite3.Connection | None, sql: str, params=()) -> list:
         return []
 
 
+def _worker_alive(conn: sqlite3.Connection | None) -> bool:
+    if conn is None:
+        return False
+    import worker
+    try:
+        beat = worker.read_heartbeat(conn)
+    except Exception:  # noqa: BLE001 - a bad row must not break the stream
+        return False
+    if beat is None:
+        return False
+    age = max(0.0, (datetime.now(timezone.utc) - beat["at"]).total_seconds())
+    return age <= worker.HEARTBEAT_STALE
+
+
+def _state_fingerprint(conn: sqlite3.Connection | None) -> tuple:
+    """Only the state the page renders -- heartbeat/lease writes stay out.
+
+    `PRAGMA data_version` changes on any commit, so the worker's 5s heartbeat
+    made the board reload every 5s. Hashing the visible blocks means only a
+    change to events/approvals/spend/alive actually pushes `data: reload`.
+    """
+    if conn is None:
+        return ("missing",)
+    import db
+
+    def event_state(where: str) -> tuple:
+        rows = _query(
+            conn,
+            "SELECT COUNT(*) c, MAX(updated_at) m, "
+            "COALESCE(SUM(status='pending'), 0) sp, "
+            "COALESCE(SUM(status='running'), 0) sr, "
+            "COALESCE(SUM(status='done'), 0) sd, "
+            "COALESCE(SUM(status='failed'), 0) sf "
+            f"FROM events WHERE {where}",
+        )
+        if not rows:
+            return (None,) * 6
+        r = rows[0]
+        return (int(r["c"]), r["m"], int(r["sp"]), int(r["sr"]),
+                int(r["sd"]), int(r["sf"]))
+
+    business = event_state("source_type != 'self_alarm'")
+    alarm = event_state("source_type = 'self_alarm'")
+    approvals = _query(
+        conn,
+        "SELECT COUNT(*) c, MAX(decided_at) d, MAX(executed_at) e FROM approvals",
+    )
+    if approvals:
+        ap = (int(approvals[0]["c"]), approvals[0]["d"], approvals[0]["e"])
+    else:
+        ap = (None, None, None)
+    try:
+        spend = float(db.spend_since(conn, db.day_cutoff())["cost"] or 0)
+    except sqlite3.Error:
+        spend = None
+    return (business, alarm, ap, spend, _worker_alive(conn))
+
+
 def _parse_ts(raw) -> datetime | None:
     text = str(raw or "").strip()
     if not text:
@@ -160,8 +218,10 @@ def _heartbeat_pill_html(conn: sqlite3.Connection | None) -> str:
     dot = "dot" if alive else "dot bad"
     state = "alive" if alive else "STALE"
     age_text = f"{age:.0f}s" if age < 60 else f"{age / 60:.1f}m"
+    safe_beat = html.escape(beat["at"].isoformat(), quote=True)
     return (f'<span class="pill"><span class="{dot}"></span>'
-            f'worker {state} · 心跳 {age_text}</span>')
+            f'worker {state} · 心跳 '
+            f'<span data-beat="{safe_beat}">{age_text}</span></span>')
 
 
 def _poll_pill_html(conn: sqlite3.Connection | None) -> str:
@@ -176,7 +236,10 @@ def _poll_pill_html(conn: sqlite3.Connection | None) -> str:
     if last is None:
         return '<span class="pill">poll 未知 · 没有成功记录</span>'
     age = max(0.0, (datetime.now(timezone.utc) - last).total_seconds())
-    return f'<span class="pill">poll ok · {html.escape(cli._fmt_ok_age(age))}</span>'
+    safe_last = html.escape(last.isoformat(), quote=True)
+    return (f'<span class="pill">poll ok · '
+            f'<span data-ok-age="{safe_last}">'
+            f'{html.escape(cli._fmt_ok_age(age))}</span></span>')
 
 
 def _today_spend_pill_html(conn: sqlite3.Connection | None) -> str:
@@ -294,7 +357,7 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]]) -> str:
     ts = _parse_ts(raw_ts)
     if ts is not None:
         time_html = (
-            f'<time class="when" datetime="{safe_raw}" title="{safe_raw}">'
+            f'<time class="when" datetime="{safe_raw}" data-rel title="{safe_raw}">'
             f'<b>{html.escape(_short_local(ts))}</b><br>'
             f'<span class="rel">{html.escape(_relative_time(ts))}</span></time>'
         )
@@ -588,6 +651,42 @@ main{max-width:1240px;margin:0 auto;padding:22px 28px 48px}
 
 _SCRIPT = """<script>
 (function () {
+  function secs(iso) {
+    var t = Date.parse(iso);
+    if (isNaN(t)) return null;
+    return Math.max(0, (Date.now() - t) / 1000);
+  }
+  function relText(s) {
+    if (s < 60) return "刚刚";
+    if (s < 3600) return Math.floor(s / 60) + " 分钟前";
+    if (s < 86400) return Math.floor(s / 3600) + " 小时前";
+    return Math.floor(s / 86400) + " 天前";
+  }
+  function tick() {
+    var rels = document.querySelectorAll("[data-rel]");
+    for (var i = 0; i < rels.length; i++) {
+      var s = secs(rels[i].getAttribute("datetime"));
+      if (s === null) continue;
+      var el = rels[i].querySelector(".rel") || rels[i];
+      el.textContent = relText(s);
+    }
+    var beats = document.querySelectorAll("[data-beat]");
+    for (var j = 0; j < beats.length; j++) {
+      var bs = secs(beats[j].getAttribute("data-beat"));
+      if (bs === null) continue;
+      beats[j].textContent = bs < 60 ? Math.round(bs) + "s" : (bs / 60).toFixed(1) + "m";
+    }
+    var oks = document.querySelectorAll("[data-ok-age]");
+    for (var k = 0; k < oks.length; k++) {
+      var os = secs(oks[k].getAttribute("data-ok-age"));
+      if (os === null) continue;
+      oks[k].textContent = os < 90 ? os.toFixed(0) + "s ago"
+        : os < 5400 ? (os / 60).toFixed(0) + "m ago"
+        : (os / 3600).toFixed(1) + "h ago";
+    }
+  }
+  tick();
+  setInterval(tick, 1000);
   if (!window.EventSource) return;
   var es = new EventSource("/events");
   es.onmessage = function () { location.reload(); };
@@ -694,11 +793,10 @@ class BoardHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _serve_events(self) -> None:
-        """SSE stream: one event per change committed by another connection.
+        """SSE stream: `data: reload` only when the visible state changes.
 
-        The read-only connection is kept open for the life of the stream so
-        SQLite's PRAGMA data_version can report commits made elsewhere; a
-        freshly opened connection always starts at the same value.
+        Heartbeat and lease writes touch meta/worker_leases, which are not in
+        the fingerprint, so an idle worker no longer reloads the page every 5s.
         """
         db_path = getattr(self.server, "db_path", DEFAULT_DB)
         self.send_response(200)
@@ -708,27 +806,24 @@ class BoardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         conn = None
-        last_version = None
+        last_fp = None
         last_ping = time.monotonic()
         try:
+            # Snapshot before saying "connected" so a write the client makes
+            # after reading that line cannot be folded into the baseline.
+            conn = connect_ro(db_path)
+            last_fp = _state_fingerprint(conn) if conn is not None else None
             self.wfile.write(b": connected\n\n")
             self.wfile.flush()
             while True:
                 if conn is None:
                     conn = connect_ro(db_path)
                     if conn is not None:
-                        try:
-                            last_version = conn.execute("PRAGMA data_version").fetchone()[0]
-                        except sqlite3.Error:
-                            conn.close()
-                            conn = None
+                        last_fp = _state_fingerprint(conn)
                 else:
-                    try:
-                        version = conn.execute("PRAGMA data_version").fetchone()[0]
-                    except sqlite3.Error:
-                        version = None
-                    if version is not None and version != last_version:
-                        last_version = version
+                    fp = _state_fingerprint(conn)
+                    if fp != last_fp:
+                        last_fp = fp
                         self.wfile.write(b"data: reload\n\n")
                         self.wfile.flush()
                 if time.monotonic() - last_ping >= SSE_HEARTBEAT_SECONDS:
@@ -978,6 +1073,10 @@ def _selftest() -> int:
                 "时间缺少完整 ISO title"
             assert re.search(r"\d{2}-\d{2} \d{2}:\d{2}", data_html), "时间缺少本地短格式"
             assert "刚刚" in data_html and "天前" in data_html, "缺少相对时间"
+            assert re.search(r'<time[^>]*\bdata-rel\b[^>]*>', data_html), \
+                "相对时间元素缺少 data-rel 属性"
+            assert 'data-beat="' in data_html and 'data-ok-age="' in data_html, \
+                "心跳/poll 时间缺少可重算的绝对时间属性"
             low = data_html.lower()
             assert "http-equiv=\"refresh\"" not in low, "页面不该再有 meta refresh"
             assert "30 秒" not in data_html, "文案里不该残留「30 秒」"
@@ -1062,6 +1161,72 @@ def _selftest() -> int:
                     raise AssertionError(f"5 秒内没读到 SSE data: reload: {exc!r}") from exc
                 assert saw_reload, "SSE 没推送 data: reload"
                 ec.close()
+
+                # Heartbeat/lease writes alone must not reload; alive -> stale
+                # flipping the fingerprint must push one reload.
+                hconn = dbmod.connect(sse_db)
+                dbmod.set_meta(hconn, worker_mod.HEARTBEAT_KEY,
+                               f"board-selftest#1|fix|{dbmod.now()}")
+                hconn.execute(
+                    "INSERT OR REPLACE INTO worker_leases "
+                    "(id, worker_id, pid, beat_at) VALUES (1, 'board-selftest#1', 1, ?)",
+                    (dbmod.now(),))
+                hconn.commit()
+                hconn.close()
+
+                ec2 = http.client.HTTPConnection(sse_host, sse_port, timeout=5)
+                ec2.request("GET", "/events")
+                eresp2 = ec2.getresponse()
+                assert eresp2.status == 200, eresp2.status
+                assert eresp2.readline().strip() == b": connected"
+                assert eresp2.readline().strip() == b""
+
+                wconn = sqlite3.connect(str(sse_db))
+                try:
+                    stamp = dbmod.now()
+                    wconn.execute(
+                        "UPDATE meta SET value=?, updated_at=? WHERE key=?",
+                        (f"board-selftest#1|fix|{stamp}", stamp,
+                         worker_mod.HEARTBEAT_KEY))
+                    wconn.execute(
+                        "UPDATE worker_leases SET beat_at=? WHERE id=1", (stamp,))
+                    wconn.commit()
+                finally:
+                    wconn.close()
+
+                ec2_sock = eresp2.fp.raw._sock
+                import select
+                readable, _, _ = select.select([ec2_sock], [], [], 3)
+                if readable:
+                    raise AssertionError(
+                        f"只写心跳就收到 SSE: {eresp2.readline()!r}")
+
+                stale_stamp = (datetime.now(timezone.utc)
+                               - timedelta(seconds=worker_mod.HEARTBEAT_STALE + 5)
+                               ).isoformat(timespec="seconds")
+                wconn = sqlite3.connect(str(sse_db))
+                try:
+                    wconn.execute(
+                        "UPDATE meta SET value=?, updated_at=? WHERE key=?",
+                        (f"board-selftest#1|fix|{stale_stamp}", dbmod.now(),
+                         worker_mod.HEARTBEAT_KEY))
+                    wconn.commit()
+                finally:
+                    wconn.close()
+                saw_stale_reload = False
+                try:
+                    while True:
+                        line = eresp2.readline()
+                        if not line:
+                            break
+                        if line.strip() == b"data: reload":
+                            saw_stale_reload = True
+                            break
+                except (socket.timeout, TimeoutError) as exc:
+                    raise AssertionError(
+                        f"alive→stale 没读到 SSE data: reload: {exc!r}") from exc
+                assert saw_stale_reload, "alive→stale 没推送 data: reload"
+                ec2.close()
             finally:
                 sse_server.shutdown()
                 sse_server.server_close()
