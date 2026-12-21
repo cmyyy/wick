@@ -1,6 +1,7 @@
 """wick board: a small, read-only HTML view of wick.db (#202, #204, #206).
 
-Two-pane monitor, refreshed by a plain `<meta refresh>` every 30 seconds:
+Two-pane monitor, refreshed by the page when a `/events` SSE stream reports
+that another connection changed the database:
 
 - header: worker heartbeat, poll last ok, today's spend / cap, render time.
 - 待批准条: green when nothing waits, yellow listing waiting approvals with
@@ -28,6 +29,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,7 +43,8 @@ config.load()
 DEFAULT_DB = Path(os.environ.get("WICK_DB") or (Path.home() / ".wick" / "wick.db"))
 DEFAULT_PORT = 8765
 BIND_HOST = "127.0.0.1"
-REFRESH_SECONDS = 30
+SSE_POLL_SECONDS = 1
+SSE_HEARTBEAT_SECONDS = 15
 PROGRESS_LIMIT = 12
 
 # Only a real http(s) PR URL becomes a link. The approval detail stores the
@@ -583,6 +586,14 @@ main{max-width:1240px;margin:0 auto;padding:22px 28px 48px}
 .foot{margin-top:20px;font-size:12px;color:var(--muted)}
 """
 
+_SCRIPT = """<script>
+(function () {
+  if (!window.EventSource) return;
+  var es = new EventSource("/events");
+  es.onmessage = function () { location.reload(); };
+})();
+</script>"""
+
 
 def render_page(db_path: Path | str) -> str:
     path = Path(db_path)
@@ -605,7 +616,6 @@ def render_page(db_path: Path | str) -> str:
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="refresh" content="{REFRESH_SECONDS}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>wick · monitor</title>
 <style>{_CSS}</style>
@@ -618,7 +628,7 @@ def render_page(db_path: Path | str) -> str:
 {poll}
 <span class="sep">/</span>
 {today_pill}
-<span class="right">每 {REFRESH_SECONDS} 秒刷新 · 渲染 {rendered_at}</span>
+<span class="right">实时更新 · 渲染 {rendered_at}</span>
 </header>
 <main>
 {need}
@@ -656,8 +666,9 @@ def render_page(db_path: Path | str) -> str:
 </section>
 </aside>
 </div>
-<p class="foot">只读 · 每 {REFRESH_SECONDS} 秒自动刷新 · 批准走 <code>python src/cli.py approve &lt;id&gt;</code></p>
+<p class="foot">只读 · 数据变化即刷新 · 批准走 <code>python src/cli.py approve &lt;id&gt;</code></p>
 </main>
+{_SCRIPT}
 </body>
 </html>
 """
@@ -667,7 +678,11 @@ class BoardHandler(BaseHTTPRequestHandler):
     server_version = "wick-board/1"
 
     def do_GET(self) -> None:
-        if urlsplit(self.path).path not in ("/", ""):
+        path = urlsplit(self.path).path
+        if path == "/events":
+            self._serve_events()
+            return
+        if path not in ("/", ""):
             self.send_error(404, "not found")
             return
         body = render_page(getattr(self.server, "db_path", DEFAULT_DB)).encode("utf-8")
@@ -677,6 +692,55 @@ class BoardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _serve_events(self) -> None:
+        """SSE stream: one event per change committed by another connection.
+
+        The read-only connection is kept open for the life of the stream so
+        SQLite's PRAGMA data_version can report commits made elsewhere; a
+        freshly opened connection always starts at the same value.
+        """
+        db_path = getattr(self.server, "db_path", DEFAULT_DB)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        self.close_connection = True
+        conn = None
+        last_version = None
+        last_ping = time.monotonic()
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while True:
+                if conn is None:
+                    conn = connect_ro(db_path)
+                    if conn is not None:
+                        try:
+                            last_version = conn.execute("PRAGMA data_version").fetchone()[0]
+                        except sqlite3.Error:
+                            conn.close()
+                            conn = None
+                else:
+                    try:
+                        version = conn.execute("PRAGMA data_version").fetchone()[0]
+                    except sqlite3.Error:
+                        version = None
+                    if version is not None and version != last_version:
+                        last_version = version
+                        self.wfile.write(b"data: reload\n\n")
+                        self.wfile.flush()
+                if time.monotonic() - last_ping >= SSE_HEARTBEAT_SECONDS:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_ping = time.monotonic()
+                time.sleep(SSE_POLL_SECONDS)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
 
 
 class BoardServer(ThreadingHTTPServer):
@@ -859,10 +923,12 @@ def _selftest() -> int:
             assert digest(data) == data_before, "有数据渲染改动了数据库文件"
 
             for marker in (
-                "<meta http-equiv=\"refresh\" content=\"30\">",
+                "实时更新 · 渲染",
                 '<span class="brand">wick</span>',
                 "进度 · 最近 12 件", "今日花费", "最近决定", "最近失败", "告警",
-                "每 30 秒刷新", "渲染",
+                "渲染",
+                'new EventSource("/events")',
+                "location.reload()",
                 "worker alive", "心跳", "poll ok ·", "今日 $0.12 / $5.00",
                 "cmyyy/wick#10", "cmyyy/wick#11",
                 "有 PR 那条", "等待批准的活",
@@ -889,7 +955,7 @@ def _selftest() -> int:
                 # Failures: first line only, newest failures.
                 "第一行错误", "失败的活 ·",
                 # Footer
-                "只读 · 每 30 秒自动刷新 · 批准走",
+                "只读 · 数据变化即刷新 · 批准走",
             ):
                 assert marker in data_html, (marker, data_html)
 
@@ -913,8 +979,11 @@ def _selftest() -> int:
             assert re.search(r"\d{2}-\d{2} \d{2}:\d{2}", data_html), "时间缺少本地短格式"
             assert "刚刚" in data_html and "天前" in data_html, "缺少相对时间"
             low = data_html.lower()
-            assert "<script" not in low and "<form" not in low and "<button" not in low, \
-                "看板不该有脚本或审批按钮"
+            assert "http-equiv=\"refresh\"" not in low, "页面不该再有 meta refresh"
+            assert "30 秒" not in data_html, "文案里不该残留「30 秒」"
+            assert low.count("<script") == 1 and "</script>" in low, "页面应只有一个内联 SSE script"
+            assert "<form" not in low and "<button" not in low, \
+                "看板不该有审批按钮"
             assert "gradient" not in low, "不该用渐变"
 
             # Real HTTP GET on loopback, and only loopback.
@@ -947,6 +1016,57 @@ def _selftest() -> int:
                 thread.join(timeout=10)
             assert digest(data) == data_before, "HTTP GET 改动了数据库文件"
 
+            # Real SSE stream: headers, `: connected`, and `data: reload`
+            # once another connection writes to the database.
+            sse_db = root / "sse.db"
+            conn = dbmod.connect(sse_db)
+            dbmod.enqueue(conn, "manual", "sse-0", {"title": "SSE 测试"})
+            conn.commit()
+            conn.close()
+            sse_server = BoardServer(sse_db, 0)
+            sse_host = str(sse_server.server_address[0])
+            sse_port = int(sse_server.server_address[1])
+            sse_thread = threading.Thread(target=sse_server.serve_forever, daemon=True)
+            sse_thread.start()
+            try:
+                ec = http.client.HTTPConnection(sse_host, sse_port, timeout=5)
+                ec.request("GET", "/events")
+                eresp = ec.getresponse()
+                assert eresp.status == 200, eresp.status
+                assert eresp.getheader("Content-Type", "").startswith("text/event-stream"), \
+                    eresp.getheader("Content-Type")
+                assert eresp.getheader("Cache-Control") == "no-store", \
+                    eresp.getheader("Cache-Control")
+                first = eresp.readline()
+                assert first.strip() == b": connected", first
+                assert eresp.readline().strip() == b"", "connected 注释后应有空行"
+
+                wconn = sqlite3.connect(str(sse_db))
+                try:
+                    wconn.execute("UPDATE events SET status='done' WHERE source_id='sse-0'")
+                    wconn.commit()
+                finally:
+                    wconn.close()
+
+                import socket
+                saw_reload = False
+                try:
+                    while True:
+                        line = eresp.readline()
+                        if not line:
+                            break
+                        if line.strip() == b"data: reload":
+                            saw_reload = True
+                            break
+                except (socket.timeout, TimeoutError) as exc:
+                    raise AssertionError(f"5 秒内没读到 SSE data: reload: {exc!r}") from exc
+                assert saw_reload, "SSE 没推送 data: reload"
+                ec.close()
+            finally:
+                sse_server.shutdown()
+                sse_server.server_close()
+                sse_thread.join(timeout=10)
+
             # Settling the last waiting approval turns the banner green.
             conn = dbmod.connect(data)
             dbmod.decide_approval(conn, aid_wait, True)
@@ -977,7 +1097,7 @@ def _selftest() -> int:
 
     print("board.py selftest OK: 两栏布局 / 待批准条绿黄两态 / 侧栏花费+7 天柱图、"
           "最近决定、最近失败、告警 / 进度 12 条与 self_alarm 过滤 / "
-          "只绑 127.0.0.1 / 只读不写库")
+          "只绑 127.0.0.1 / 只读不写库 / SSE 改库推送 data: reload")
     return 0
 
 
