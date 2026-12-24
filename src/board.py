@@ -114,6 +114,21 @@ def _worker_alive(conn: sqlite3.Connection | None) -> bool:
     return age <= worker.HEARTBEAT_STALE
 
 
+def _phase_state(conn: sqlite3.Connection | None) -> tuple:
+    """(event_id, phase) for the fingerprint; `since` stays out so a phase's
+    elapsed-time readout does not push SSE by itself."""
+    if conn is None:
+        return (None, None)
+    import worker
+    try:
+        phase = worker.read_phase(conn)
+    except Exception:  # noqa: BLE001 - a bad row must not break the stream
+        phase = None
+    if phase is None:
+        return (None, None)
+    return (phase["event_id"], phase["phase"])
+
+
 def _state_fingerprint(conn: sqlite3.Connection | None) -> tuple:
     """Only the state the page renders -- heartbeat/lease writes stay out.
 
@@ -155,7 +170,7 @@ def _state_fingerprint(conn: sqlite3.Connection | None) -> tuple:
         spend = float(db.spend_since(conn, db.day_cutoff())["cost"] or 0)
     except sqlite3.Error:
         spend = None
-    return (business, alarm, ap, spend, _worker_alive(conn))
+    return (business, alarm, ap, spend, _worker_alive(conn), _phase_state(conn))
 
 
 def _parse_ts(raw) -> datetime | None:
@@ -253,6 +268,70 @@ def _today_spend_pill_html(conn: sqlite3.Connection | None) -> str:
         return '<span class="pill">今日 配置错误</span>'
     cap = cli._fmt_cap(state["amount"], state["currency"])
     return f'<span class="pill">今日 ${state["spent"]:.2f} / {html.escape(cap)}</span>'
+
+
+# ---------------------------------------------------------------- now strip
+
+_PHASE_LABELS = {
+    "claim": "领取中",
+    "prompt": "模型处理中",
+    "checks": "跑自检中",
+    "approval": "写审批中",
+}
+
+
+def _elapsed_text(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds < 60:
+        return f"已 {int(seconds)} 秒"
+    if seconds < 3600:
+        return f"已 {int(seconds // 60)} 分钟"
+    return f"已 {int(seconds // 3600)} 小时"
+
+
+def _now_html(conn: sqlite3.Connection | None) -> str:
+    """Top-of-main line: what the worker is doing right now, in Chinese.
+
+    Reads meta `worker:phase`; an unknown/missing value, a finished phase, or
+    a stale worker all read as idle. The elapsed time uses `data-since` so
+    tick() can recount it every second without a page reload.
+    """
+    idle = '<div class="now muted">空闲：现在没有在处理的任务</div>'
+    if not _worker_alive(conn):
+        return idle
+    import worker
+    try:
+        phase = worker.read_phase(conn)
+    except Exception:  # noqa: BLE001 - a bad row must not blank the page
+        phase = None
+    if phase is None:
+        return idle
+    label = _PHASE_LABELS.get(str(phase["phase"]))
+    if label is None:
+        return idle
+
+    event_id = phase["event_id"]
+    rows = _query(conn, "SELECT source_id, payload FROM events WHERE id = ?",
+                  (event_id,))
+    if rows:
+        source_id = str(rows[0]["source_id"])
+        payload = _detail(rows[0]["payload"])
+        title = str(payload.get("title") or "").strip() or source_id
+    else:
+        source_id = f"事件 #{event_id}"
+        title = source_id
+    title = _clip(title, 30)
+
+    since = phase["since"]
+    elapsed = max(0.0, (datetime.now(timezone.utc) - since).total_seconds())
+    safe_since = html.escape(since.isoformat(), quote=True)
+    return (
+        '<div class="now">正在处理：'
+        f'{html.escape(source_id)}「{html.escape(title)}」· '
+        f'{html.escape(label)} · '
+        f'<span data-since="{safe_since}" title="{safe_since}">'
+        f'{html.escape(_elapsed_text(elapsed))}</span></div>'
+    )
 
 
 # ------------------------------------------------------------ pending strip
@@ -595,6 +674,9 @@ main{max-width:1240px;margin:0 auto;padding:22px 28px 48px}
   text-transform:uppercase;color:var(--muted);font-weight:600;
   border-bottom:1px solid var(--line)}
 .panel .body{padding:6px 16px 14px}
+.now{display:flex;align-items:center;gap:12px;padding:11px 16px;margin-bottom:20px;
+  border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:13.5px}
+.now.muted{color:var(--muted)}
 .need{display:flex;align-items:center;gap:12px;padding:11px 16px;margin-bottom:20px;
   border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:13.5px}
 .need .tag{font-weight:600;color:var(--ok);white-space:nowrap}
@@ -684,12 +766,30 @@ _SCRIPT = """<script>
         : os < 5400 ? (os / 60).toFixed(0) + "m ago"
         : (os / 3600).toFixed(1) + "h ago";
     }
+    var sines = document.querySelectorAll("[data-since]");
+    for (var m = 0; m < sines.length; m++) {
+      var ss = secs(sines[m].getAttribute("data-since"));
+      if (ss === null) continue;
+      sines[m].textContent = ss < 60 ? "已 " + Math.floor(ss) + " 秒"
+        : ss < 3600 ? "已 " + Math.floor(ss / 60) + " 分钟"
+        : "已 " + Math.floor(ss / 3600) + " 小时";
+    }
   }
   tick();
   setInterval(tick, 1000);
   if (!window.EventSource) return;
   var es = new EventSource("/events");
-  es.onmessage = function () { location.reload(); };
+  es.onmessage = function () {
+    fetch("/", { cache: "no-store" }).then(function (r) { return r.text(); }).then(function (t) {
+      var doc = new DOMParser().parseFromString(t, "text/html");
+      ["hdr", "main"].forEach(function (id) {
+        var fresh = doc.getElementById(id);
+        var cur = document.getElementById(id);
+        if (fresh && cur) cur.innerHTML = fresh.innerHTML;
+      });
+      tick();
+    }).catch(function () {});
+  };
 })();
 </script>"""
 
@@ -701,6 +801,7 @@ def render_page(db_path: Path | str) -> str:
         heartbeat = _heartbeat_pill_html(conn)
         poll = _poll_pill_html(conn)
         today_pill = _today_spend_pill_html(conn)
+        now = _now_html(conn)
         need = _need_html(conn)
         progress = _progress_html(conn)
         spend = _spend_html(conn)
@@ -720,7 +821,7 @@ def render_page(db_path: Path | str) -> str:
 <style>{_CSS}</style>
 </head>
 <body>
-<header>
+<header id="hdr">
 <span class="brand">wick</span>
 {heartbeat}
 <span class="sep">/</span>
@@ -729,7 +830,8 @@ def render_page(db_path: Path | str) -> str:
 {today_pill}
 <span class="right">实时更新 · 渲染 {rendered_at}</span>
 </header>
-<main>
+<main id="main">
+{now}
 {need}
 <div class="grid">
 <section class="panel" id="progress">
@@ -1023,7 +1125,6 @@ def _selftest() -> int:
                 "进度 · 最近 12 件", "今日花费", "最近决定", "最近失败", "告警",
                 "渲染",
                 'new EventSource("/events")',
-                "location.reload()",
                 "worker alive", "心跳", "poll ok ·", "今日 $0.12 / $5.00",
                 "cmyyy/wick#10", "cmyyy/wick#11",
                 "有 PR 那条", "等待批准的活",
@@ -1084,6 +1185,40 @@ def _selftest() -> int:
             assert "<form" not in low and "<button" not in low, \
                 "看板不该有审批按钮"
             assert "gradient" not in low, "不该用渐变"
+
+            # In-place SSE update: no full page reload, stable swap roots.
+            assert 'id="hdr"' in data_html and 'id="main"' in data_html, data_html
+            assert "location.reload" not in data_html, "页面仍会整页 reload"
+            assert 'fetch("/"' in data_html, "SSE 收到消息后应 fetch 首页"
+            assert "DOMParser" in data_html, "应解析新页面后局部替换"
+            assert "空闲" in data_html and "正在处理：" not in data_html, \
+                "没有 phase 时应显示空闲"
+
+            # 正在处理 line follows meta worker:phase; the Chinese phase
+            # labels render, and phase flips change the SSE fingerprint.
+            pconn = dbmod.connect(data)
+            worker_mod.set_phase(pconn, e_run, "checks")
+            fp_checks = _state_fingerprint(pconn)
+            checks_html = render_page(data)
+            assert "正在处理：" in checks_html and "跑自检中" in checks_html, checks_html
+            assert "正在跑" in checks_html, checks_html
+            assert 'data-since="' in checks_html, checks_html
+            worker_mod.set_phase(pconn, e_run, "prompt")
+            fp_prompt = _state_fingerprint(pconn)
+            assert fp_checks != fp_prompt, "指纹未随 phase 变化"
+            assert "模型处理中" in render_page(data)
+            worker_mod.set_phase(pconn, e_run, "done")
+            done_html = render_page(data)
+            assert "空闲" in done_html and "正在处理：" not in done_html, done_html
+            pconn.execute("DELETE FROM meta WHERE key=?", (worker_mod.PHASE_KEY,))
+            pconn.commit()
+            pconn.close()
+            no_phase_html = render_page(data)
+            assert "空闲" in no_phase_html and "正在处理：" not in no_phase_html, \
+                no_phase_html
+            # The phase fixtures above wrote meta rows themselves; rebaseline
+            # before checking the HTTP GET below stays read-only.
+            data_before = digest(data)
 
             # Real HTTP GET on loopback, and only loopback.
             server = BoardServer(data, 0)
