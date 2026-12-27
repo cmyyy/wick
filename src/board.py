@@ -49,6 +49,7 @@ SSE_POLL_SECONDS = 1
 SSE_HEARTBEAT_SECONDS = 15
 PROGRESS_LIMIT = 5
 EVENTS_PAGE_SIZE = 25
+EVENT_DAILY_DAYS = 30
 HEATMAP_WEEKS = 26
 DECISION_DAYS = 30
 AUTO_APPROVE_SINCE = "2026-12-16"
@@ -553,6 +554,7 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
         f'{html.escape(title)}</div>'
         f'<div class="sub">{html.escape(source_id)}</div></span>'
         f'<span class="pr">{pr_html}</span>'
+        '<span class="spacer"></span>'
         f"{time_html}"
         "</a>"
     )
@@ -599,7 +601,7 @@ def _events_with_approvals(conn: sqlite3.Connection | None):
     """All business events, newest first, with their approvals grouped."""
     rows = _query(
         conn,
-        "SELECT id, source_type, source_id, status, payload, updated_at "
+        "SELECT id, source_type, source_id, status, payload, created_at, updated_at "
         "FROM events WHERE source_type != 'self_alarm' "
         "ORDER BY updated_at DESC, id DESC",
     )
@@ -710,6 +712,102 @@ _FILTER_TO_BADGE = {
     "failed": "失败",
     "waiting": "待批准",
 }
+# Stacked distribution groups, in legend order. The CSS classes share the
+# badge palette (merged/closed/other grey, open/wait amber, fail red).
+EVENT_STATUS_GROUPS = (
+    ("merged", "已合并"),
+    ("open", "PR 开着"),
+    ("closed", "已关闭"),
+    ("fail", "失败"),
+    ("waiting", "待批准"),
+    ("other", "其他"),
+)
+_BADGE_TO_GROUP = {
+    "已合并": "merged",
+    "PR 开着": "open",
+    "已关闭": "closed",
+    "失败": "fail",
+    "待批准": "waiting",
+}
+_FILTER_TO_GROUP = {
+    "open": "open",
+    "merged": "merged",
+    "closed": "closed",
+    "failed": "fail",
+    "waiting": "waiting",
+}
+
+
+def _event_status_counts(rows, by_event, pr_states) -> dict[str, int]:
+    counts = {key: 0 for key, _ in EVENT_STATUS_GROUPS}
+    for row in rows:
+        badge_text, _ = _event_badge(
+            str(row["status"]), by_event.get(row["id"], []), pr_states)
+        counts[_BADGE_TO_GROUP.get(badge_text, "other")] += 1
+    return counts
+
+
+def _event_status_bar_html(counts: dict[str, int]) -> str:
+    total = sum(counts.values())
+    segments = []
+    if total > 0:
+        for key, _label in EVENT_STATUS_GROUPS:
+            count = counts.get(key, 0)
+            if count <= 0:
+                continue
+            pct = count * 100.0 / total
+            segments.append(
+                f'<span class="ev-status-seg {key}" style="width:{pct:.1f}%"></span>'
+            )
+    legend = " · ".join(
+        f"{label} {counts.get(key, 0)}" for key, label in EVENT_STATUS_GROUPS
+    )
+    return (
+        '<div class="ev-status">'
+        f'<div class="ev-status-bar" role="img" aria-label="事件状态分布">'
+        f'{"".join(segments)}</div>'
+        f'<div class="ev-status-legend">{legend}</div>'
+        '</div>'
+    )
+
+
+def _event_daily_html(rows, today: date | None = None) -> str:
+    """Last 30 local days of event creation, one bar per day."""
+    today_local = today or datetime.now().astimezone().date()
+    days = [
+        today_local - timedelta(days=EVENT_DAILY_DAYS - 1 - offset)
+        for offset in range(EVENT_DAILY_DAYS)
+    ]
+    counts: dict[date, int] = {day: 0 for day in days}
+    for row in rows:
+        ts = _parse_ts(row["created_at"])
+        if ts is None:
+            continue
+        day = ts.astimezone().date()
+        if day in counts:
+            counts[day] += 1
+    max_count = max(counts.values()) if counts else 0
+    bars = []
+    for day in days:
+        count = counts[day]
+        if count > 0 and max_count > 0:
+            height = max(6.0, count * 100.0 / max_count)
+            cls = "ev-day-bar"
+            style = f"height:{height:.1f}%"
+        else:
+            cls = "ev-day-bar zero"
+            style = "height:2px"
+        tip = f"{day.strftime('%m-%d')} · {count} 件"
+        bars.append(
+            f'<div class="ev-day" title="{html.escape(tip, quote=True)}">'
+            f'<span class="{cls}" style="{style}"></span></div>'
+        )
+    return (
+        '<div class="ev-daily-wrap">'
+        f'<div class="ev-daily-label">近 {EVENT_DAILY_DAYS} 天活动</div>'
+        f'<div class="ev-daily">{"".join(bars)}</div>'
+        '</div>'
+    )
 
 
 def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
@@ -720,6 +818,7 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
         page = 1
     rows, by_event = _events_with_approvals(conn)
     pr_states, _fetched_at = _pr_state_data(conn)
+    counts = _event_status_counts(rows, by_event, pr_states)
     if st == "all":
         filtered = rows
     else:
@@ -744,9 +843,12 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
     else:
         list_html = '<p class="empty">没有符合条件的记录</p>'
 
+    filter_counts = {"all": len(rows)}
+    for key, group in _FILTER_TO_GROUP.items():
+        filter_counts[key] = counts.get(group, 0)
     chips = "\n".join(
         '<a' + (' class="on"' if key == st else '')
-        + f' href="/events?st={key}">{label}</a>'
+        + f' href="/events?st={key}">{label} {filter_counts.get(key, 0)}</a>'
         for key, label in EVENT_FILTERS
     )
     prev_html = (
@@ -757,7 +859,16 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
         f'<a href="/events?st={st}&page={page + 1}">下一页 →</a>'
         if page < pages else '<span class="disabled">下一页 →</span>'
     )
+    overview = (
+        '<section class="panel" id="events-overview">'
+        f'<div class="body ev-overview">'
+        f'{_event_status_bar_html(counts)}'
+        f'{_event_daily_html(rows)}'
+        '</div></section>'
+    )
     body = (
+        '<div class="stack">'
+        f'{overview}'
         '<section class="panel" id="events-list">'
         f'<div class="chips">{chips}</div>'
         '<div class="events-bar">'
@@ -765,7 +876,9 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
         f'<span class="pager">{prev_html}{next_html}</span>'
         '</div>'
         f'<div class="body">{list_html}</div>'
+        f'<div class="pager pager-bottom">{prev_html}{next_html}</div>'
         '</section>'
+        '</div>'
     )
     return _subpage_html("活动", body)
 
@@ -1076,8 +1189,8 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
-def _decisions_html(conn: sqlite3.Connection | None) -> str:
-    """30-day decision stacked bar: auto / human-approved / rejected counts."""
+def _decision_bar_html(conn: sqlite3.Connection | None) -> str:
+    """30-day decision stacked bar + counts: auto / human / rejected."""
     rows = _query(
         conn,
         "SELECT status, detail, decided_at FROM approvals "
@@ -1110,8 +1223,15 @@ def _decisions_html(conn: sqlite3.Connection | None) -> str:
         f'<div class="dec-bar" role="img" aria-label="近 {DECISION_DAYS} 天决定构成">'
         f'{"".join(segments)}</div>'
         f'<div class="dec-legend">自动 {auto} · 人批 {human} · 驳回 {rejected}</div>'
-        '<a class="panel-more dec-more" href="/approvals">查看全部 →</a>'
     )
+
+
+def _decisions_html(conn: sqlite3.Connection | None) -> str:
+    """30-day decision stacked bar: auto / human-approved / rejected counts."""
+    bar = _decision_bar_html(conn)
+    if bar.startswith("<p "):
+        return bar
+    return bar + '<a class="panel-more dec-more" href="/approvals">查看全部 →</a>'
 
 
 def _failures_html(conn: sqlite3.Connection | None) -> str:
@@ -1572,6 +1692,9 @@ def _approvals_page_html(conn: sqlite3.Connection | None) -> str:
 
     body = (
         '<div class="stack">'
+        '<section class="panel" id="approval-share">'
+        '<h2>近 30 天决定占比</h2>'
+        f'<div class="body">{_decision_bar_html(conn)}</div></section>'
         '<section class="panel"><h2>等待中的</h2>'
         f'<div class="body">{waiting_body}</div></section>'
         '<section class="panel"><h2>最近的</h2>'
@@ -1918,6 +2041,25 @@ main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24p
 .heat-legend{display:flex;align-items:center;gap:3px;font-size:12px;
   color:var(--dim);white-space:nowrap}
 .heat-legend .heat-cell{display:inline-block}
+.ev-overview{padding:12px 16px 14px;display:flex;flex-direction:column;gap:12px}
+.ev-status{display:flex;flex-direction:column;gap:6px}
+.ev-status-bar{display:flex;height:16px;border-radius:4px;overflow:hidden;
+  background:#1a2431}
+.ev-status-seg{display:block;height:100%}
+.ev-status-seg.merged{background:#8fa3b8}
+.ev-status-seg.open{background:var(--amber)}
+.ev-status-seg.closed{background:var(--muted)}
+.ev-status-seg.fail{background:var(--red)}
+.ev-status-seg.waiting{background:#f0a92e}
+.ev-status-seg.other{background:#4a5a6b}
+.ev-status-legend{font-size:12px;color:var(--dim)}
+.ev-daily-wrap{display:flex;flex-direction:column;gap:4px}
+.ev-daily-label{font-size:12px;color:var(--dim)}
+.ev-daily{display:flex;align-items:flex-end;gap:3px;height:56px}
+.ev-day{flex:1;min-width:0;height:100%;display:flex;align-items:flex-end}
+.ev-day-bar{display:block;width:100%;border-radius:2px 2px 0 0;
+  background:var(--cyan);min-height:1px}
+.ev-day-bar.zero{background:#1b2532}
 .chips{display:flex;flex-wrap:wrap;gap:8px;padding:12px 16px 8px}
 .chips a{font-size:12.5px;padding:3px 10px;border-radius:999px;
   border:1px solid var(--line2);color:var(--muted);text-decoration:none}
@@ -1929,10 +2071,11 @@ main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24p
 .pager{display:flex;gap:10px}
 .pager a{color:var(--cyan)}
 .pager .disabled{color:var(--dim)}
+.pager-bottom{padding:4px 16px 12px;justify-content:flex-end}
 aside{display:flex;flex-direction:column;gap:16px}
 
-.row{display:grid;grid-template-columns:68px minmax(0,1fr) 72px 86px;gap:12px;
-  align-items:baseline;padding:9px 0;border-top:1px solid var(--line);
+.row{display:grid;grid-template-columns:64px minmax(0,1fr) 56px minmax(0,1fr) 76px;
+  gap:8px;align-items:baseline;padding:9px 0;border-top:1px solid var(--line);
   color:inherit;text-decoration:none}
 .row:first-child{border-top:0}
 .row:hover{background:rgba(255,255,255,.03)}
@@ -2877,17 +3020,17 @@ def _selftest() -> int:
                 events_failed.count('class="row progress-row"')
             assert "失败的活" in events_failed
             assert "等待批准的活" not in events_failed
-            assert '<a class="on" href="/events?st=failed">失败</a>' in events_failed
+            assert '<a class="on" href="/events?st=failed">失败 4</a>' in events_failed
             assert "等审批" in events_failed and "共 4 条 · 第 1 / 1 页" in events_failed
 
             events_waiting = render_events_page(data, "waiting", 1)
             assert "等待批准的活" in events_waiting
             assert "失败的活" not in events_waiting
-            assert '<a class="on" href="/events?st=waiting">等审批</a>' in events_waiting
+            assert '<a class="on" href="/events?st=waiting">等审批 1</a>' in events_waiting
 
             events_open = render_events_page(data, "open", 1)
             assert "有 PR 那条" in events_open
-            assert '<a class="on" href="/events?st=open">PR 开着</a>' in events_open
+            assert '<a class="on" href="/events?st=open">PR 开着 1</a>' in events_open
 
             events_merged = render_events_page(data, "merged", 1)
             assert "没有符合条件的记录" in events_merged, events_merged
@@ -2901,7 +3044,7 @@ def _selftest() -> int:
             assert events_p2.count('class="row progress-row"') == 9
             assert "bulk-24" in events_p1 and "bulk-24" not in events_p2
             assert "bulk-07" in events_p2 and "bulk-07" not in events_p1
-            assert '<a class="on" href="/events?st=all">全部</a>' in events_p1
+            assert '<a class="on" href="/events?st=all">全部 34</a>' in events_p1
             assert 'href="/events?st=all&page=2"' in events_p1
             assert 'href="/events?st=all&page=1"' in events_p2
             assert 'href="/event?id=' in events_p1
@@ -2909,10 +3052,34 @@ def _selftest() -> int:
             assert "共 34 条 · 第 1 / 2 页" in events_bad, events_bad
             assert "没有符合条件的记录" not in events_p1
 
+            # #240: /events 顶部状态分布条、近 30 天柱图、chips 计数、底部分页。
+            for marker in ("状态分布", 'class="ev-status-bar"',
+                           'class="ev-status-seg open"',
+                           'class="ev-status-seg fail"',
+                           'class="ev-status-seg waiting"',
+                           'class="ev-status-seg other"',
+                           "已合并 0 · PR 开着 1 · 已关闭 0 · 失败 4 · "
+                           "待批准 1 · 其他 28",
+                           "近 30 天活动", 'class="ev-day"',
+                           'class="pager pager-bottom"'):
+                assert marker in events_p1, (marker, events_p1)
+            assert events_p1.count('class="ev-day"') == 30
+            today_local = datetime.now().astimezone().date()
+            assert f'title="{today_local:%m-%d} · 30 件"' in events_p1, events_p1
+            assert events_p1.count('href="/events?st=all&page=2"') == 2, \
+                "顶部分页与底部分页都应保留 st"
+            assert events_p2.count('href="/events?st=all&page=1"') == 2
+            assert ".ev-status-seg.fail{background:var(--red)}" in _CSS
+            assert ".ev-daily{" in _CSS and "height:56px" in _CSS
+
             # #232: GET /approvals 列出等待中（带 approve 命令）与最近已决.
             approvals_html = render_approvals_page(data)
             for marker in ("<h1>审批</h1>", 'href="/"', "← 看板",
                            "等待中的", "最近的",
+                           "近 30 天决定占比", 'class="dec-bar"',
+                           'class="dec-seg auto"', 'class="dec-seg human"',
+                           'class="dec-seg reject"',
+                           "自动 1 · 人批 1 · 驳回 1",
                            f"#{aid_wait} · 提 PR · 等待批准的标题",
                            f"python src/cli.py approve {aid_wait}",
                            "已批", "已拒", "自动",
@@ -3214,7 +3381,7 @@ def _selftest() -> int:
                 assert ev_resp.status == 200, ev_resp.status
                 assert ev_resp.getheader("Content-Type", "").startswith("text/html")
                 for marker in ("<h1>活动</h1>", "← 看板", "失败的活",
-                               '<a class="on" href="/events?st=failed">失败</a>',
+                               '<a class="on" href="/events?st=failed">失败 4</a>',
                                "共 4 条 · 第 1 / 1 页"):
                     assert marker in ev_body, (marker, ev_body)
                 assert "等待批准的活" not in ev_body
@@ -3402,7 +3569,8 @@ def _selftest() -> int:
 
     print("board.py selftest OK: 深色 KPI 四宫格（验收目标+环形图、花费+面积图、"
           "待批准、待合 PR）/ 每日 PR 26 周热力图满宽 / 最近活动 5 条与 self_alarm 过滤 / "
-          "/events 筛选分页 / 侧栏决定堆叠条、失败计数+入口、告警已恢复 / "
+          "/events 筛选分页、状态分布条、近 30 天柱图、chips 计数、底部分页 / "
+          "侧栏决定堆叠条、失败计数+入口、告警已恢复 / /approvals 决定占比条 / "
           "/spend 人民币汇总、逐日、最贵事件 / "
           "只绑 127.0.0.1 / 只读不写库 / SSE 改库推送 data: reload + 更新闪烁 / "
           "prefers-reduced-motion")
