@@ -6,7 +6,7 @@ that another connection changed the database:
 - header: worker heartbeat, poll last ok, today's spend / cap, render time.
 - 待批准条: green when nothing waits, yellow listing waiting approvals with
   the CLI command that decides them (the page has no buttons).
-- 每日 PR: 26-week GitHub-style heatmap of executed PR approvals by local day.
+- 每日 PR: single-month GitHub-style calendar of executed PR approvals by local day.
 - 最近活动 · 最近 5 条: last 5 business events (self_alarm excluded) by
   updated_at, each with a status badge, title, source_id, PR anchor and
   local + relative time; a link opens /events for all events.
@@ -50,7 +50,6 @@ SSE_HEARTBEAT_SECONDS = 15
 PROGRESS_LIMIT = 5
 EVENTS_PAGE_SIZE = 25
 EVENT_DAILY_DAYS = 30
-HEATMAP_WEEKS = 26
 DECISION_DAYS = 30
 AUTO_APPROVE_SINCE = "2026-12-16"
 PR_STATES_KEY = "github:pr_states"
@@ -62,6 +61,7 @@ PR_STATES_STALE = timedelta(minutes=15)
 # URL the worker got back from `gh pr create` in `url`.
 _PR_URL = re.compile(r"^https?://[^\s]+/pull/\d+(?:[/?#][^\s]*)?$")
 _PR_NUMBER = re.compile(r"/pull/(\d+)")
+_MONTH_PARAM = re.compile(r"^(\d{4})-(\d{2})$")
 
 
 def _detail(raw) -> dict:
@@ -632,13 +632,42 @@ def _heat_level(count: int) -> int:
     return 4
 
 
+def _resolve_month(raw: str | None, today: date) -> date:
+    """First day of the requested YYYY-MM month; bad or future -> this month."""
+    current = date(today.year, today.month, 1)
+    if raw:
+        match = _MONTH_PARAM.match(raw)
+        if match:
+            try:
+                wanted = date(int(match.group(1)), int(match.group(2)), 1)
+            except ValueError:
+                return current
+            if wanted <= current:
+                return wanted
+    return current
+
+
+def _month_shift(first: date, delta: int) -> date:
+    index = first.year * 12 + (first.month - 1) + delta
+    return date(index // 12, index % 12 + 1, 1)
+
+
+# Rows are Monday..Sunday; only 一/三/五 get a label.
+_WEEKDAY_LABELS = ("一", "", "三", "", "五", "", "")
+
+
 def _pr_heatmap_html(conn: sqlite3.Connection | None,
+                     month: date | None = None,
                      today: date | None = None) -> str:
-    """26-week PR heatmap: 7 weekday rows x 26 week columns, local dates."""
+    """Single-month PR calendar: 7 weekday rows x the month's week columns."""
     today_local = today or datetime.now().astimezone().date()
-    week_start = today_local - timedelta(days=today_local.weekday())
-    start = week_start - timedelta(weeks=HEATMAP_WEEKS - 1)
-    end = week_start + timedelta(days=6)
+    first = month or date(today_local.year, today_local.month, 1)
+    next_first = _month_shift(first, 1)
+    last = next_first - timedelta(days=1)
+    grid_start = first - timedelta(days=first.weekday())
+    grid_end = last + timedelta(days=6 - last.weekday())
+    weeks = ((grid_end - grid_start).days + 1) // 7
+
     counts: dict[date, int] = {}
     seen: set[tuple[date, str]] = set()
     rows = _query(
@@ -654,7 +683,7 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         if ts is None:
             continue
         day = ts.astimezone().date()
-        if day < start or day > end:
+        if day.year != first.year or day.month != first.month:
             continue
         match = _PR_NUMBER.search(url)
         key = (day, match.group(1) if match else url)
@@ -664,33 +693,43 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         counts[day] = counts.get(day, 0) + 1
 
     cells = []
-    month_cells = []
-    prev_month = None
-    for week in range(HEATMAP_WEEKS):
-        monday = start + timedelta(days=week * 7)
-        label = ""
-        if monday.month != prev_month:
-            label = f"{monday.month}月"
-            prev_month = monday.month
-        month_cells.append(f'<span class="heat-month">{label}</span>')
+    for week in range(weeks):
         for weekday in range(7):
-            day = start + timedelta(days=week * 7 + weekday)
+            day = grid_start + timedelta(days=week * 7 + weekday)
+            if day < first or day > last:
+                cells.append(
+                    '<span class="heat-cell blank" title="" '
+                    'aria-hidden="true"></span>'
+                )
+                continue
             count = counts.get(day, 0)
             level = _heat_level(count)
             tip = f"{day.isoformat()} · {count} 个 PR"
+            extra = " future" if day > today_local else ""
             cells.append(
-                f'<span class="heat-cell lv{level}" '
+                f'<span class="heat-cell lv{level}{extra}" '
                 f'title="{html.escape(tip, quote=True)}"></span>'
             )
+    day_labels = "".join(
+        f'<span class="heat-day">{label}</span>' for label in _WEEKDAY_LABELS
+    )
+    total = sum(counts.values())
+    peak = max(counts.values()) if counts else 0
+    summary = f"本月 {total} 个 PR · 最高 1 天 {peak} 个"
     legend_cells = "".join(
         f'<span class="heat-cell lv{i}"></span>' for i in range(5)
     )
     return (
         '<div class="heat-wrap">'
+        '<div class="heat-cal">'
+        f'<div class="heat-days">{day_labels}</div>'
         f'<div class="heat-grid">{"".join(cells)}</div>'
-        f'<div class="heat-months">{"".join(month_cells)}</div>'
         '</div>'
+        '</div>'
+        '<div class="heat-side">'
+        f'<div class="heat-summary">{summary}</div>'
         f'<div class="heat-legend">少 {legend_cells} 多</div>'
+        '</div>'
     )
 
 
@@ -2074,22 +2113,33 @@ main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24p
 .panel-head h2{padding:0;border-bottom:0}
 .panel-more{font-size:12.5px;color:var(--cyan);white-space:nowrap}
 #heatmap{margin-bottom:18px}
+.heat-head{align-items:center}
+.heat-nav{font-size:16px;line-height:1;color:var(--cyan);text-decoration:none;
+  padding:2px 7px;border-radius:6px}
+.heat-nav:hover{background:rgba(79,209,197,.12);text-decoration:none}
+.heat-nav.disabled{color:var(--dim);opacity:.4;pointer-events:none}
 .panel .body.heat-body{display:flex;align-items:flex-end;justify-content:space-between;
   gap:16px;padding:12px 16px;flex-wrap:wrap}
 .heat-wrap{display:flex;flex-direction:column;gap:5px;flex:1;min-width:0}
-.heat-grid{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,12px);
-  grid-auto-columns:minmax(12px,1fr);gap:3px}
-.heat-cell{display:block;width:12px;height:12px;border-radius:2px;background:#1b2532}
+.heat-cal{display:flex;gap:4px;align-items:flex-start}
+.heat-days{display:grid;grid-template-rows:repeat(7,14px);gap:4px;font-size:11px;
+  line-height:14px;color:var(--dim)}
+.heat-day{display:block;width:12px;text-align:right}
+.heat-grid{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,14px);
+  grid-auto-columns:14px;gap:4px}
+.heat-cell{display:block;width:14px;height:14px;border-radius:3px;background:#1b2532}
 .heat-grid .heat-cell{width:auto}
 .heat-cell.lv0{background:#1b2532}
 .heat-cell.lv1{background:#0e4a52}
 .heat-cell.lv2{background:#166f75}
 .heat-cell.lv3{background:#2e9a96}
 .heat-cell.lv4{background:#4fd1c5}
-.heat-months{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(12px,1fr);
-  gap:3px;height:14px;font-size:11px;color:var(--dim)}
-.heat-month{white-space:nowrap;overflow:visible}
-.heat-legend{display:flex;align-items:center;gap:3px;font-size:12px;
+.heat-cell.blank{background:transparent}
+.heat-cell.future{background:transparent;border:1px dashed #263241;box-sizing:border-box}
+.heat-cell[title]:not([title=""]):hover{box-shadow:0 0 0 1px rgba(79,209,197,.65)}
+.heat-side{display:flex;flex-direction:column;align-items:flex-end;gap:8px}
+.heat-summary{font-size:12px;color:var(--muted);white-space:nowrap}
+.heat-legend{display:flex;align-items:center;gap:4px;font-size:12px;
   color:var(--dim);white-space:nowrap}
 .heat-legend .heat-cell{display:inline-block}
 .ev-overview{padding:12px 16px 14px;display:flex;flex-direction:column;gap:12px}
@@ -2328,8 +2378,26 @@ _SCRIPT = """<script>
 </script>"""
 
 
-def render_page(db_path: Path | str) -> str:
+def render_page(db_path: Path | str, month: str | None = None,
+                today: date | None = None) -> str:
     path = Path(db_path)
+    today_local = today or datetime.now().astimezone().date()
+    current_month = date(today_local.year, today_local.month, 1)
+    heat_month = _resolve_month(month, today_local)
+    heat_title = f"{heat_month.year:04d}-{heat_month.month:02d}"
+    prev_month = _month_shift(heat_month, -1)
+    next_month = _month_shift(heat_month, 1)
+    prev_link = (
+        f'<a class="heat-nav" href="/?m={prev_month.year:04d}-'
+        f'{prev_month.month:02d}" title="上个月">‹</a>'
+    )
+    if heat_month < current_month:
+        next_link = (
+            f'<a class="heat-nav" href="/?m={next_month.year:04d}-'
+            f'{next_month.month:02d}" title="下个月">›</a>'
+        )
+    else:
+        next_link = '<span class="heat-nav disabled" title="已是当月">›</span>'
     conn = connect_ro(path)
     try:
         heartbeat = _heartbeat_pill_html(conn)
@@ -2342,7 +2410,7 @@ def render_page(db_path: Path | str) -> str:
         merge = _merge_tile_html(conn)
         progress = _progress_html(conn)
         progress_total = _progress_total(conn)
-        heatmap = _pr_heatmap_html(conn)
+        heatmap = _pr_heatmap_html(conn, month=heat_month, today=today_local)
         decisions = _decisions_html(conn)
         failures = _failures_html(conn)
         alarm = _alarm_html(conn)
@@ -2376,7 +2444,11 @@ def render_page(db_path: Path | str) -> str:
 {merge}
 </section>
 <section class="panel" id="heatmap">
-<h2>每日 PR</h2>
+<div class="panel-head heat-head">
+{prev_link}
+<h2>每日 PR · {heat_title}</h2>
+{next_link}
+</div>
 <div class="body heat-body">
 {heatmap}
 </div>
@@ -2488,7 +2560,10 @@ class BoardHandler(BaseHTTPRequestHandler):
         if path not in ("/", ""):
             self.send_error(404, "not found")
             return
-        page = render_page(getattr(self.server, "db_path", DEFAULT_DB))
+        params = parse_qs(parts.query)
+        raw_month = (params.get("m") or [None])[0]
+        page = render_page(getattr(self.server, "db_path", DEFAULT_DB),
+                           raw_month)
         self._send_html(page)
 
     def _send_html(self, page: str) -> None:
@@ -2932,27 +3007,40 @@ def _selftest() -> int:
             # Standalone approvals have no event_id, so no /event links in
             # the decision panel; the progress rows carry the event links.
 
-            # #236: progress header links to all events; heatmap is 7x26 cells.
+            # #236: progress header links to all events.
             assert 'class="panel-more" href="/events"' in progress_block, progress_block
             assert "查看全部 34 条 →" in progress_block, progress_block
-            heat_block = data_html.split('<section class="panel" id="heatmap">', 1)[1] \
+
+            # #244: heatmap is a single-month calendar (7 rows x month weeks).
+            heat_today = date(2026, 12, 27)
+            heat_page = render_page(data, today=heat_today)
+            heat_block = heat_page.split('<section class="panel" id="heatmap">', 1)[1] \
                 .split("</section>", 1)[0]
-            assert "每日 PR" in heat_block, heat_block
+            assert "<h2>每日 PR · 2026-12</h2>" in heat_block, heat_block
             heat_grid = heat_block.split('<div class="heat-grid">', 1)[1] \
                 .split("</div>", 1)[0]
-            assert heat_grid.count('class="heat-cell ') == 182, \
+            # Dec 2026: 1st is Tue, 31st is Thu -> 5 week columns = 35 cells.
+            assert heat_grid.count('class="heat-cell ') == 35, \
                 heat_grid.count('class="heat-cell ')
-            assert heat_grid.count('title="20') == 182, heat_grid
-            assert heat_block.count('class="heat-cell ') == 187, \
-                "182 格 + 图例 5 档"
+            assert heat_block.count('class="heat-cell ') > 28
+            assert heat_grid.count("title=") == 35, "每格都该有 title"
+            assert heat_grid.count('title="2026-12-') == 31, heat_grid
+            assert heat_grid.count('class="heat-cell blank"') == 4, heat_grid
+            assert heat_grid.count('class="heat-cell lv0 future"') == 4, heat_grid
             assert "少" in heat_block and "多" in heat_block
-            assert re.search(r"\d+月</span>", heat_block), heat_block
+            assert "本月 " in heat_block and "最高 1 天" in heat_block
+            assert 'href="/?m=2026-11"' in heat_block, heat_block
+            assert 'class="heat-nav disabled"' in heat_block, heat_block
+            assert 'href="/?m=2027-01"' not in heat_block, heat_block
             assert ".heat-cell.lv0{background:#1b2532}" in _CSS
             assert ".heat-cell.lv4{background:#4fd1c5}" in _CSS
-            assert "grid-template-rows:repeat(7,12px)" in _CSS
-            assert "grid-auto-columns:minmax(12px,1fr)" in _CSS
-            assert "gap:3px" in _CSS
-            assert "border-radius:2px" in _CSS
+            assert "grid-template-rows:repeat(7,14px)" in _CSS
+            assert "grid-auto-columns:14px" in _CSS
+            assert "gap:4px" in _CSS
+            assert "border-radius:3px" in _CSS
+            assert ".heat-cell.future{background:transparent;border:1px dashed" in _CSS
+            assert ".heat-cell[title]:not([title=\"\"]):hover" in _CSS
+            assert ".heat-nav.disabled{" in _CSS
 
             # #236: heatmap counts executed PR approvals by local day, 5 levels.
             heat_db = root / "heat.db"
@@ -2992,6 +3080,8 @@ def _selftest() -> int:
             assert hro is not None
             try:
                 heat_html = _pr_heatmap_html(hro, today=date(2026, 12, 27))
+                nov_html = _pr_heatmap_html(hro, month=date(2026, 11, 1),
+                                            today=date(2026, 12, 27))
             finally:
                 hro.close()
             assert ('<span class="heat-cell lv4" '
@@ -3002,7 +3092,31 @@ def _selftest() -> int:
                     'title="2026-12-23 · 1 个 PR"></span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv0" '
                     'title="2026-12-22 · 0 个 PR"></span>') in heat_html, heat_html
-            assert "10月" in heat_html and "11月" in heat_html and "12月" in heat_html
+            assert ('class="heat-cell lv0 future" '
+                    'title="2026-12-28 · 0 个 PR"') in heat_html, heat_html
+            assert "2026-12-" in heat_html and "2026-11-" not in heat_html
+            assert "本月 9 个 PR · 最高 1 天 5 个" in heat_html, heat_html
+            assert "本月 0 个 PR · 最高 1 天 0 个" in nov_html, nov_html
+            assert "2026-11-01" in nov_html and "2026-12-" not in nov_html
+
+            # #244: ?m=YYYY-MM picks the month; bad/future falls back to now.
+            nov_page = render_page(heat_db, "2026-11", today=date(2026, 12, 27))
+            nov_block = nov_page.split('<section class="panel" id="heatmap">', 1)[1] \
+                .split("</section>", 1)[0]
+            assert "<h2>每日 PR · 2026-11</h2>" in nov_block, nov_block
+            nov_grid = nov_block.split('<div class="heat-grid">', 1)[1] \
+                .split("</div>", 1)[0]
+            # Nov 2026: 1st is Sun, 30th is Mon -> 6 week columns = 42 cells.
+            assert nov_grid.count('class="heat-cell ') == 42, \
+                nov_grid.count('class="heat-cell ')
+            assert nov_grid.count('title="2026-11-') == 30, nov_grid
+            assert "2026-12-" not in nov_grid
+            assert 'href="/?m=2026-10"' in nov_block, nov_block
+            assert 'href="/?m=2026-12"' in nov_block, "past month keeps › active"
+            assert 'class="heat-nav disabled"' not in nov_block
+            for bad in ("2026-13", "abcd", "2027-01", "2026-00", ""):
+                fb = render_page(heat_db, bad, today=date(2026, 12, 27))
+                assert "<h2>每日 PR · 2026-12</h2>" in fb, (bad, fb)
 
             # Unresolved alarm (no heartbeat, no recovery) stays open, not 已恢复.
             alarm_db = root / "alarm-open.db"
@@ -3417,6 +3531,23 @@ def _selftest() -> int:
                     assert marker in body, marker
                 assert "https://github.com/cmyyy/wick/pull/4242" in body
                 assert 'href="/event?id=' in body
+                # #244: ?m=YYYY-MM switches the heatmap month over HTTP;
+                # bad values fall back to the current month.
+                _today = date.today()
+                _this_label = f"{_today.year:04d}-{_today.month:02d}"
+                _prev = _month_shift(date(_today.year, _today.month, 1), -1)
+                _prev_label = f"{_prev.year:04d}-{_prev.month:02d}"
+                assert f"<h2>每日 PR · {_this_label}</h2>" in body, body
+                hc.request("GET", f"/?m={_prev_label}")
+                mon_resp = hc.getresponse()
+                mon_body = mon_resp.read().decode("utf-8")
+                assert mon_resp.status == 200, mon_resp.status
+                assert f"<h2>每日 PR · {_prev_label}</h2>" in mon_body, mon_body
+                hc.request("GET", "/?m=abc")
+                bad_m_resp = hc.getresponse()
+                bad_m_body = bad_m_resp.read().decode("utf-8")
+                assert bad_m_resp.status == 200, bad_m_resp.status
+                assert f"<h2>每日 PR · {_this_label}</h2>" in bad_m_body, bad_m_body
                 hc.request("GET", f"/event?id={e_pr}")
                 detail_resp = hc.getresponse()
                 detail_body = detail_resp.read().decode("utf-8")
@@ -3661,7 +3792,7 @@ def _selftest() -> int:
             os.environ["WICK_USD_CNY"] = original_usd_cny
 
     print("board.py selftest OK: 深色 KPI 四宫格（验收目标+环形图、花费+面积图、"
-          "待批准、待合 PR）/ 每日 PR 26 周热力图满宽 / 最近活动 5 条与 self_alarm 过滤 / "
+          "待批准、待合 PR）/ 每日 PR 单月热力图（7 行 × 周列、‹ › 切月）/ 最近活动 5 条与 self_alarm 过滤 / "
           "/events 筛选分页、状态分布条、近 30 天柱图、chips 计数、底部分页 / "
           "侧栏决定堆叠条、失败计数+入口、告警已恢复 / /approvals 决定占比条 / "
           "/spend 人民币汇总、逐日、最贵事件 / "
