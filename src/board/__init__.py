@@ -6,7 +6,7 @@ that another connection changed the database:
 - header: worker heartbeat, poll last ok, today's spend / cap, render time.
 - 待批准条: green when nothing waits, yellow listing waiting approvals with
   the CLI command that decides them (the page has no buttons).
-- 每日 PR: single-month GitHub-style calendar of executed PR approvals by local day.
+- 每日 PR · 近一年: 53-week GitHub-style calendar of executed PR approvals by local day.
 - 最近活动 · 最近 5 条: last 5 business events (self_alarm excluded) by
   updated_at, each with a status badge, title, source_id, PR anchor and
   local + relative time; a link opens /events for all events.

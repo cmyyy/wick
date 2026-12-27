@@ -20,7 +20,6 @@ from .theme import _CSS
 from .widgets import (
     _alarm_html,
     _event_badge,
-    _month_shift,
     _pr_heatmap_html,
 )
 
@@ -50,7 +49,7 @@ def _selftest() -> int:
             missing_html = render_page(missing)
             assert not missing.exists(), "看板不该创建数据库文件"
             for marker in ("最近活动 · 最近 5 条", "今日花费", "最近决定", "最近失败",
-                           "告警", "python src/cli.py approve",
+                           "告警",
                            "待你合 PR", "还没有 PR 状态"):
                 assert marker in missing_html, (marker, missing_html)
             assert "验收目标" not in missing_html
@@ -234,7 +233,7 @@ def _selftest() -> int:
                 'new EventSource("/events")',
                 "worker alive", "心跳", "poll ok ·", "秒前",
                 "cmyyy/wick#10", "cmyyy/wick#11",
-                "有 PR 那条", "等待批准的活",
+                "补上只读看板", "等待批准的 PR 标题",
                 "失败的活", "正在跑", "排队的活",
                 ">待批准<", ">已提 PR<", ">失败<", ">进行中<", ">排队<",
                 'title="https://github.com/cmyyy/wick/pull/4242"',
@@ -267,12 +266,12 @@ def _selftest() -> int:
                 'class="fail-stat"', '<div class="v">4</div>',
                 "最近：", "失败的活",
                 'href="/events?st=failed"',
-                # Footer
-                "只读 · 数据变化即刷新 · 批准走",
                 # #232: 两卡整卡入口 + 「查看全部」.
                 'href="/approvals"', 'href="/prs"', "查看全部",
             ):
                 assert marker in data_html, (marker, data_html)
+            assert "只读 · 数据变化即刷新" not in data_html
+            assert 'class="foot"' not in data_html
 
             assert data_html.count('href="/approvals"') == 2, data_html
             assert data_html.count('href="/prs"') == 1
@@ -281,7 +280,17 @@ def _selftest() -> int:
             assert 'class="tile-link" href="/spend"' in data_html
             assert data_html.count(">查看全部<") == 4
             assert "查看明细" in data_html
-            assert ".t-spend{box-shadow:inset 0 2px 0 var(--accent)}" in _CSS
+            assert "--blue:#58a6ff" in _CSS
+            assert ".t-spend{background:rgba(113,112,255,.10)" in _CSS
+            assert "border-color:rgba(113,112,255,.28)" in _CSS
+            assert ".t-approve{background:rgba(16,185,129,.09)" in _CSS
+            assert "border-color:rgba(16,185,129,.25)" in _CSS
+            assert ".t-merge{background:rgba(88,166,255,.09)" in _CSS
+            assert "border-color:rgba(88,166,255,.25)" in _CSS
+            assert "box-shadow:inset 0 2px 0 var(--blue)" in _CSS
+            assert ".t-merge .v{color:var(--blue)}" in _CSS
+            assert ".t-spend .v{color:var(--accent)}" in _CSS
+            assert ".t-approve .v{color:var(--ok)}" in _CSS
             assert '.tile-link{' in _CSS
             assert "验收目标" not in data_html
             assert data_html.count('<div class="tile t-target"') == 0
@@ -351,42 +360,50 @@ def _selftest() -> int:
             # #236: progress header links to all events.
             assert 'class="panel-more" href="/events"' in progress_block, progress_block
             assert "查看全部 34 条" in progress_block, progress_block
+            # #258: activity titles prefer approval pr_title, fall back to payload.
+            assert "补上只读看板" in progress_block, progress_block
+            assert "等待批准的 PR 标题" in progress_block, progress_block
+            assert "有 PR 那条" not in progress_block, progress_block
+            assert "等待批准的活" not in progress_block, progress_block
+            assert "失败的活" in progress_block, progress_block
+            assert "正在跑" in progress_block, progress_block
 
-            # #244: heatmap is a single-month calendar (7 rows x month weeks).
+            # #258: heatmap is a last-12-month GitHub calendar (53 week columns).
             heat_today = date(2026, 12, 27)
             heat_page = render_page(data, today=heat_today)
             heat_block = heat_page.split('<section class="panel" id="heatmap">', 1)[1] \
                 .split("</section>", 1)[0]
-            assert "<h2>每日 PR · 2026-12</h2>" in heat_block, heat_block
-            heat_grid = heat_block.split('<div class="heat-grid"', 1)[1] \
-                .split(">", 1)[1].split("</div>", 1)[0]
-            # Dec 2026: 1st is Tue, 31st is Thu -> 5 week columns = 35 cells.
-            assert heat_grid.count('class="heat-cell ') == 35, \
+            assert "<h2>每日 PR · 近一年</h2>" in heat_block, heat_block
+            heat_grid = heat_block.split('<div class="heat-grid">', 1)[1] \
+                .split("</div>", 1)[0]
+            # 53 week columns x 7 weekday rows = 371 cells.
+            assert heat_grid.count('class="heat-cell ') == 371, \
                 heat_grid.count('class="heat-cell ')
-            assert "--weeks:5" in heat_block, heat_block
-            assert heat_block.count('class="heat-cell ') > 28
-            assert heat_grid.count("title=") == 35, "每格都该有 title"
-            assert heat_grid.count('title="2026-12-') == 31, heat_grid
-            assert heat_grid.count('class="heat-cell blank"') == 4, heat_grid
-            assert heat_grid.count('class="heat-cell lv0 future"') == 4, heat_grid
+            assert "--weeks:53" in heat_block, heat_block
+            assert heat_grid.count("title=") == 371, "每格都该有 title"
+            assert heat_grid.count('title="2025-12-') == 10, heat_grid
+            assert heat_grid.count('title="2026-12-') == 27, heat_grid
+            assert heat_grid.count('class="heat-cell lv0 future"') == 0, heat_grid
             assert "少" in heat_block and "多" in heat_block
-            assert "本月 " in heat_block and "最高 1 天" in heat_block
-            assert 'href="/?m=2026-11"' in heat_block, heat_block
-            assert ('<a class="btn" href="/?m=2026-11" title="上个月">上一月</a>'
-                    in heat_block), heat_block
-            assert '<span class="btn disabled" title="已是当月">下一月</span>' \
-                in heat_block, heat_block
-            assert 'class="btn disabled"' in heat_block, heat_block
-            assert 'href="/?m=2027-01"' not in heat_block, heat_block
+            assert "近一年 " in heat_block and "最高 1 天" in heat_block
+            assert "上一月" not in heat_block and "下一月" not in heat_block
+            assert 'href="/?m=' not in heat_block, heat_block
+            assert 'class="heat-month"' in heat_block, heat_block
+            assert ">1月<" in heat_block and ">12月<" in heat_block, heat_block
             assert 'class="heat-weekdays"' in heat_block, heat_block
-            for weekday in ("一", "二", "三", "四", "五", "六", "日"):
-                assert f"<span>{weekday}</span>" in heat_block, (weekday, heat_block)
-            assert 'class="heat-days"' not in heat_block, heat_block
-            assert ".heat-cell.lv0{background:#1a1b20}" in _CSS
-            assert ".heat-cell.lv4{background:#9a97ff}" in _CSS
-            assert "grid-template-columns:repeat(7,minmax(0,1fr))" in _CSS
-            assert "min-height:52px" in _CSS
-            assert "aspect-ratio" not in _CSS
+            assert '<span style="grid-row:1">一</span>' in heat_block, heat_block
+            assert '<span style="grid-row:3">三</span>' in heat_block, heat_block
+            assert '<span style="grid-row:5">五</span>' in heat_block, heat_block
+            assert ".heat-cell.lv0{background:#161b22}" in _CSS
+            assert ".heat-cell.lv1{background:#0e4429}" in _CSS
+            assert ".heat-cell.lv2{background:#006d32}" in _CSS
+            assert ".heat-cell.lv3{background:#26a641}" in _CSS
+            assert ".heat-cell.lv4{background:#39d353}" in _CSS
+            assert "grid-auto-flow:column" in _CSS
+            assert "grid-template-rows:repeat(7,minmax(0,1fr))" in _CSS
+            assert "grid-auto-columns:minmax(0,1fr)" in _CSS
+            assert "aspect-ratio:1" in _CSS
+            assert "min-height:52px" not in _CSS
             assert "gap:6px" in _CSS
             assert "border-radius:3px" in _CSS
             assert ".heat-cell.future{background:transparent;border:1px dashed" in _CSS
@@ -431,46 +448,35 @@ def _selftest() -> int:
             assert hro is not None
             try:
                 heat_html = _pr_heatmap_html(hro, today=date(2026, 12, 27))
-                nov_html = _pr_heatmap_html(hro, month=date(2026, 11, 1),
-                                            today=date(2026, 12, 27))
+                future_html = _pr_heatmap_html(hro, today=date(2026, 12, 26))
             finally:
                 hro.close()
             assert ('<span class="heat-cell lv4" '
-                    'title="2026-12-27 · 5 个 PR">27</span>') in heat_html, heat_html
+                    'title="2026-12-27 · 5 个 PR"></span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv3" '
-                    'title="2026-12-25 · 3 个 PR">25</span>') in heat_html, heat_html
+                    'title="2026-12-25 · 3 个 PR"></span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv1" '
-                    'title="2026-12-23 · 1 个 PR">23</span>') in heat_html, heat_html
+                    'title="2026-12-23 · 1 个 PR"></span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv0" '
-                    'title="2026-12-22 · 0 个 PR">22</span>') in heat_html, heat_html
-            assert ('class="heat-cell lv0 future" '
-                    'title="2026-12-28 · 0 个 PR">28</span>') in heat_html, heat_html
-            assert "2026-12-" in heat_html and "2026-11-" not in heat_html
-            assert "本月 9 个 PR · 最高 1 天 5 个" in heat_html, heat_html
-            assert "本月 0 个 PR · 最高 1 天 0 个" in nov_html, nov_html
-            assert "2026-11-01" in nov_html and "2026-12-" not in nov_html
+                    'title="2026-12-22 · 0 个 PR"></span>') in heat_html, heat_html
+            assert ('<span class="heat-cell lv0 future" '
+                    'title="2026-12-27 · 0 个 PR"></span>') in future_html, future_html
+            assert "2025-12-22" in heat_html and "2026-12-27" in heat_html
+            assert "近一年 9 个 PR · 最高 1 天 5 个" in heat_html, heat_html
+            assert heat_html.count('class="heat-cell ') == 371 + 5, heat_html
+            assert future_html.count('class="heat-cell lv0 future"') == 1, future_html
 
-            # #244: ?m=YYYY-MM picks the month; bad/future falls back to now.
+            # #258: ?m is accepted but the page no longer switches months.
             nov_page = render_page(heat_db, "2026-11", today=date(2026, 12, 27))
             nov_block = nov_page.split('<section class="panel" id="heatmap">', 1)[1] \
                 .split("</section>", 1)[0]
-            assert "<h2>每日 PR · 2026-11</h2>" in nov_block, nov_block
-            nov_grid = nov_block.split('<div class="heat-grid"', 1)[1] \
-                .split(">", 1)[1].split("</div>", 1)[0]
-            # Nov 2026: 1st is Sun, 30th is Mon -> 6 week columns = 42 cells.
-            assert nov_grid.count('class="heat-cell ') == 42, \
-                nov_grid.count('class="heat-cell ')
-            assert nov_block.count('class="heat-cell ') > 35
-            assert nov_grid.count('title="2026-11-') == 30, nov_grid
-            assert "--weeks:6" in nov_block, nov_block
-            assert "2026-12-" not in nov_grid
-            assert 'href="/?m=2026-10"' in nov_block, nov_block
-            assert ('<a class="btn" href="/?m=2026-12" title="下个月">下一月</a>'
-                    in nov_block), nov_block
-            assert 'class="btn disabled"' not in nov_block
+            assert "<h2>每日 PR · 近一年</h2>" in nov_block, nov_block
+            assert "上一月" not in nov_block and "下一月" not in nov_block, nov_block
+            assert "--weeks:53" in nov_block, nov_block
             for bad in ("2026-13", "abcd", "2027-01", "2026-00", ""):
                 fb = render_page(heat_db, bad, today=date(2026, 12, 27))
-                assert "<h2>每日 PR · 2026-12</h2>" in fb, (bad, fb)
+                assert "<h2>每日 PR · 近一年</h2>" in fb, (bad, fb)
+                assert "上一月" not in fb, (bad, fb)
 
             # Unresolved alarm (no heartbeat, no recovery) stays open, not 已恢复.
             alarm_db = root / "alarm-open.db"
@@ -579,12 +585,12 @@ def _selftest() -> int:
             assert "等审批" in events_failed and "共 4 条 · 第 1 / 1 页" in events_failed
 
             events_waiting = render_events_page(data, "waiting", 1)
-            assert "等待批准的活" in events_waiting
+            assert "等待批准的 PR 标题" in events_waiting
             assert "失败的活" not in events_waiting
             assert '<a class="on" href="/events?st=waiting">等审批 1</a>' in events_waiting
 
             events_open = render_events_page(data, "open", 1)
-            assert "有 PR 那条" in events_open
+            assert "补上只读看板" in events_open
             assert '<a class="on" href="/events?st=open">PR 开着 1</a>' in events_open
 
             events_merged = render_events_page(data, "merged", 1)
@@ -923,23 +929,19 @@ def _selftest() -> int:
                     assert marker in body, marker
                 assert "https://github.com/cmyyy/wick/pull/4242" in body
                 assert 'href="/event?id=' in body
-                # #244: ?m=YYYY-MM switches the heatmap month over HTTP;
-                # bad values fall back to the current month.
-                _today = date.today()
-                _this_label = f"{_today.year:04d}-{_today.month:02d}"
-                _prev = _month_shift(date(_today.year, _today.month, 1), -1)
-                _prev_label = f"{_prev.year:04d}-{_prev.month:02d}"
-                assert f"<h2>每日 PR · {_this_label}</h2>" in body, body
-                hc.request("GET", f"/?m={_prev_label}")
+                # #258: ?m is accepted but the home page always shows 近一年.
+                assert "<h2>每日 PR · 近一年</h2>" in body, body
+                hc.request("GET", "/?m=2026-11")
                 mon_resp = hc.getresponse()
                 mon_body = mon_resp.read().decode("utf-8")
                 assert mon_resp.status == 200, mon_resp.status
-                assert f"<h2>每日 PR · {_prev_label}</h2>" in mon_body, mon_body
+                assert "<h2>每日 PR · 近一年</h2>" in mon_body, mon_body
+                assert "上一月" not in mon_body, mon_body
                 hc.request("GET", "/?m=abc")
                 bad_m_resp = hc.getresponse()
                 bad_m_body = bad_m_resp.read().decode("utf-8")
                 assert bad_m_resp.status == 200, bad_m_resp.status
-                assert f"<h2>每日 PR · {_this_label}</h2>" in bad_m_body, bad_m_body
+                assert "<h2>每日 PR · 近一年</h2>" in bad_m_body, bad_m_body
                 hc.request("GET", f"/event?id={e_pr}")
                 detail_resp = hc.getresponse()
                 detail_body = detail_resp.read().decode("utf-8")
@@ -982,6 +984,7 @@ def _selftest() -> int:
                 hc.request("GET", "/spend?days=7")
                 days_resp = hc.getresponse()
                 days_body = days_resp.read().decode("utf-8")
+                _today = date.today()
                 range7 = (f"{(_today - timedelta(days=6)):%m-%d} ~ "
                           f"{_today:%m-%d}")
                 range30 = (f"{(_today - timedelta(days=29)):%m-%d} ~ "
@@ -1202,9 +1205,9 @@ def _selftest() -> int:
         else:
             os.environ["WICK_USD_CNY"] = original_usd_cny
 
-    print("board.py selftest OK: Linear 单主色、KPI 三宫格（花费+面积图、"
-          "待批准、待合 PR）/ 每日 PR 月历热力图（7 列 × 周行、日号、上一月/下一月切月）/ "
-          "最近活动 5 条与 self_alarm 过滤 / "
+    print("board.py selftest OK: Linear 单主色、KPI 三卡分色（紫花费 / 绿批准 / 蓝合 PR）/ "
+          "每日 PR 近一年年历热力图（53 周列 × 7 天行、GitHub 五档绿、月份与 M/W/F 刻度）/ "
+          "最近活动 5 条（标题优先 PR 标题）与 self_alarm 过滤 / "
           "/events 筛选分页、状态分布条、近 30 天柱图、chips 计数、底部分页 / "
           "侧栏决定堆叠条、失败计数+入口、告警已恢复 / /approvals 决定占比条 / "
           "/spend 人民币汇总、逐日、最贵事件 / "

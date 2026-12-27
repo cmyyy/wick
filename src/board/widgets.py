@@ -8,7 +8,6 @@ from .data import (
     DECISION_DAYS,
     PROGRESS_LIMIT,
     PR_STATES_STALE,
-    _MONTH_PARAM,
     _PR_NUMBER,
     _approval_counts,
     _detail,
@@ -267,7 +266,12 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
                        pr_states: dict[str, str] | None = None) -> str:
     source_id = str(row["source_id"])
     payload = _detail(row["payload"])
-    title = str(payload.get("title") or "").strip() or source_id
+    pr_title = ""
+    for _, detail in approvals:
+        pr_title = str(detail.get("pr_title") or "").strip()
+        if pr_title:
+            break
+    title = pr_title or str(payload.get("title") or "").strip() or source_id
     badge_text, badge_cls = _event_badge(str(row["status"]), approvals, pr_states)
 
     url = None
@@ -357,41 +361,13 @@ def _heat_level(count: int) -> int:
     return 4
 
 
-def _resolve_month(raw: str | None, today: date) -> date:
-    """First day of the requested YYYY-MM month; bad or future -> this month."""
-    current = date(today.year, today.month, 1)
-    if raw:
-        match = _MONTH_PARAM.match(raw)
-        if match:
-            try:
-                wanted = date(int(match.group(1)), int(match.group(2)), 1)
-            except ValueError:
-                return current
-            if wanted <= current:
-                return wanted
-    return current
-
-
-def _month_shift(first: date, delta: int) -> date:
-    index = first.year * 12 + (first.month - 1) + delta
-    return date(index // 12, index % 12 + 1, 1)
-
-
-# Columns are Monday..Sunday.
-_WEEKDAY_LABELS = ("一", "二", "三", "四", "五", "六", "日")
-
-
 def _pr_heatmap_html(conn: sqlite3.Connection | None,
-                     month: date | None = None,
                      today: date | None = None) -> str:
-    """Single-month PR calendar: 7 weekday rows x the month's week columns."""
+    """Last-12-month PR calendar: 53 week columns x 7 weekday rows."""
     today_local = today or datetime.now().astimezone().date()
-    first = month or date(today_local.year, today_local.month, 1)
-    next_first = _month_shift(first, 1)
-    last = next_first - timedelta(days=1)
-    grid_start = first - timedelta(days=first.weekday())
-    grid_end = last + timedelta(days=6 - last.weekday())
-    weeks = ((grid_end - grid_start).days + 1) // 7
+    weeks = 53
+    grid_end = today_local + timedelta(days=6 - today_local.weekday())
+    grid_start = grid_end - timedelta(days=weeks * 7 - 1)
 
     counts: dict[date, int] = {}
     seen: set[tuple[date, str]] = set()
@@ -408,7 +384,7 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         if ts is None:
             continue
         day = ts.astimezone().date()
-        if day.year != first.year or day.month != first.month:
+        if day < grid_start or day > today_local:
             continue
         match = _PR_NUMBER.search(url)
         key = (day, match.group(1) if match else url)
@@ -421,34 +397,50 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
     for week in range(weeks):
         for weekday in range(7):
             day = grid_start + timedelta(days=week * 7 + weekday)
-            if day < first or day > last:
-                cells.append(
-                    '<span class="heat-cell blank" title="" '
-                    'aria-hidden="true"></span>'
-                )
-                continue
-            count = counts.get(day, 0)
+            count = counts.get(day, 0) if day <= today_local else 0
             level = _heat_level(count)
             tip = f"{day.isoformat()} · {count} 个 PR"
             extra = " future" if day > today_local else ""
             cells.append(
                 f'<span class="heat-cell lv{level}{extra}" '
-                f'title="{html.escape(tip, quote=True)}">{day.day}</span>'
+                f'title="{html.escape(tip, quote=True)}"></span>'
             )
-    day_labels = "".join(
-        f'<span>{label}</span>' for label in _WEEKDAY_LABELS
+
+    month_labels = []
+    y, m = grid_start.year, grid_start.month
+    last_col = 0
+    while (y, m) <= (today_local.year, today_local.month):
+        first = date(y, m, 1)
+        if first >= grid_start:
+            col = (first - grid_start).days // 7 + 1
+            if col > last_col:
+                month_labels.append(
+                    f'<span class="heat-month" '
+                    f'style="grid-column:{col} / span 1">{m}月</span>'
+                )
+                last_col = col
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+
+    weekday_labels = "".join(
+        f'<span style="grid-row:{index + 1}">{label}</span>'
+        for index, label in ((0, "一"), (2, "三"), (4, "五"))
     )
     total = sum(counts.values())
     peak = max(counts.values()) if counts else 0
-    summary = f"本月 {total} 个 PR · 最高 1 天 {peak} 个"
+    summary = f"近一年 {total} 个 PR · 最高 1 天 {peak} 个"
     legend_cells = "".join(
         f'<span class="heat-cell lv{i}"></span>' for i in range(5)
     )
     return (
         '<div class="heat-wrap">'
-        '<div class="heat-cal">'
-        f'<div class="heat-weekdays">{day_labels}</div>'
-        f'<div class="heat-grid" style="--weeks:{weeks}">{"".join(cells)}</div>'
+        f'<div class="heat-cal" style="--weeks:{weeks}">'
+        f'<div class="heat-months" aria-hidden="true">{"".join(month_labels)}</div>'
+        '<div class="heat-body-row">'
+        f'<div class="heat-weekdays" aria-hidden="true">{weekday_labels}</div>'
+        f'<div class="heat-grid">{"".join(cells)}</div>'
+        '</div>'
         '</div>'
         '</div>'
         '<div class="heat-side">'
