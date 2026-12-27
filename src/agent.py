@@ -19,6 +19,7 @@ if throughput ever matters, this is where a resident gateway client would go.
 """
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
@@ -470,6 +471,48 @@ def leftover_of(text: str) -> str:
     return "无"
 
 
+def _worktree_checks(worktree: Path) -> list[list[str]] | None:
+    """Read `CHECKS = [...]` out of the worktree's own src/agent.py, literally.
+
+    #248: main's CHECKS is the trust anchor, but a ticket that renames or
+    deletes a selfcheck script leaves main pointing at a file the worktree no
+    longer has. Only in that case does run_checks ask the worktree what its
+    checks are. Parsed with ast + literal_eval and never exec/import: the file
+    is code the candidate just wrote, and all we want from it is a plain list
+    of check commands. Returns None on any doubt -- missing file, syntax
+    error, no CHECKS binding, non-literal value, or a shape other than a
+    non-empty list of non-empty lists of strings -- so the caller fails
+    closed to main's list.
+    """
+    try:
+        source = (Path(worktree) / "src" / "agent.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if not any(isinstance(t, ast.Name) and t.id == "CHECKS" for t in targets):
+            continue
+        if value is None:
+            return None
+        try:
+            parsed = ast.literal_eval(value)
+        except (ValueError, SyntaxError, TypeError):
+            return None
+        if (isinstance(parsed, list) and parsed
+                and all(isinstance(item, list) and item
+                        and all(isinstance(arg, str) for arg in item)
+                        for item in parsed)):
+            return [list(item) for item in parsed]
+        return None
+    return None
+
+
 def run_checks(worktree: Path, timeout: int = CHECK_TIMEOUT, *,
                target_is_self: bool = True) -> dict:
     """Run the project's self-checks inside the worktree. This is the real verdict.
@@ -480,10 +523,15 @@ def run_checks(worktree: Path, timeout: int = CHECK_TIMEOUT, *,
     twelve failures a red result. `all_ok` stays True on purpose: nothing failed
     and nothing ran -- the honesty lives in `_checks_line`, which must never
     print "0/0 通过" for this case.
+
+    #248: when an entry in main's CHECKS no longer exists in the worktree (a
+    ticket renamed/deleted that selfcheck script), fall back to the CHECKS the
+    worktree itself declares, parsed as a literal with ast. If that cannot be
+    read the main list still runs -- fail closed, same as before.
     """
     if not target_is_self:
         return {"passed": 0, "total": 0, "all_ok": True, "results": [],
-                "skipped": True,
+                "skipped": True, "source": "main",
                 "skipped_reason": "目标仓库不是本仓库，没有可用的自检清单"}
 
     # Every check prints Chinese ("12/12 通过"), and a Windows console defaults to
@@ -505,8 +553,16 @@ def run_checks(worktree: Path, timeout: int = CHECK_TIMEOUT, *,
     for key in [k for k in child_env if k.upper() == "PYTHONIOENCODING"]:
         del child_env[key]
     child_env["PYTHONIOENCODING"] = "utf-8"
+    missing = [args[0] for args in CHECKS if not (Path(worktree) / args[0]).exists()]
+    check_list = CHECKS
+    source = "main"
+    if missing:
+        own = _worktree_checks(worktree)
+        if own is not None:
+            check_list = own
+            source = "worktree"
     results = []
-    for args in CHECKS:
+    for args in check_list:
         cmd = [sys.executable, *args]
         try:
             p = subprocess.run(cmd, cwd=str(worktree), capture_output=True, text=True,
@@ -519,7 +575,8 @@ def run_checks(worktree: Path, timeout: int = CHECK_TIMEOUT, *,
         results.append({"cmd": " ".join(args), "ok": ok, "tail": tail})
     passed = sum(1 for r in results if r["ok"])
     return {"passed": passed, "total": len(results),
-            "all_ok": passed == len(results), "results": results}
+            "all_ok": passed == len(results), "results": results,
+            "source": source, "main_missing": len(missing)}
 
 
 def _checks_line(checks: dict) -> str:
@@ -529,10 +586,13 @@ def _checks_line(checks: dict) -> str:
     if checks.get("skipped"):
         return (f"未跑（{checks.get('skipped_reason', '没有可用的自检清单')}）"
                 f"—— 本次改动没有经过自动验证")
+    note = ""
+    if checks.get("source") == "worktree":
+        note = f"；清单取自 worktree：main 的 {checks.get('main_missing', 0)} 项脚本已不存在"
     if checks["all_ok"]:
-        return f"{checks['passed']}/{checks['total']} 通过（本机实跑，非 agent 自报）"
+        return f"{checks['passed']}/{checks['total']} 通过（本机实跑，非 agent 自报{note}）"
     failed = [r["cmd"] for r in checks["results"] if not r["ok"]]
-    return f"{checks['passed']}/{checks['total']} 通过；失败: {', '.join(failed)}（本机实跑）"
+    return f"{checks['passed']}/{checks['total']} 通过；失败: {', '.join(failed)}（本机实跑{note}）"
 
 
 def compose_fix_report(payload: dict, text: str, run_error: Exception | None,
@@ -2165,11 +2225,56 @@ def _selftest() -> int:
         checks = run_checks(wt)
         total = len(CHECKS)
         assert checks["all_ok"] and checks["passed"] == total, checks
+        assert checks["source"] == "main", checks
 
         (wt / "src" / "db.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
         checks = run_checks(wt)
         assert not checks["all_ok"] and checks["passed"] == total - 1, checks
+        assert checks["source"] == "main", checks
         assert "src/db.py" in _checks_line(checks)
+
+    # #248: the worktree CHECKS parser reads a literal with ast, never exec.
+    with tempfile.TemporaryDirectory() as td4:
+        w4 = Path(td4)
+        (w4 / "src").mkdir()
+        (w4 / "src" / "agent.py").write_text(
+            'CHECKS = [["a.py"], ["b.py", "--x"]]\n', encoding="utf-8")
+        assert _worktree_checks(w4) == [["a.py"], ["b.py", "--x"]]
+        (w4 / "src" / "agent.py").write_text("CHECKS = [\n", encoding="utf-8")
+        assert _worktree_checks(w4) is None, "语法错误必须返回 None"
+        (w4 / "src" / "agent.py").write_text("X = 1\n", encoding="utf-8")
+        assert _worktree_checks(w4) is None, "没有 CHECKS 必须返回 None"
+        (w4 / "src" / "agent.py").write_text('CHECKS = "nope"\n', encoding="utf-8")
+        assert _worktree_checks(w4) is None, "非 list[list[str]] 必须返回 None"
+        (w4 / "src" / "agent.py").write_text("CHECKS = []\n", encoding="utf-8")
+        assert _worktree_checks(w4) is None, "空清单必须返回 None"
+        (w4 / "src" / "agent.py").write_text(
+            "CHECKS = [[__import__('os').getcwd()]]\n", encoding="utf-8")
+        assert _worktree_checks(w4) is None, "非字面量必须返回 None，绝不能 exec"
+
+    # #248: a main entry missing from the worktree switches to the worktree's
+    # own list, and says so; an unparseable worktree list falls back to main.
+    with tempfile.TemporaryDirectory() as td5:
+        w5 = Path(td5)
+        (w5 / "src").mkdir()
+        dropped = CHECKS[-1]
+        kept = [list(args) for args in CHECKS if args != dropped]
+        for args in kept:
+            stub = w5 / args[0]
+            stub.parent.mkdir(parents=True, exist_ok=True)
+            stub.write_text("print('ok')\n", encoding="utf-8")
+        (w5 / "src" / "agent.py").write_text(
+            "CHECKS = " + repr(kept) + "\n", encoding="utf-8")
+        res = run_checks(w5)
+        assert res["source"] == "worktree", res
+        assert res["all_ok"] and res["total"] == len(kept), res
+        line = _checks_line(res)
+        assert "清单取自 worktree" in line and "1 项" in line, line
+
+        (w5 / "src" / "agent.py").write_text("CHECKS = [\n", encoding="utf-8")
+        res = run_checks(w5)
+        assert res["source"] == "main", res
+        assert not res["all_ok"] and res["total"] == len(CHECKS), res
 
     # #56: a run aimed at another checkout has no check list here. It must report
     # `skipped` with all_ok True (nothing failed, nothing ran) and an empty
