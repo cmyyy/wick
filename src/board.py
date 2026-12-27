@@ -471,9 +471,9 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
     ts = _parse_ts(raw_ts)
     if ts is not None:
         time_html = (
-            f'<time class="when" datetime="{safe_raw}" data-rel title="{safe_raw}">'
-            f'<b>{html.escape(_short_local(ts))}</b><br>'
-            f'<span class="rel">{html.escape(_relative_time(ts))}</span></time>'
+            f'<time class="when" datetime="{safe_raw}" data-rel '
+            f'title="{html.escape(_local_time(raw_ts) or raw_ts, quote=True)}">'
+            f'{html.escape(_relative_time(ts))}</time>'
         )
     else:
         time_html = f'<time class="when" title="{safe_raw}">{html.escape(raw_ts)}</time>'
@@ -527,6 +527,9 @@ def _merge_html(conn: sqlite3.Connection | None) -> str:
     """
     pr_states, fetched_at = _pr_state_data(conn)
     age_html = ""
+    age_text = ""
+    stale = False
+    safe_fetched = ""
     if fetched_at is not None:
         age = max(0.0, (datetime.now(timezone.utc) - fetched_at).total_seconds())
         stale = age > PR_STATES_STALE.total_seconds()
@@ -545,7 +548,12 @@ def _merge_html(conn: sqlite3.Connection | None) -> str:
         reverse=True,
     )
     if not open_nums:
-        return age_html + '<p class="empty empty-line">没有 —— PR 都合了</p>'
+        if fetched_at is not None:
+            cls = "empty empty-line stale" if stale else "empty empty-line"
+            return (f'<p class="{cls}" data-fetched="{safe_fetched}">'
+                    f'没有 —— PR 都合了（更新于 <span class="pr-age-text">'
+                    f'{html.escape(age_text)}</span>）</p>')
+        return '<p class="empty empty-line">没有 —— PR 都合了</p>'
 
     known: dict[int, dict] = {}
     rows = _query(
@@ -1124,6 +1132,7 @@ header .right{margin-left:auto;font-size:12.5px;color:var(--muted)}
 main{max-width:1240px;margin:0 auto;padding:22px 28px 48px}
 .grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:24px;align-items:start}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:6px}
+.panel.key{background:#fffaf0;border-color:#e6d8b8}
 .panel h2{margin:0;padding:12px 16px 10px;font-size:12px;letter-spacing:.1em;
   text-transform:uppercase;color:var(--muted);font-weight:600;
   border-bottom:1px solid var(--line)}
@@ -1159,9 +1168,9 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
   overflow-wrap:anywhere}
 .delivery{padding:8px 0;border-top:1px solid var(--line);font-size:12.5px}
 .delivery:first-child{border-top:0}
-.delivery .dmeta{color:var(--muted);font-size:11.5px;margin-bottom:2px}
+.delivery .dmeta{color:var(--muted);font-size:12px;margin-bottom:2px}
 .delivery .dbody{white-space:pre-wrap;overflow-wrap:anywhere}
-.badge{display:inline-block;padding:1px 7px;border-radius:3px;font-size:11.5px;
+.badge{display:inline-block;padding:1px 7px;border-radius:3px;font-size:12px;
   font-weight:600;white-space:nowrap;text-align:center}
 .badge.pr{color:var(--warn);background:#fbf0d9;border:1px solid #e8d3a2}
 .badge.merged{color:#4d5359;background:#eff0f1;border:1px solid #dcdfe2}
@@ -1170,7 +1179,8 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .badge.fail{color:var(--bad);background:#f7e8e8;border:1px solid #e6c4c4}
 .badge.wait{color:var(--warn);background:#fbf0d9;border:1px solid #e8d3a2}
 .badge.run{color:var(--accent);background:#e8f0f5;border:1px solid #c5d8e4}
-.title{font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.title{font-size:13.5px;display:-webkit-box;-webkit-box-orient:vertical;
+  -webkit-line-clamp:2;overflow:hidden;white-space:normal;line-height:1.35}
 .sub{font-size:12px;color:var(--muted);font-family:var(--mono)}
 .pr{font-size:12.5px;font-weight:600}
 .when{font-size:12px;color:var(--muted);text-align:right;white-space:nowrap}
@@ -1185,7 +1195,7 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
   align-items:center;gap:3px}
 .days .b{width:100%;background:#c9d3da;border-radius:2px}
 .days .b.top{background:var(--accent)}
-.days .l{font-size:10px;color:var(--muted)}
+.days .l{font-size:11px;color:var(--muted)}
 .note{font-size:12px;color:var(--muted);margin:10px 0 0}
 .accept .accept-goal{font-size:13px;font-weight:650;padding:6px 0 2px}
 .accept .accept-status{font-size:12px;color:var(--warn);margin-top:8px}
@@ -1198,14 +1208,14 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .dec .verdict.n{color:var(--bad)}
 .dec .verdict.a{color:var(--muted)}
 .dec .what{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#33383d}
-.dec .t{color:var(--muted);font-size:11.5px;white-space:nowrap}
+.dec .t{color:var(--muted);font-size:12px;white-space:nowrap}
 .fail{font-size:12.5px;padding:7px 0;border-top:1px solid var(--line)}
 .fail:first-child{border-top:0}
 .fail .why{color:var(--bad);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fail .who{color:var(--muted);font-size:12px}
 .alarm{font-size:12.5px;padding:4px 0}
-.alarm .t{color:var(--muted);font-size:11.5px}
-.pr-age{font-size:11.5px;color:var(--muted);padding:2px 0 6px}
+.alarm .t{color:var(--muted);font-size:12px}
+.pr-age{font-size:12px;color:var(--muted);padding:2px 0 6px}
 .pr-age.stale{color:var(--warn)}
 .merge-row{display:flex;gap:4px;align-items:baseline;padding:7px 0;
   border-top:1px solid var(--line);font-size:12.5px;color:inherit;
@@ -1213,7 +1223,8 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .merge-row .what{color:var(--muted)}
 .merge-row .wait{white-space:nowrap;font-weight:600;color:var(--warn)}
 .empty{color:var(--muted);font-size:12.5px}
-.empty-line{font-size:11.5px;line-height:1.4;margin:0;padding:0}
+.empty-line{font-size:12px;line-height:1.4;margin:0;padding:0}
+.empty-line.stale{color:var(--warn)}
 .alarm-banner{padding:11px 16px;margin-bottom:20px;border:1px solid #e3c27a;
   border-radius:6px;background:#fbf0d9;color:var(--warn);font-size:13.5px;
   font-weight:600}
@@ -1341,13 +1352,13 @@ def render_page(db_path: Path | str) -> str:
 </div>
 </section>
 <aside style="display:flex;flex-direction:column;gap:16px">
-<section class="panel" id="acceptance">
+<section class="panel key" id="acceptance">
 <h2>验收目标</h2>
 <div class="body">
 {acceptance}
 </div>
 </section>
-<section class="panel" id="merge">
+<section class="panel key" id="merge">
 <h2>待你合 PR</h2>
 <div class="body">
 {merge}
@@ -1776,6 +1787,18 @@ def _selftest() -> int:
             assert ("第一行错误" + "长" * 54 + "…") in data_html, data_html
             assert "长" * 60 not in data_html, "失败行应截到 60 字"
             assert "white-space:nowrap;overflow:hidden;text-overflow:ellipsis" in _CSS
+            # #228: 标题最多 2 行、全页没有 12px 以下小字（柱图 11px）、
+            # 两个重要块浅底、进度行时间只留相对时间。
+            assert "-webkit-line-clamp:2" in _CSS
+            assert "font-size:11.5px" not in _CSS and "font-size:10px" not in _CSS
+            assert ".panel.key{background:#fffaf0;border-color:#e6d8b8}" in _CSS
+            assert data_html.count('class="panel key"') == 2, \
+                data_html.count('class="panel key"')
+            assert not re.search(r"<time[^>]*>\s*<b>", data_html), \
+                "进度行不该再拼绝对时间"
+            assert not re.search(r"<b>\d{2}-\d{2} \d{2}:\d{2}</b>", data_html)
+            assert re.search(r'<time class="when"[^>]*data-rel[^>]*>[^<]+</time>',
+                             data_html), "进度行时间应只显示相对时间"
             # 徽章: .pr（橙）与 .merged（灰）不再共用同一套颜色。
             assert (".badge.pr{color:var(--warn);background:#fbf0d9;"
                     "border:1px solid #e8d3a2}") in _CSS
@@ -1878,6 +1901,8 @@ def _selftest() -> int:
             merged_html = render_page(data)
             assert ">已合并<" in merged_html and ">PR 开着<" not in merged_html, merged_html
             assert "没有 —— PR 都合了" in merged_html, merged_html
+            assert "没有 —— PR 都合了（更新于 " in merged_html, merged_html
+            assert "PR 状态更新于" not in merged_html, "空态应压成一行"
             assert 'class="empty empty-line"' in merged_html, merged_html
             assert 'id="merge"' in merged_html and "PR #4242" not in merged_html.split(
                 'id="merge"', 1)[1].split("</section>", 1)[0]
@@ -1945,8 +1970,8 @@ def _selftest() -> int:
             conn.execute("DELETE FROM events WHERE id=?", (e_rec,))
             conn.commit()
             conn.close()
-            assert re.search(r'<time[^>]*title="\d{4}-\d{2}-\d{2}T[^"]+"', data_html), \
-                "时间缺少完整 ISO title"
+            assert re.search(r'<time[^>]*title="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"',
+                             data_html), "时间缺少完整本地时间 title"
             assert re.search(r"\d{2}-\d{2} \d{2}:\d{2}", data_html), "时间缺少本地短格式"
             assert "刚刚" in data_html and "天前" in data_html, "缺少相对时间"
             assert re.search(r'<time[^>]*\bdata-rel\b[^>]*>', data_html), \
