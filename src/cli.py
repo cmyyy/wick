@@ -14,6 +14,7 @@ Usage:
     python src/cli.py schedule <ISO 时间> <做什么>
     python src/cli.py enqueue --title "改什么" [--repo-dir 路径] [--number 12] [--allow-code]
     python src/cli.py pause [--off]
+    python src/cli.py watchdog
 """
 from __future__ import annotations
 
@@ -169,6 +170,140 @@ def _source_lines(conn) -> list[str]:
         age = max(0.0, (now - last).total_seconds())
         lines.append(f"{label:<12} last ok {_fmt_ok_age(age)}（{last.isoformat(timespec='seconds')}）")
     return lines
+
+
+WATCHDOG_ALERT_REPEAT = 24 * 3600  # seconds between repeated alerts while still broken
+
+
+def _watchdog_state_path() -> Path:
+    """Where the watchdog's debounce state lives (`WICK_WATCHDOG_STATE` overrides)."""
+    raw = os.environ.get("WICK_WATCHDOG_STATE")
+    return Path(raw).expanduser() if raw else Path.home() / ".wick" / "watchdog.state.json"
+
+
+def _load_watchdog_state(path: Path) -> dict:
+    """Read the state file; missing or corrupt means "never alerted" (#214)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {"alerted": False}
+    if not isinstance(data, dict) or not isinstance(data.get("alerted"), bool):
+        return {"alerted": False}
+    return data
+
+
+def _save_watchdog_state(path: Path, state: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8")
+    except OSError as exc:
+        # Losing the debounce state can at worst duplicate one alert; it must
+        # never turn a health check into a crash.
+        print(f"看门狗状态写不进去（{path}）：{exc}", file=sys.stderr)
+
+
+def _state_time(value) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def _fmt_duration(seconds: float) -> str:
+    if seconds >= 3600:
+        return f"{seconds / 3600:.1f} 小时"
+    if seconds >= 60:
+        return f"{seconds / 60:.1f} 分钟"
+    return f"{seconds:.0f} 秒"
+
+
+def _watchdog_problems(conn, now: datetime) -> list[str]:
+    """What is broken right now, in the same terms as `cli.py status` (#214)."""
+    import worker
+    problems = []
+    beat = worker.read_heartbeat(conn)
+    if beat is None:
+        problems.append("worker 断了（没有心跳记录）")
+    else:
+        age = max(0.0, (now - beat["at"]).total_seconds())
+        if age > worker.HEARTBEAT_STALE:
+            problems.append(
+                f"worker 断了 {_fmt_duration(age)}（上次心跳 "
+                f"{beat['at'].strftime('%Y-%m-%d %H:%M:%S')} UTC）")
+    poll_stale = worker.GITHUB_INTERVAL * 10
+    last = worker.read_last_ok(conn, worker.POLL_OK_KEY)
+    if last is None:
+        problems.append("GitHub 轮询没有成功记录（poll:last_ok 缺失）")
+    else:
+        age = max(0.0, (now - last).total_seconds())
+        if age > poll_stale:
+            problems.append(
+                f"GitHub 轮询停了 {_fmt_duration(age)}（上次成功 "
+                f"{last.strftime('%Y-%m-%d %H:%M:%S')} UTC）")
+    return problems
+
+
+def _watchdog_send(message: str) -> None:
+    """Send one watchdog message through the outbox's command/override path."""
+    override = os.environ.get("WICK_SEND_CMD")
+    if override:
+        outbox.send(message, channel="feishu", cmd=override)
+        return
+    target = (os.environ.get("WICK_SEND_TARGET")
+              or os.environ.get("FEISHU_HOME_CHANNEL") or "feishu").strip() or "feishu"
+    if target != "feishu" and ":" not in target:
+        target = f"feishu:{target}"
+    cmd = outbox.DEFAULT_SEND.format(channel=target)
+    outbox.send(message, channel=target, cmd=cmd)
+
+
+def cmd_watchdog(args) -> int:
+    """One watchdog check; scheduled externally every 5-10 minutes (#214).
+
+    Silent on health. An abnormal state sends one Feishu message on the first
+    transition, repeats at most once per 24h while it lasts, and sends one
+    recovery message when healthy again. State lives outside the DB so a dead
+    worker cannot suppress it.
+    """
+    now = datetime.now(timezone.utc)
+    conn = connect(args)
+    try:
+        problems = _watchdog_problems(conn, now)
+    finally:
+        conn.close()
+
+    path = _watchdog_state_path()
+    state = _load_watchdog_state(path)
+    alerted = state.get("alerted") is True
+    stamp = now.isoformat(timespec="seconds")
+
+    if not problems:
+        if not alerted:
+            return 0
+        try:
+            _watchdog_send("[wick] 看门狗恢复：worker 心跳与 GitHub 轮询恢复正常")
+        except RuntimeError as exc:
+            print(f"看门狗恢复消息没发出去：{exc}", file=sys.stderr)
+            return 1
+        _save_watchdog_state(path, {"alerted": False, "since": None, "last_sent": stamp})
+        return 0
+
+    if alerted:
+        last_sent = _state_time(state.get("last_sent"))
+        if last_sent is not None and (now - last_sent).total_seconds() < WATCHDOG_ALERT_REPEAT:
+            return 0
+    try:
+        _watchdog_send("[wick] 看门狗告警：" + "；".join(problems))
+    except RuntimeError as exc:
+        print(f"看门狗告警没发出去：{exc}", file=sys.stderr)
+        return 1
+    since = state.get("since") if alerted and isinstance(state.get("since"), str) else stamp
+    _save_watchdog_state(path, {"alerted": True, "since": since, "last_sent": stamp})
+    return 0
 
 
 def _phase_line(conn) -> str | None:
@@ -1233,6 +1368,115 @@ def _selftest() -> int:
         assert "STALLED" not in out, out
         pconn.close()
 
+        # #214: the external watchdog. A fresh heartbeat + fresh poll stays
+        # silent; a stale heartbeat sends one message naming worker and stamp;
+        # an immediate rerun stays quiet via the state file; 24h later it
+        # repeats; recovery sends one line; corrupt state is treated as absent.
+        wd_path = Path(td) / "watchdog.db"
+        wd_state = Path(td) / "watchdog.state.json"
+        wd_log = Path(td) / "watchdog_sent.log"
+        wd_script = Path(td) / "watchdog_send.py"
+        wd_script.write_text(
+            "import json, pathlib, sys\n"
+            f"p = pathlib.Path({str(wd_log)!r})\n"
+            "with p.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(sys.argv[1], ensure_ascii=False) + '\\n')\n",
+            encoding="utf-8")
+        saved_wd = {k: os.environ.get(k) for k in
+                    ("WICK_SEND_CMD", "WICK_WATCHDOG_STATE",
+                     "WICK_SEND_TARGET", "FEISHU_HOME_CHANNEL")}
+        os.environ["WICK_SEND_CMD"] = f'"{sys.executable}" "{wd_script}"'
+        os.environ["WICK_WATCHDOG_STATE"] = str(wd_state)
+        os.environ.pop("WICK_SEND_TARGET", None)
+        os.environ.pop("FEISHU_HOME_CHANNEL", None)
+        try:
+            import worker as worker_mod
+            wconn = db.connect(wd_path)
+            wnow = datetime.now(timezone.utc)
+
+            def wd_set(beat_age: float | None, poll_age: float | None) -> None:
+                if beat_age is None:
+                    db.set_meta(wconn, worker_mod.HEARTBEAT_KEY, "")
+                else:
+                    stamp = (wnow - timedelta(seconds=beat_age)).isoformat(timespec="seconds")
+                    db.set_meta(wconn, worker_mod.HEARTBEAT_KEY, f"wd#1|fix|{stamp}")
+                if poll_age is None:
+                    db.set_meta(wconn, worker_mod.POLL_OK_KEY, "")
+                else:
+                    stamp = (wnow - timedelta(seconds=poll_age)).isoformat(timespec="seconds")
+                    db.set_meta(wconn, worker_mod.POLL_OK_KEY, stamp)
+
+            def wd_sent() -> list[str]:
+                if not wd_log.exists():
+                    return []
+                return [json.loads(line) for line in
+                        wd_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+            def wd_run() -> tuple[int, str]:
+                buf = io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    rc = cmd_watchdog(argparse.Namespace(db=str(wd_path)))
+                return rc, buf.getvalue()
+
+            # Normal: fresh heartbeat and fresh poll -> no send, exit 0.
+            wd_set(5, 5)
+            rc, out = wd_run()
+            assert rc == 0 and not wd_sent(), (rc, out, wd_sent())
+
+            # Stale heartbeat -> exactly one send mentioning worker and the stamp.
+            stale_ago = worker_mod.HEARTBEAT_STALE + 120
+            wd_set(stale_ago, 5)
+            rc, out = wd_run()
+            sent = wd_sent()
+            assert rc == 0 and len(sent) == 1, (rc, out, sent)
+            assert "worker" in sent[0] and "断了" in sent[0], sent[0]
+            stale_stamp = (wnow - timedelta(seconds=stale_ago)).strftime("%Y-%m-%d %H:%M:%S")
+            assert stale_stamp in sent[0], sent[0]
+            assert json.loads(wd_state.read_text(encoding="utf-8"))["alerted"] is True
+
+            # Immediate rerun while still broken -> suppressed by state file.
+            rc, out = wd_run()
+            assert rc == 0 and len(wd_sent()) == 1, (rc, out, wd_sent())
+
+            # Still broken after 24h -> resend once, keeping the original since.
+            st = json.loads(wd_state.read_text(encoding="utf-8"))
+            since_before = st["since"]
+            st["last_sent"] = (wnow - timedelta(hours=25)).isoformat(timespec="seconds")
+            wd_state.write_text(json.dumps(st), encoding="utf-8")
+            rc, out = wd_run()
+            sent = wd_sent()
+            assert rc == 0 and len(sent) == 2, (rc, out, sent)
+            st = json.loads(wd_state.read_text(encoding="utf-8"))
+            assert st["since"] == since_before, st
+
+            # Recovery -> one recovery message, alerted reset.
+            wd_set(5, 5)
+            rc, out = wd_run()
+            sent = wd_sent()
+            assert rc == 0 and len(sent) == 3 and "恢复" in sent[-1], (rc, out, sent)
+            assert json.loads(wd_state.read_text(encoding="utf-8"))["alerted"] is False
+
+            # Poll stalled alone -> alert names GitHub polling.
+            wd_set(5, worker_mod.GITHUB_INTERVAL * 10 + 120)
+            rc, out = wd_run()
+            sent = wd_sent()
+            assert rc == 0 and len(sent) == 4 and "GitHub" in sent[-1], (rc, out, sent)
+
+            # Corrupt state file = never written, never a crash: alert goes out
+            # again and the file is rewritten as valid JSON.
+            wd_state.write_text("{not json", encoding="utf-8")
+            rc, out = wd_run()
+            sent = wd_sent()
+            assert rc == 0 and len(sent) == 5, (rc, out, sent)
+            assert json.loads(wd_state.read_text(encoding="utf-8"))["alerted"] is True
+            wconn.close()
+        finally:
+            for k, v in saved_wd.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
         rc, out = run(cmd_approvals, all=False)
         assert rc == 0 and f"#{aid}" in out and "cmyyy/wick#1" in out, out
 
@@ -1440,6 +1684,7 @@ def _selftest() -> int:
     print("cli.py selftest OK: 状态计数 / worker 心跳 alive 与 STALE 显示 / 待批准列表 / "
           "批准一次且只一次 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
           "cancel 删 pending、拒绝 running 除非 --force、--force 先标 failed 再杀进程树且不 requeue / "
+          "看门狗正常静默、心跳与轮询异常告警一次、24h 重发、恢复发一条、坏状态不崩 / "
           "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / "
           "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜 / "
           "手派点名的 issue 与 poll 共用去重键（两种顺序各只一条）/ "
@@ -1453,6 +1698,8 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="各表状态计数").set_defaults(func=cmd_status)
+    sub.add_parser("watchdog", help="外部看门狗：单次健康检查，异常发飞书（#214）").set_defaults(
+        func=cmd_watchdog)
     sub.add_parser("digest", help="把攒下的进展合成一条摘要发出去（#147）").set_defaults(
         func=cmd_digest)
     sub.add_parser("selftest", help="自检").set_defaults(func=lambda _args: _selftest())

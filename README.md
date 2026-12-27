@@ -188,6 +188,12 @@ worker 会把新 issue 的编号、标题、正文、标签写进 `events.payloa
 WICK_MODE=analyze python src/worker.py --interval 5   # status 心跳里的 mode 会显示 analyze
 ```
 
+外部看门狗（`python src/cli.py watchdog`）是单次健康检查，正常静默退出 0，worker 心跳或 GitHub 轮询断了就发飞书（去抖状态在 `~/.wick/watchdog.state.json`）。Windows 上装成每 10 分钟跑一次的计划任务：
+
+```powershell
+schtasks /Create /SC MINUTE /MO 10 /TN WickWatchdog /TR "\"<python.exe>\" D:\AI\wick\src\cli.py watchdog"
+```
+
 ### 4. 派第一条任务
 
 ```bash
