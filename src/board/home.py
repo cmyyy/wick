@@ -106,6 +106,7 @@ def render_page(db_path: Path | str, month: str | None = None,
 </aside>
 </div>
 </main>
+<div id="tip"></div>
 {_SCRIPT}
 </body>
 </html>

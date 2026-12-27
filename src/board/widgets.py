@@ -328,7 +328,8 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
             extra = " future" if day > today_local else ""
             cells.append(
                 f'<span class="heat-cell lv{level}{extra}" '
-                f'title="{html.escape(tip, quote=True)}"></span>'
+                f'title="{html.escape(tip, quote=True)}" '
+                f'data-tip="{html.escape(tip, quote=True)}"></span>'
             )
 
     month_labels = []
@@ -716,8 +717,15 @@ def _alarm_banner_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
-def _subpage_html(title: str, body: str, head_right: str = "") -> str:
+def _subpage_html(title: str, body: str, head_right: str = "",
+                  crumb: bool = False, main_class: str = "") -> str:
     right = f'<span class="s">{head_right}</span>' if head_right else ""
+    main_attr = f' class="{main_class}"' if main_class else ""
+    if crumb:
+        nav = (f'<p class="crumbs"><a href="/">看板</a>'
+               f'<span class="sep">/</span><span>{html.escape(title)}</span></p>')
+    else:
+        nav = f'<p class="back">{_back_button_html()}</p>'
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -727,8 +735,8 @@ def _subpage_html(title: str, body: str, head_right: str = "") -> str:
 <style>{_CSS}</style>
 </head>
 <body>
-<main>
-<p class="back">{_back_button_html()}</p>
+<main{main_attr}>
+{nav}
 <div class="page-head"><h1>{html.escape(title)}</h1>{right}</div>
 {body}
 </main>

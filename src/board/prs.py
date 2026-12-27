@@ -2,12 +2,25 @@
 from __future__ import annotations
 
 import html
+import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .data import PR_STATES_STALE, _pr_inventory, _pr_state_data, connect_ro
 from .fmt import _HTTP_URL, _relative_time
 from .widgets import _subpage_html
+
+_SCOPE_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(.*)$")
+
+
+def _split_scope(title: str) -> tuple[str, str]:
+    """Leading `[board]` / `[agent]` becomes a chip; brackets are dropped."""
+    match = _SCOPE_RE.match(title)
+    if not match:
+        return "", title.strip()
+    return match.group(1).strip(), match.group(2).strip()
+
 
 def _prs_page_html(conn: sqlite3.Connection | None) -> str:
     pr_states, fetched_at = _pr_state_data(conn)
@@ -50,11 +63,12 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
                     f'target="_blank" rel="noopener">{inner}</a>')
             else:
                 rows.append(f'<div class="list-row">{inner}</div>')
-        open_body = "\n".join(rows)
-    elif pr_states:
-        open_body = '<p class="empty">没有 —— PR 都合了</p>'
+        open_body = (
+            '<section class="panel"><h2>开着的（待你合）</h2>'
+            f'<div class="body">{"".join(rows)}</div></section>'
+        )
     else:
-        open_body = '<p class="empty">还没有 PR 状态（等下次 poll）</p>'
+        open_body = '<p class="prs-empty">✓ 没有待合的 PR</p>'
 
     recent_nums = [int(n) for n, s in pr_states.items()
                    if s in ("merged", "closed") and n.isdigit()]
@@ -67,30 +81,42 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
         rows = []
         for number in recent_nums:
             info = known.get(number, {})
-            label = "已合并" if pr_states.get(str(number)) == "merged" else "已关闭"
-            title = info.get("title") or "（无标题）"
-            text = f"PR #{number} · {label} · {title}"
-            inner = f'<span class="row-main">{html.escape(text)}</span>'
+            state = pr_states.get(str(number))
+            raw_title = info.get("title") or "（无标题）"
+            scope, title = _split_scope(raw_title)
+            parts = [f'<span class="pr-num">PR #{number}</span>']
+            if scope:
+                parts.append(f'<span class="pr-scope">{html.escape(scope)}</span>')
+            parts.append(
+                f'<span class="pr-title" title="{html.escape(title, quote=True)}">'
+                f'{html.escape(title or "（无标题）")}</span>')
+            if state == "closed":
+                parts.append('<span class="badge closed">已关闭</span>')
+            when = info.get("when")
+            if when is not None:
+                parts.append(
+                    f'<span class="pr-date">{when.astimezone():%m-%d}</span>')
+            inner = "".join(parts)
             url = _url_for(number, info)
             if url:
                 rows.append(
-                    f'<a class="list-row" href="{html.escape(url, quote=True)}" '
+                    f'<a class="pr-row" href="{html.escape(url, quote=True)}" '
                     f'target="_blank" rel="noopener">{inner}</a>')
             else:
-                rows.append(f'<div class="list-row">{inner}</div>')
-        recent_body = "\n".join(rows)
+                rows.append(f'<div class="pr-row">{inner}</div>')
+        recent_body = "\n".join(rows) + '<p class="pr-note">显示最近 20 条</p>'
     else:
         recent_body = '<p class="empty">（暂无合并 / 关闭）</p>'
 
     body = (
         '<div class="stack">'
-        '<section class="panel"><h2>开着的（待你合）</h2>'
-        f'<div class="body">{open_body}</div></section>'
+        f'{open_body}'
         '<section class="panel"><h2>最近合并 / 关闭</h2>'
         f'<div class="body">{recent_body}</div></section>'
         '</div>'
     )
-    return _subpage_html("PR", body, head_right)
+    return _subpage_html("PR", body, head_right, crumb=True,
+                         main_class="prs-main")
 
 
 def render_prs_page(db_path: Path | str) -> str:
