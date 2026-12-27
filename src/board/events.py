@@ -1,0 +1,212 @@
+"""`/events` page: status distribution, 30-day chart, filter chips, pagination."""
+from __future__ import annotations
+
+import html
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from .data import (
+    EVENT_DAILY_DAYS,
+    EVENTS_PAGE_SIZE,
+    _events_with_approvals,
+    _pr_state_data,
+    connect_ro,
+)
+from .fmt import _parse_ts
+from .widgets import _event_badge, _progress_row_html, _subpage_html
+
+EVENT_FILTERS = (
+    ("all", "全部"),
+    ("open", "PR 开着"),
+    ("merged", "已合并"),
+    ("closed", "已关闭"),
+    ("failed", "失败"),
+    ("waiting", "等审批"),
+)
+EVENT_FILTER_KEYS = {key for key, _ in EVENT_FILTERS}
+_FILTER_TO_BADGE = {
+    "open": "PR 开着",
+    "merged": "已合并",
+    "closed": "已关闭",
+    "failed": "失败",
+    "waiting": "待批准",
+}
+# Stacked distribution groups, in legend order. The CSS classes share the
+# badge palette (merged/closed/other grey, open/wait amber, fail red).
+EVENT_STATUS_GROUPS = (
+    ("merged", "已合并"),
+    ("open", "PR 开着"),
+    ("closed", "已关闭"),
+    ("fail", "失败"),
+    ("waiting", "待批准"),
+    ("other", "其他"),
+)
+_BADGE_TO_GROUP = {
+    "已合并": "merged",
+    "PR 开着": "open",
+    "已关闭": "closed",
+    "失败": "fail",
+    "待批准": "waiting",
+}
+_FILTER_TO_GROUP = {
+    "open": "open",
+    "merged": "merged",
+    "closed": "closed",
+    "failed": "fail",
+    "waiting": "waiting",
+}
+
+
+def _event_status_counts(rows, by_event, pr_states) -> dict[str, int]:
+    counts = {key: 0 for key, _ in EVENT_STATUS_GROUPS}
+    for row in rows:
+        badge_text, _ = _event_badge(
+            str(row["status"]), by_event.get(row["id"], []), pr_states)
+        counts[_BADGE_TO_GROUP.get(badge_text, "other")] += 1
+    return counts
+
+
+def _event_status_bar_html(counts: dict[str, int]) -> str:
+    total = sum(counts.values())
+    segments = []
+    if total > 0:
+        for key, _label in EVENT_STATUS_GROUPS:
+            count = counts.get(key, 0)
+            if count <= 0:
+                continue
+            pct = count * 100.0 / total
+            segments.append(
+                f'<span class="ev-status-seg {key}" style="width:{pct:.1f}%"></span>'
+            )
+    legend = " · ".join(
+        f"{label} {counts.get(key, 0)}" for key, label in EVENT_STATUS_GROUPS
+    )
+    return (
+        '<div class="ev-status">'
+        f'<div class="ev-status-bar" role="img" aria-label="事件状态分布">'
+        f'{"".join(segments)}</div>'
+        f'<div class="ev-status-legend">{legend}</div>'
+        '</div>'
+    )
+
+
+def _event_daily_html(rows, today: date | None = None) -> str:
+    """Last 30 local days of event creation, one bar per day."""
+    today_local = today or datetime.now().astimezone().date()
+    days = [
+        today_local - timedelta(days=EVENT_DAILY_DAYS - 1 - offset)
+        for offset in range(EVENT_DAILY_DAYS)
+    ]
+    counts: dict[date, int] = {day: 0 for day in days}
+    for row in rows:
+        ts = _parse_ts(row["created_at"])
+        if ts is None:
+            continue
+        day = ts.astimezone().date()
+        if day in counts:
+            counts[day] += 1
+    max_count = max(counts.values()) if counts else 0
+    bars = []
+    for day in days:
+        count = counts[day]
+        if count > 0 and max_count > 0:
+            height = max(6.0, count * 100.0 / max_count)
+            cls = "ev-day-bar"
+            style = f"height:{height:.1f}%"
+        else:
+            cls = "ev-day-bar zero"
+            style = "height:2px"
+        tip = f"{day.strftime('%m-%d')} · {count} 件"
+        bars.append(
+            f'<div class="ev-day" title="{html.escape(tip, quote=True)}">'
+            f'<span class="{cls}" style="{style}"></span></div>'
+        )
+    return (
+        '<div class="ev-daily-wrap">'
+        f'<div class="ev-daily-label">近 {EVENT_DAILY_DAYS} 天活动</div>'
+        f'<div class="ev-daily">{"".join(bars)}</div>'
+        '</div>'
+    )
+
+
+def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
+                      page: int = 1) -> str:
+    if st not in EVENT_FILTER_KEYS:
+        st = "all"
+    if page < 1:
+        page = 1
+    rows, by_event = _events_with_approvals(conn)
+    pr_states, _fetched_at = _pr_state_data(conn)
+    counts = _event_status_counts(rows, by_event, pr_states)
+    if st == "all":
+        filtered = rows
+    else:
+        want = _FILTER_TO_BADGE[st]
+        filtered = []
+        for row in rows:
+            badge_text, _ = _event_badge(
+                str(row["status"]), by_event.get(row["id"], []), pr_states)
+            if badge_text == want:
+                filtered.append(row)
+    total = len(filtered)
+    pages = max(1, (total + EVENTS_PAGE_SIZE - 1) // EVENTS_PAGE_SIZE)
+    if page > pages:
+        page = pages
+    start = (page - 1) * EVENTS_PAGE_SIZE
+    page_rows = filtered[start:start + EVENTS_PAGE_SIZE]
+    if page_rows:
+        list_html = "\n".join(
+            _progress_row_html(row, by_event.get(row["id"], []), pr_states)
+            for row in page_rows
+        )
+    else:
+        list_html = '<p class="empty">没有符合条件的记录</p>'
+
+    filter_counts = {"all": len(rows)}
+    for key, group in _FILTER_TO_GROUP.items():
+        filter_counts[key] = counts.get(group, 0)
+    chips = "\n".join(
+        '<a' + (' class="on"' if key == st else '')
+        + f' href="/events?st={key}">{label} {filter_counts.get(key, 0)}</a>'
+        for key, label in EVENT_FILTERS
+    )
+    prev_html = (
+        f'<a href="/events?st={st}&page={page - 1}">← 上一页</a>'
+        if page > 1 else '<span class="disabled">← 上一页</span>'
+    )
+    next_html = (
+        f'<a href="/events?st={st}&page={page + 1}">下一页 →</a>'
+        if page < pages else '<span class="disabled">下一页 →</span>'
+    )
+    overview = (
+        '<section class="panel" id="events-overview">'
+        f'<div class="body ev-overview">'
+        f'{_event_status_bar_html(counts)}'
+        f'{_event_daily_html(rows)}'
+        '</div></section>'
+    )
+    body = (
+        '<div class="stack">'
+        f'{overview}'
+        '<section class="panel" id="events-list">'
+        f'<div class="chips">{chips}</div>'
+        '<div class="events-bar">'
+        f'<span class="events-meta">共 {total} 条 · 第 {page} / {pages} 页</span>'
+        f'<span class="pager">{prev_html}{next_html}</span>'
+        '</div>'
+        f'<div class="body">{list_html}</div>'
+        f'<div class="pager pager-bottom">{prev_html}{next_html}</div>'
+        '</section>'
+        '</div>'
+    )
+    return _subpage_html("活动", body)
+
+
+def render_events_page(db_path: Path | str, st: str = "all",
+                       page: int = 1) -> str:
+    conn = connect_ro(Path(db_path))
+    try:
+        return _events_page_html(conn, st, page)
+    finally:
+        if conn is not None:
+            conn.close()

@@ -1,0 +1,1195 @@
+"""Combined `--selftest`: renders every page, hits HTTP + SSE on loopback."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from .approvals import render_approvals_page
+from .data import BIND_HOST, PR_STATES_KEY, _state_fingerprint, connect_ro
+from .detail import render_event_page
+from .events import render_events_page
+from .home import render_page
+from .prs import render_prs_page
+from .server import BoardServer
+from .spend import render_spend_page
+from .theme import _CSS
+from .widgets import (
+    _acceptance_tile_html,
+    _alarm_html,
+    _event_badge,
+    _month_shift,
+    _pr_heatmap_html,
+)
+
+def _selftest() -> int:
+    import hashlib
+    import http.client
+    import tempfile
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    import db as dbmod
+    import worker as worker_mod
+
+    def digest(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    original_daily = os.environ.get("WICK_DAILY_BUDGET")
+    original_usd_cny = os.environ.get("WICK_USD_CNY")
+    os.environ["WICK_DAILY_BUDGET"] = "5"
+    os.environ.pop("WICK_USD_CNY", None)
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+
+            # A missing DB renders the page without creating a file.
+            missing = root / "missing.db"
+            missing_html = render_page(missing)
+            assert not missing.exists(), "看板不该创建数据库文件"
+            for marker in ("最近活动 · 最近 5 条", "今日花费", "最近决定", "最近失败",
+                           "告警", "python src/cli.py approve",
+                           "待你合 PR", "还没有 PR 状态", "验收目标"):
+                assert marker in missing_html, (marker, missing_html)
+            assert "无需批准" not in missing_html
+
+            # Empty DB (schema present, no rows) renders without writing.
+            empty = root / "empty.db"
+            dbmod.connect(empty).close()
+            empty_before = digest(empty)
+            empty_html = render_page(empty)
+            assert digest(empty) == empty_before, "空库渲染改动了数据库文件"
+            for marker in ("最近活动 · 最近 5 条", "没有等待中的审批",
+                           "已批 0 · 已拒 0",
+                           "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
+                           "待你合 PR", "验收目标", "30 天目标 ≤ 10 次",
+                           "滚动 30 天 0 次为上线前旧账",
+                           "次人工决定", "没有等待中的审批"):
+                assert marker in empty_html, (marker, empty_html)
+            assert "无需批准" not in empty_html
+            assert 'class="now' not in empty_html, "空闲时不渲染 now 行"
+            assert 'class="alarm-banner"' not in empty_html, "无告警时不该有 banner"
+            assert "最近告警" not in empty_html
+            assert "近 30 天人工决定" not in empty_html
+
+            # #222/#230: acceptance KPI tile with a fixed "now" pins D and wording.
+            empty_ro = connect_ro(empty)
+            assert empty_ro is not None
+            try:
+                fixed_acc = _acceptance_tile_html(empty_ro, today=date(2026, 12, 26))
+            finally:
+                empty_ro.close()
+            for marker in ("30 天目标 ≤ 10 次",
+                           "滚动 30 天 0 次为上线前旧账",
+                           "第 10 / 30 天 · 距窗口满还有 20 天",
+                           "10/30", "次人工决定", "stroke-dasharray="):
+                assert marker in fixed_acc, (marker, fixed_acc)
+            assert "已达标" not in fixed_acc
+            met_acc = _acceptance_tile_html(None, today=date(2027, 1, 15))
+            assert ("第 30 / 30 天" in met_acc and "30/30" in met_acc
+                    and "已达标" in met_acc), met_acc
+            assert "距 30 天窗口满还有" not in met_acc
+
+            # M counts human decisions since 12-16 (local midnight), excluding
+            # auto-approved grants and older rows; rolling N matches M here.
+            acc_db = root / "acceptance.db"
+            aconn = dbmod.connect(acc_db)
+            for stamp, status, detail in (
+                ("2026-12-20T04:00:00+00:00", "approved", "{}"),
+                ("2026-12-25T04:00:00+00:00", "rejected", "{}"),
+                ("2026-12-24T04:00:00+00:00", "approved",
+                 json.dumps({"auto_approved_because": "改动小而可逆"})),
+                ("2025-01-01T00:00:00+00:00", "approved", "{}"),
+            ):
+                aconn.execute(
+                    "INSERT INTO approvals (event_id, action, detail, status, "
+                    "created_at, decided_at) VALUES (NULL, '提 PR', ?, ?, ?, ?)",
+                    (detail, status, stamp, stamp),
+                )
+            aconn.commit()
+            aconn.close()
+            aro = connect_ro(acc_db)
+            assert aro is not None
+            try:
+                acc_fixed = _acceptance_tile_html(aro, today=date(2026, 12, 26))
+                acc_day30 = _acceptance_tile_html(aro, today=date(2027, 1, 15))
+            finally:
+                aro.close()
+            assert ('<div class="v">2 <span class="u">次人工决定</span></div>'
+                    in acc_fixed), acc_fixed
+            assert ("滚动 30 天 2 次（上线前旧账 0 次）"
+                    in acc_fixed), acc_fixed
+            assert ("第 10 / 30 天 · 距窗口满还有 20 天"
+                    in acc_fixed), acc_fixed
+            assert "已达标" in acc_day30 and "未达标" not in acc_day30, acc_day30
+
+            # The read-only connection itself refuses writes.
+            ro = connect_ro(empty)
+            assert ro is not None
+            try:
+                try:
+                    ro.execute(
+                        "INSERT INTO meta (key, value, updated_at) VALUES ('x', 'y', 'z')"
+                    )
+                except sqlite3.OperationalError:
+                    pass
+                else:
+                    raise AssertionError("只读连接竟然能写入")
+            finally:
+                ro.close()
+
+            # Seeded DB: every block has something real to show.
+            data = root / "data.db"
+            conn = dbmod.connect(data)
+
+            e_pr, _ = dbmod.enqueue(
+                conn, "github_issue", "cmyyy/wick#10",
+                {"title": "有 PR 那条", "number": 10,
+                 "url": "https://github.com/cmyyy/wick/issues/10"})
+            ev = dbmod.claim_next(conn, "board-selftest")
+            assert ev is not None and ev["id"] == e_pr
+            assert dbmod.record_usage(conn, e_pr, "board-selftest", ev["attempts"],
+                                      cost_usd=0.12, api_calls=2, total_tokens=1234)
+            aid_pr = dbmod.request_approval(
+                conn, e_pr, "提 PR",
+                {"repo": "cmyyy/wick", "number": 10, "title": "有 PR 那条",
+                 "pr_title": "补上只读看板", "branch": "wick/issue-10",
+                 "files": ["src/board.py", "README.md"], "diff": "+12/-3",
+                 "risk": "auto", "risk_reason": "改动小而可逆",
+                 "reviewer": {"decision": "auto", "reason": "只读了看板代码"},
+                 "checks": "12/12",
+                 "summary": "第一行摘要\n第二行摘要"},
+                worker_id="board-selftest", attempts=ev["attempts"])
+            assert aid_pr is not None
+            assert dbmod.finish_event(conn, e_pr, "done", "board-selftest", ev["attempts"])
+            dbmod.decide_approval(conn, aid_pr, True)
+            dbmod.mark_executed(conn, aid_pr,
+                                extra={"url": "https://github.com/cmyyy/wick/pull/4242",
+                                       "commit": "abc123"})
+            did_sent = dbmod.add_delivery(conn, e_pr, "已提 PR #4242\n第二行投递")
+            assert did_sent is not None
+            conn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
+                         (dbmod.now(), did_sent))
+            dbmod.add_delivery(conn, e_pr, "长" * 250)
+            conn.commit()
+
+            e_wait, _ = dbmod.enqueue(conn, "github_issue", "cmyyy/wick#11",
+                                      {"title": "等待批准的活"})
+            ev2 = dbmod.claim_next(conn, "board-selftest")
+            assert ev2 is not None and ev2["id"] == e_wait
+            aid_wait = dbmod.request_approval(
+                conn, e_wait, "提 PR",
+                {"repo": "cmyyy/wick", "number": 11,
+                 "title": "等待批准的标题", "pr_title": "等待批准的 PR 标题"},
+                worker_id="board-selftest", attempts=ev2["attempts"])
+            assert aid_wait is not None
+            assert dbmod.finish_event(conn, e_wait, "done", "board-selftest", ev2["attempts"])
+
+            e_fail, _ = dbmod.enqueue(conn, "manual", "失败的活", {"title": "失败的活"})
+            ev3 = dbmod.claim_next(conn, "board-selftest")
+            assert ev3 is not None and ev3["id"] == e_fail
+            assert dbmod.finish_event(conn, e_fail, "failed", "board-selftest",
+                                      ev3["attempts"],
+                                      "第一行错误" + "长" * 100 + "\n第二行不该出现")
+
+            e_run, _ = dbmod.enqueue(conn, "manual", "正在跑", {"title": "正在跑"})
+            ev4 = dbmod.claim_next(conn, "board-selftest-2")
+            assert ev4 is not None and ev4["id"] == e_run and ev4["status"] == "running"
+
+            dbmod.enqueue(conn, "manual", "排队的活", {"title": "排队的活"})
+
+            # Second human decision: a rejected standalone approval.
+            aid_rej = dbmod.request_approval(conn, None, "提 PR", {"title": "被驳回"})
+            assert aid_rej is not None
+            dbmod.decide_approval(conn, aid_rej, False)
+
+            # Auto-approved grant: no human decided, so it renders as 自动
+            # instead of 已批 and stays out of the human-decision count.
+            aid_auto = dbmod.request_approval(
+                conn, None, "提 PR", {"title": "自动放行的那条"})
+            assert aid_auto is not None
+            dbmod.mark_auto_approved(conn, aid_auto, "改动小而可逆")
+
+            # Four old decided approvals: older than the 30-day decision window.
+            for i in range(1, 5):
+                conn.execute(
+                    "INSERT INTO approvals (event_id, action, detail, status, created_at, decided_at) "
+                    "VALUES (NULL, '提 PR', ?, 'approved', ?, ?)",
+                    (json.dumps({"number": 100 + i, "title": f"旧决定-{i}"},
+                                ensure_ascii=False),
+                     f"2021-01-0{i}T00:00:00+00:00",
+                     f"2021-01-0{i}T00:00:00+00:00"),
+                )
+
+            # A yesterday event contributes to the 7-day chart but not today.
+            yesterday_local = (datetime.now().astimezone() - timedelta(days=1))
+            yesterday_noon = yesterday_local.replace(hour=12, minute=0, second=0,
+                                                    microsecond=0)
+            conn.execute(
+                "INSERT INTO events (dedupe_key, source_type, source_id, payload, status, "
+                "created_at, updated_at, cost_usd) VALUES (?, 'manual', '昨日花费', '{}', "
+                "'done', ?, ?, ?)",
+                ("selftest-yesterday-cost", yesterday_noon.astimezone(timezone.utc).isoformat(),
+                 yesterday_noon.astimezone(timezone.utc).isoformat(), 0.50),
+            )
+
+            # Three older failures: total 4 failed events in the sidebar count.
+            for i in range(1, 4):
+                stamp = f"2020-01-0{i}T00:00:00+00:00"
+                conn.execute(
+                    "INSERT INTO events (dedupe_key, source_type, source_id, payload, status, "
+                    "created_at, updated_at, error) VALUES (?, 'manual', ?, '{}', 'failed', ?, ?, ?)",
+                    (f"selftest-fail-{i}", f"old-fail-{i}", stamp, stamp, f"旧失败 {i}"),
+                )
+
+            # 25 older events exercise the LIMIT 5 progress list and /events
+            for i in range(25):
+                dbmod.enqueue(conn, "manual", f"bulk-{i:02d}", {"title": f"批量 {i}"})
+            conn.execute(
+                "UPDATE events SET updated_at='2020-01-01T00:00:00+00:00' "
+                "WHERE source_id LIKE 'bulk-%'"
+            )
+
+            # Alarms stay out of the progress list; only the newest one shows
+            # in the sidebar alarm panel.
+            e_alarm_old, _ = dbmod.enqueue(
+                conn, "self_alarm", "poll:recovered",
+                {"title": "GitHub 轮询:recovered"})
+            e_alarm_new, _ = dbmod.enqueue(
+                conn, "self_alarm", "GitHub 轮询:down:SSL",
+                {"title": "GitHub 轮询:down:SSL"})
+            conn.execute(
+                "UPDATE events SET updated_at='2020-01-02T00:00:00+00:00' WHERE id=?",
+                (e_alarm_old,),
+            )
+            conn.commit()
+
+            dbmod.set_meta(conn, worker_mod.HEARTBEAT_KEY,
+                           f"board-selftest#1|fix|{dbmod.now()}")
+            dbmod.set_meta(conn, worker_mod.POLL_OK_KEY, dbmod.now())
+            conn.close()
+
+            data_before = digest(data)
+            data_html = render_page(data)
+            assert digest(data) == data_before, "有数据渲染改动了数据库文件"
+
+            for marker in (
+                "实时更新 · 更新于",
+                '<span class="brand">wick</span>',
+                "最近活动 · 最近 5 条", "今日花费", "最近决定 · 近 30 天",
+                "最近失败", "告警",
+                "验收目标", "30 天目标 ≤ 10 次",
+                "滚动 30 天 2 次（上线前旧账 0 次）",
+                "第 11 / 30 天 · 距窗口满还有 19 天",
+                'new EventSource("/events")',
+                "worker alive", "心跳", "poll ok ·", "秒前",
+                "cmyyy/wick#10", "cmyyy/wick#11",
+                "有 PR 那条", "等待批准的活",
+                "失败的活", "正在跑", "排队的活",
+                ">待批准<", ">已提 PR<", ">失败<", ">进行中<", ">排队<",
+                'title="https://github.com/cmyyy/wick/pull/4242"',
+                ">PR #4242<",
+                "GitHub 轮询:down:SSL", "· 最近一条",
+                'class="alarm recovered"', "已恢复",
+                "待你合 PR", "还没有 PR 状态",
+                'class="alarm-banner"',
+                "告警：GitHub 轮询:down:SSL · ",
+                '<div class="tile t-approve" id="approve">',
+                '<div class="v waiting">1</div>',
+                f"#{aid_wait} · 提 PR · 等待批准的标题",
+                f"python src/cli.py approve {aid_wait}",
+                "python src/cli.py approve &lt;id&gt;",
+                # Spend tile: bar, calls/tokens/week, 7-day SVG area chart.
+                '<div class="v">¥0.86 <span class="u">≈ $0.12</span> '
+                '<span class="u">/ ¥36.00 上限</span></div>',
+                "/ ¥36.00 上限",
+                "2 次调用 · 1.2k tokens · 近 7 天 ¥4.46",
+                'style="width:2.4%"',
+                '<svg class="spark"',
+                '<linearGradient id="sg"',
+                'fill="url(#sg)"',
+                "L260,40 L0,40 Z",
+                # Acceptance ring SVG.
+                '<svg class="ring"',
+                'stroke-dasharray="',
+                ">11/30</text>",
+                # Decisions: 30-day stacked bar + counts, no text list.
+                'class="dec-bar"', 'class="dec-seg auto"',
+                'class="dec-seg human"', 'class="dec-seg reject"',
+                "自动 1 · 人批 1 · 驳回 1",
+                # Failures: count + newest failure + link, no error list.
+                'class="fail-stat"', '<div class="v">4</div>',
+                "最近：", "失败的活",
+                'href="/events?st=failed"',
+                # Footer
+                "只读 · 数据变化即刷新 · 批准走",
+                # #232: 两卡整卡入口 + 「查看全部 →」.
+                'href="/approvals"', 'href="/prs"', "查看全部 →",
+            ):
+                assert marker in data_html, (marker, data_html)
+
+            assert data_html.count('href="/approvals"') == 2, data_html
+            assert data_html.count('href="/prs"') == 1
+            assert data_html.count('href="/spend"') == 1
+            assert data_html.count('href="/events?st=failed"') == 1
+            assert 'class="tile-link" href="/spend"' in data_html
+            assert data_html.count("查看全部 →") == 4
+            assert "查看历史 →" in data_html
+            assert ".t-spend{box-shadow:inset 0 2px 0 rgba(88,166,255,.7)" in _CSS
+            assert '.tile-link{' in _CSS
+            assert data_html.count('<div class="tile t-target"') == 1
+            assert data_html.count('<div class="tile t-spend"') == 1
+            assert data_html.count('<div class="tile t-approve"') == 1
+            assert data_html.count('<div class="tile t-merge"') == 1
+            assert data_html.count('<svg') >= 2, "环形图与面积图都该在"
+            assert "--bg:#090d12" in _CSS
+            assert "max-width:1360px" in _CSS
+            assert "@keyframes pulse" in _CSS
+            assert "@keyframes update-flash" in _CSS
+            assert "prefers-reduced-motion: reduce" in _CSS
+            assert "radial-gradient" in _CSS and "linear-gradient" in _CSS
+            assert "26px 26px" in _CSS, "点阵网格"
+            assert 'classList.add("flash")' in data_html, "SSE 换完 DOM 应闪一下"
+            assert "今日 $0.12 / $5.00" not in data_html
+            assert "近 30 天人工决定" not in data_html
+            # 最近决定: stacked bar only, no 5-row text list.
+            decisions_block = data_html.split('<section class="panel" id="decisions">', 1)[1] \
+                .split("</section>", 1)[0]
+            for gone in ("自动放行的那条", "被驳回", "旧决定-4", 'class="verdict'):
+                assert gone not in decisions_block, (gone, decisions_block)
+            assert ('class="dec-seg auto" style="width:33.3%"' in decisions_block
+                    and 'class="dec-seg human" style="width:33.3%"' in decisions_block
+                    and 'class="dec-seg reject" style="width:33.3%"' in decisions_block
+                    ), decisions_block
+            assert 'href="/approvals"' in decisions_block
+            # 最近失败: count + newest line + link, no error list.
+            failures_block = data_html.split('<section class="panel" id="failures">', 1)[1] \
+                .split("</section>", 1)[0]
+            assert '<div class="v">4</div>' in failures_block, failures_block
+            assert "第一行错误" not in failures_block, failures_block
+            assert "失败" in failures_block and "最近：" in failures_block
+            assert 'href="/events?st=failed"' in failures_block, failures_block
+            assert "white-space:nowrap" in _CSS and "text-overflow:ellipsis" in _CSS
+            assert "-webkit-line-clamp:2" in _CSS
+            assert "font-size:11.5px" not in _CSS and "font-size:10px" not in _CSS
+            assert 'class="panel key"' not in data_html, "旧侧栏浅底卡片已挪进 KPI"
+            assert not re.search(r"<time[^>]*>\s*<b>", data_html), \
+                "进度行不该再拼绝对时间"
+            assert not re.search(r"<b>\d{2}-\d{2} \d{2}:\d{2}</b>", data_html)
+            assert re.search(r'<time class="when"[^>]*data-rel[^>]*>[^<]+</time>',
+                             data_html), "进度行时间应只显示相对时间"
+            # 徽章按深色底重新配色：.pr（琥珀）与 .merged（灰蓝）不共用一套。
+            assert ".badge.pr{color:var(--amber)" in _CSS
+            assert "background:rgba(227,179,65,.12)" in _CSS
+            assert ".badge.merged{color:#8fa3b8" in _CSS
+            assert "background:rgba(143,163,184,.12)" in _CSS
+            assert re.search(r'data-beat="[^"]+">[^<]*秒<', data_html), data_html
+            assert re.search(r'data-ok-age="[^"]+">[^<]*秒前<', data_html), data_html
+            for js_unit in ('" 秒"', '" 分钟"', '" 小时"', '" 秒前"',
+                            '" 分钟前"', '" 小时前"'):
+                assert js_unit in data_html, (js_unit, data_html)
+
+            progress_block = data_html.split('<section class="panel" id="progress">', 1)[1] \
+                .split("</section>", 1)[0]
+            assert data_html.count('class="row progress-row"') == 5, \
+                data_html.count('class="row progress-row"')
+            assert progress_block.count('<a class="row progress-row" href="/event?id=') == 5, \
+                progress_block
+            # Standalone approvals have no event_id, so no /event links in
+            # the decision panel; the progress rows carry the event links.
+
+            # #236: progress header links to all events.
+            assert 'class="panel-more" href="/events"' in progress_block, progress_block
+            assert "查看全部 34 条 →" in progress_block, progress_block
+
+            # #244: heatmap is a single-month calendar (7 rows x month weeks).
+            heat_today = date(2026, 12, 27)
+            heat_page = render_page(data, today=heat_today)
+            heat_block = heat_page.split('<section class="panel" id="heatmap">', 1)[1] \
+                .split("</section>", 1)[0]
+            assert "<h2>每日 PR · 2026-12</h2>" in heat_block, heat_block
+            heat_grid = heat_block.split('<div class="heat-grid">', 1)[1] \
+                .split("</div>", 1)[0]
+            # Dec 2026: 1st is Tue, 31st is Thu -> 5 week columns = 35 cells.
+            assert heat_grid.count('class="heat-cell ') == 35, \
+                heat_grid.count('class="heat-cell ')
+            assert heat_block.count('class="heat-cell ') > 28
+            assert heat_grid.count("title=") == 35, "每格都该有 title"
+            assert heat_grid.count('title="2026-12-') == 31, heat_grid
+            assert heat_grid.count('class="heat-cell blank"') == 4, heat_grid
+            assert heat_grid.count('class="heat-cell lv0 future"') == 4, heat_grid
+            assert "少" in heat_block and "多" in heat_block
+            assert "本月 " in heat_block and "最高 1 天" in heat_block
+            assert 'href="/?m=2026-11"' in heat_block, heat_block
+            assert 'class="heat-nav disabled"' in heat_block, heat_block
+            assert 'href="/?m=2027-01"' not in heat_block, heat_block
+            assert ".heat-cell.lv0{background:#1b2532}" in _CSS
+            assert ".heat-cell.lv4{background:#4fd1c5}" in _CSS
+            assert "grid-template-rows:repeat(7,14px)" in _CSS
+            assert "grid-auto-columns:14px" in _CSS
+            assert "gap:4px" in _CSS
+            assert "border-radius:3px" in _CSS
+            assert ".heat-cell.future{background:transparent;border:1px dashed" in _CSS
+            assert ".heat-cell[title]:not([title=\"\"]):hover" in _CSS
+            assert ".heat-nav.disabled{" in _CSS
+
+            # #236: heatmap counts executed PR approvals by local day, 5 levels.
+            heat_db = root / "heat.db"
+            hconn = dbmod.connect(heat_db)
+
+            def local_stamp(year: int, month: int, day: int) -> str:
+                local = datetime(year, month, day, 12, 0, 0).astimezone()
+                return local.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+            heat_fixtures = [(27, 5, 100), (25, 3, 200), (23, 1, 300)]
+            for day, count, base in heat_fixtures:
+                stamp = local_stamp(2026, 12, day)
+                for i in range(count):
+                    hconn.execute(
+                        "INSERT INTO approvals (event_id, action, detail, status, "
+                        "created_at, executed_at) VALUES (NULL, '提 PR', ?, "
+                        "'approved', ?, ?)",
+                        (json.dumps({"url":
+                                     f"https://github.com/cmyyy/wick/pull/{base + i}"}),
+                         stamp, stamp),
+                    )
+            # Neither unexecuted rows nor executed rows without a PR URL count.
+            hconn.execute(
+                "INSERT INTO approvals (event_id, action, detail, status, created_at) "
+                "VALUES (NULL, '提 PR', ?, 'approved', ?)",
+                (json.dumps({"url": "https://github.com/cmyyy/wick/pull/900"}),
+                 local_stamp(2026, 12, 27)),
+            )
+            hconn.execute(
+                "INSERT INTO approvals (event_id, action, detail, status, "
+                "created_at, executed_at) VALUES (NULL, '提 PR', '{}', 'approved', ?, ?)",
+                (local_stamp(2026, 12, 27), local_stamp(2026, 12, 27)),
+            )
+            hconn.commit()
+            hconn.close()
+            hro = connect_ro(heat_db)
+            assert hro is not None
+            try:
+                heat_html = _pr_heatmap_html(hro, today=date(2026, 12, 27))
+                nov_html = _pr_heatmap_html(hro, month=date(2026, 11, 1),
+                                            today=date(2026, 12, 27))
+            finally:
+                hro.close()
+            assert ('<span class="heat-cell lv4" '
+                    'title="2026-12-27 · 5 个 PR"></span>') in heat_html, heat_html
+            assert ('<span class="heat-cell lv3" '
+                    'title="2026-12-25 · 3 个 PR"></span>') in heat_html, heat_html
+            assert ('<span class="heat-cell lv1" '
+                    'title="2026-12-23 · 1 个 PR"></span>') in heat_html, heat_html
+            assert ('<span class="heat-cell lv0" '
+                    'title="2026-12-22 · 0 个 PR"></span>') in heat_html, heat_html
+            assert ('class="heat-cell lv0 future" '
+                    'title="2026-12-28 · 0 个 PR"') in heat_html, heat_html
+            assert "2026-12-" in heat_html and "2026-11-" not in heat_html
+            assert "本月 9 个 PR · 最高 1 天 5 个" in heat_html, heat_html
+            assert "本月 0 个 PR · 最高 1 天 0 个" in nov_html, nov_html
+            assert "2026-11-01" in nov_html and "2026-12-" not in nov_html
+
+            # #244: ?m=YYYY-MM picks the month; bad/future falls back to now.
+            nov_page = render_page(heat_db, "2026-11", today=date(2026, 12, 27))
+            nov_block = nov_page.split('<section class="panel" id="heatmap">', 1)[1] \
+                .split("</section>", 1)[0]
+            assert "<h2>每日 PR · 2026-11</h2>" in nov_block, nov_block
+            nov_grid = nov_block.split('<div class="heat-grid">', 1)[1] \
+                .split("</div>", 1)[0]
+            # Nov 2026: 1st is Sun, 30th is Mon -> 6 week columns = 42 cells.
+            assert nov_grid.count('class="heat-cell ') == 42, \
+                nov_grid.count('class="heat-cell ')
+            assert nov_grid.count('title="2026-11-') == 30, nov_grid
+            assert "2026-12-" not in nov_grid
+            assert 'href="/?m=2026-10"' in nov_block, nov_block
+            assert 'href="/?m=2026-12"' in nov_block, "past month keeps › active"
+            assert 'class="heat-nav disabled"' not in nov_block
+            for bad in ("2026-13", "abcd", "2027-01", "2026-00", ""):
+                fb = render_page(heat_db, bad, today=date(2026, 12, 27))
+                assert "<h2>每日 PR · 2026-12</h2>" in fb, (bad, fb)
+
+            # Unresolved alarm (no heartbeat, no recovery) stays open, not 已恢复.
+            alarm_db = root / "alarm-open.db"
+            aconn = dbmod.connect(alarm_db)
+            aconn.execute(
+                "INSERT INTO events (dedupe_key, source_type, source_id, payload, "
+                "status, created_at, updated_at) VALUES ('alarm-open', 'self_alarm', "
+                "'GitHub 轮询:down:x', ?, 'done', ?, ?)",
+                (json.dumps({"title": "GitHub 轮询:down:x"}),
+                 "2026-12-27T00:00:00+00:00", "2026-12-27T00:00:00+00:00"),
+            )
+            aconn.commit()
+            aconn.close()
+            aro = connect_ro(alarm_db)
+            assert aro is not None
+            try:
+                open_alarm = _alarm_html(aro)
+            finally:
+                aro.close()
+            assert 'class="alarm open"' in open_alarm, open_alarm
+            assert "已恢复" not in open_alarm, open_alarm
+
+            detail_html = render_event_page(data, e_pr)
+            assert detail_html is not None
+            for marker in (
+                "← 看板", 'href="/"',
+                "#10 有 PR 那条", ">已提 PR<",
+                'href="https://github.com/cmyyy/wick/pull/4242"',
+                ">PR #4242</a>",
+                "基本", "判定与审批", "改动", "摘要", "投递", "原文",
+                f"#{e_pr}", "来源类型", "GitHub issue", "来源", "cmyyy/wick#10",
+                "状态", "已完成", "尝试次数", "创建", "更新",
+                "0.12", "2 次调用", "1234 tokens",
+                f"#{aid_pr}", "动作", "提 PR", "已批准",
+                "判定", "auto · 改动小而可逆",
+                "复核", "只读了看板代码",
+                "自检", "12/12", "决定于", "执行于",
+                "文件", "src/board.py", "README.md", "改动", "+12/-3",
+                "提交", "abc123", "PR 标题", "补上只读看板",
+                "分支", "wick/issue-10", "链接",
+                "第一行摘要", "第二行摘要",
+                'class="dump"',
+                "已提 PR #4242", "sent",
+                "https://github.com/cmyyy/wick/issues/10",
+            ):
+                assert marker in detail_html, (marker, detail_html)
+            assert "长" * 201 not in detail_html, "投递 body 应截到 200 字"
+            assert "长" * 200 in detail_html
+            for raw in (">source_type<", ">source_id<", ">status<", ">attempts<",
+                        ">created_at<", ">updated_at<", ">action<", ">risk<",
+                        ">reviewer<", ">checks<", ">decided_at<", ">executed_at<",
+                        ">files<", ">diff<", ">commit<", ">pr_title<", ">branch<",
+                        ">url<", ">auto_approved_because<", ">approved<", ">done<",
+                        "github_issue"):
+                assert raw not in detail_html, (raw, detail_html)
+            assert "None" not in detail_html, "缺失数据不该渲染成 None"
+            assert "<script" not in detail_html.lower(), "详情页不需要 JS"
+            assert "<form" not in detail_html.lower() and "<button" not in detail_html.lower()
+
+            # #218: PR state badges (open/merged/closed) + fallback, and the
+            # 「待你合 PR」 block (open list and empty state).
+            conn = dbmod.connect(data)
+            fp_before = _state_fingerprint(conn)
+            now_pr = dbmod.now()
+            dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
+                "fetched_at": now_pr,
+                "prs": {"4242": "open", "205": "merged", "214": "closed"},
+            }))
+            fp_after = _state_fingerprint(conn)
+            conn.close()
+            assert fp_before != fp_after, "PR 状态变化应改变 SSE 指纹"
+            pr_open_html = render_page(data)
+            for marker in ("待你合 PR", "PR 状态更新于", "PR #4242",
+                           'href="https://github.com/cmyyy/wick/pull/4242"',
+                           "#10 有 PR 那条", "等你合", ">PR 开着<",
+                           'href="/prs"', "查看全部 →"):
+                assert marker in pr_open_html, (marker, pr_open_html)
+
+            # #236: GET /events filters by badge category and paginates 25/page.
+            events_failed = render_events_page(data, "failed", 1)
+            assert "<h1>活动</h1>" in events_failed and 'href="/"' in events_failed
+            assert events_failed.count('class="row progress-row"') == 4, \
+                events_failed.count('class="row progress-row"')
+            assert "失败的活" in events_failed
+            assert "等待批准的活" not in events_failed
+            assert '<a class="on" href="/events?st=failed">失败 4</a>' in events_failed
+            assert "等审批" in events_failed and "共 4 条 · 第 1 / 1 页" in events_failed
+
+            events_waiting = render_events_page(data, "waiting", 1)
+            assert "等待批准的活" in events_waiting
+            assert "失败的活" not in events_waiting
+            assert '<a class="on" href="/events?st=waiting">等审批 1</a>' in events_waiting
+
+            events_open = render_events_page(data, "open", 1)
+            assert "有 PR 那条" in events_open
+            assert '<a class="on" href="/events?st=open">PR 开着 1</a>' in events_open
+
+            events_merged = render_events_page(data, "merged", 1)
+            assert "没有符合条件的记录" in events_merged, events_merged
+            assert "共 0 条 · 第 1 / 1 页" in events_merged
+
+            events_p1 = render_events_page(data, "all", 1)
+            events_p2 = render_events_page(data, "all", 2)
+            assert "共 34 条 · 第 1 / 2 页" in events_p1, events_p1
+            assert "共 34 条 · 第 2 / 2 页" in events_p2, events_p2
+            assert events_p1.count('class="row progress-row"') == 25
+            assert events_p2.count('class="row progress-row"') == 9
+            assert "bulk-24" in events_p1 and "bulk-24" not in events_p2
+            assert "bulk-07" in events_p2 and "bulk-07" not in events_p1
+            assert '<a class="on" href="/events?st=all">全部 34</a>' in events_p1
+            assert 'href="/events?st=all&page=2"' in events_p1
+            assert 'href="/events?st=all&page=1"' in events_p2
+            assert 'href="/event?id=' in events_p1
+            events_bad = render_events_page(data, "bogus", 0)
+            assert "共 34 条 · 第 1 / 2 页" in events_bad, events_bad
+            assert "没有符合条件的记录" not in events_p1
+
+            # #240: /events 顶部状态分布条、近 30 天柱图、chips 计数、底部分页。
+            for marker in ("状态分布", 'class="ev-status-bar"',
+                           'class="ev-status-seg open"',
+                           'class="ev-status-seg fail"',
+                           'class="ev-status-seg waiting"',
+                           'class="ev-status-seg other"',
+                           "已合并 0 · PR 开着 1 · 已关闭 0 · 失败 4 · "
+                           "待批准 1 · 其他 28",
+                           "近 30 天活动", 'class="ev-day"',
+                           'class="pager pager-bottom"'):
+                assert marker in events_p1, (marker, events_p1)
+            assert events_p1.count('class="ev-day"') == 30
+            today_local = datetime.now().astimezone().date()
+            assert f'title="{today_local:%m-%d} · 30 件"' in events_p1, events_p1
+            assert events_p1.count('href="/events?st=all&page=2"') == 2, \
+                "顶部分页与底部分页都应保留 st"
+            assert events_p2.count('href="/events?st=all&page=1"') == 2
+            assert ".ev-status-seg.fail{background:var(--red)}" in _CSS
+            assert ".ev-daily{" in _CSS and "height:56px" in _CSS
+
+            # #232: GET /approvals 列出等待中（带 approve 命令）与最近已决.
+            approvals_html = render_approvals_page(data)
+            for marker in ("<h1>审批</h1>", 'href="/"', "← 看板",
+                           "等待中的", "最近的",
+                           "近 30 天决定占比", 'class="dec-bar"',
+                           'class="dec-seg auto"', 'class="dec-seg human"',
+                           'class="dec-seg reject"',
+                           "自动 1 · 人批 1 · 驳回 1",
+                           f"#{aid_wait} · 提 PR · 等待批准的标题",
+                           f"python src/cli.py approve {aid_wait}",
+                           "已批", "已拒", "自动",
+                           f'href="/event?id={e_pr}"'):
+                assert marker in approvals_html, (marker, approvals_html)
+            assert "没有等待中的审批" not in approvals_html
+
+            # #232: GET /prs 列出开着（锚 PR url）与最近合并/关闭.
+            prs_html = render_prs_page(data)
+            for marker in ("<h1>PR</h1>", 'href="/"', "← 看板",
+                           "PR 状态更新于", "开着的（待你合）",
+                           "最近合并 / 关闭",
+                           "PR #4242 · #10 有 PR 那条 · 待你合",
+                           'href="https://github.com/cmyyy/wick/pull/4242"',
+                           "PR #205 · 已合并", "PR #214 · 已关闭"):
+                assert marker in prs_html, (marker, prs_html)
+            assert "没有 —— PR 都合了" not in prs_html
+            # #234 / #242: GET /spend 4 个数字 tile、每日柱图、窗口 chips、
+            # 逐日表格；人民币换算可调。
+            spend_html = render_spend_page(data)
+            today_spend = datetime.now().astimezone().date()
+            for marker in ("<h1>花费</h1>", 'href="/"', "← 看板",
+                           "窗口 30 天", "汇总", "今日", "近 7 天",
+                           "近 30 天", "累计", "逐日 · 最近 30 天",
+                           "每日花费 · 最近 30 天", 'class="spend-chart"',
+                           'class="spend-bars"', 'class="spend-axis"',
+                           'class="spend-tick"', 'class="spend-table"',
+                           "<th>日期</th>", '<th class="num">花费</th>',
+                           '<th class="num">调用</th>',
+                           '<th class="num">tokens</th>',
+                           '<a class="on" href="/spend?days=30">30 天</a>',
+                           'href="/spend?days=7"', 'href="/spend?days=90"',
+                           f'title="{today_spend:%m-%d} · ¥0.86 · 2 次调用"',
+                           'class="spend-bar today"', '1,234',
+                           "最贵 10 个事件", "¥0.86", "≈ $0.12",
+                           "¥4.46",
+                           f'href="/event?id={e_pr}"', "#10 · 有 PR 那条"):
+                assert marker in spend_html, (marker, spend_html)
+            assert spend_html.count('class="tile t-spend"') == 4, spend_html
+            assert spend_html.count('class="spend-day"') == 30, spend_html
+            assert "窗口：" not in spend_html, spend_html
+            assert "<form" not in spend_html.lower()
+            assert "<button" not in spend_html.lower()
+
+            # WICK_USD_CNY changes both the spend page and the tile; invalid
+            # values fall back to 7.2.
+            os.environ["WICK_USD_CNY"] = "10"
+            spend_rate = render_spend_page(data)
+            assert "¥1.20" in spend_rate and "≈ $0.12" in spend_rate, spend_rate
+            rate_tile = render_page(data)
+            assert "¥1.20" in rate_tile and "/ ¥50.00 上限" in rate_tile, rate_tile
+            os.environ["WICK_USD_CNY"] = "not-a-number"
+            spend_fallback = render_spend_page(data)
+            assert "¥0.86" in spend_fallback, spend_fallback
+            os.environ.pop("WICK_USD_CNY", None)
+
+            # ?days=7 drops the 10-day-old row; unsupported values fall back
+            # to the 30-day window (7 / 30 / 90 are the allowed values).
+            spend_days_db = root / "spend-days.db"
+            sconn = dbmod.connect(spend_days_db)
+            ten_days_ago = datetime.now(timezone.utc) - timedelta(days=10)
+            stamp10 = ten_days_ago.isoformat(timespec="seconds")
+            sconn.execute(
+                "INSERT INTO events (dedupe_key, source_type, source_id, payload, "
+                "status, created_at, updated_at, cost_usd, api_calls, total_tokens) "
+                "VALUES ('spend-10d', 'manual', '十天前', '{}', 'done', ?, ?, 1.0, 3, 100)",
+                (stamp10, stamp10),
+            )
+            today_stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            sconn.execute(
+                "INSERT INTO events (dedupe_key, source_type, source_id, payload, "
+                "status, created_at, updated_at, cost_usd, api_calls, total_tokens) "
+                "VALUES ('spend-today', 'manual', '今天', '{}', 'done', ?, ?, 0.12, 1, 50)",
+                (today_stamp, today_stamp),
+            )
+            sconn.commit()
+            sconn.close()
+            day10 = ten_days_ago.astimezone().date().isoformat()
+            spend7 = render_spend_page(spend_days_db, 7)
+            spend30 = render_spend_page(spend_days_db, 30)
+            assert "窗口 7 天" in spend7 and "逐日 · 最近 7 天" in spend7, spend7
+            assert "每日花费 · 最近 7 天" in spend7, spend7
+            assert spend7.count('class="spend-day"') == 7, spend7
+            assert spend30.count('class="spend-day"') == 30, spend30
+            assert spend7.count("<tr><td>") == 1, spend7
+            assert spend30.count("<tr><td>") == 2, spend30
+            assert '<a class="on" href="/spend?days=7">7 天</a>' in spend7, spend7
+            assert '<a class="on" href="/spend?days=30">30 天</a>' in spend30, spend30
+            assert day10 not in spend7, spend7
+            assert day10 in spend30, spend30
+            spend_bad = render_spend_page(spend_days_db, 2)
+            assert "窗口 30 天" in spend_bad, spend_bad
+            assert "窗口 90 天" in render_spend_page(spend_days_db, 90)
+            open_detail = render_event_page(data, e_pr)
+            assert open_detail is not None and ">PR 开着<" in open_detail
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/205"})],
+                {"205": "merged"}) == ("已合并", "merged")
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/214"})],
+                {"214": "closed"}) == ("已关闭", "closed")
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/999"})],
+                {"205": "merged"}) == ("已提 PR", "pr")
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/4242"})],
+                {"4242": "open"}) == ("PR 开着", "pr")
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/205"})],
+                {"205": "merged"})[1] != "pr", ".merged 与 .pr 不该同一 class"
+
+            conn = dbmod.connect(data)
+            dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
+                "fetched_at": now_pr, "prs": {"4242": "merged"}}))
+            conn.close()
+            merged_html = render_page(data)
+            assert ">已合并<" in merged_html and ">PR 开着<" not in merged_html, merged_html
+            assert "PR 都合了" in merged_html, merged_html
+            assert "PR 状态更新于" in merged_html, merged_html
+            assert "最近合并：PR #4242 · " in merged_html, merged_html
+            merge_block = merged_html.split('id="merge"', 1)[1].split(
+                "</section>", 1)[0]
+            assert 'class="merge-row"' not in merge_block, merge_block
+            merged_prs_html = render_prs_page(data)
+            assert "没有 —— PR 都合了" in merged_prs_html, merged_prs_html
+            assert "PR #4242 · 已合并" in merged_prs_html, merged_prs_html
+            assert "待你合" not in merged_prs_html.split(
+                "开着的（待你合）", 1)[1].split("</section>", 1)[0]
+
+            conn = dbmod.connect(data)
+            dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
+                "fetched_at": now_pr, "prs": {"4242": "closed"}}))
+            conn.close()
+            closed_html = render_page(data)
+            assert ">已关闭<" in closed_html and ">已提 PR<" not in closed_html.split(
+                'id="progress"', 1)[1].split("</section>", 1)[0], closed_html
+
+            old_fetched = (datetime.now(timezone.utc)
+                           - timedelta(minutes=30)).isoformat(timespec="seconds")
+            conn = dbmod.connect(data)
+            dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
+                "fetched_at": old_fetched, "prs": {"4242": "open"}}))
+            conn.close()
+            stale_pr_html = render_page(data)
+            assert "可能已旧" in stale_pr_html, stale_pr_html
+
+            # Fallback: no meta -> the old 已提 PR badge and no PR list.
+            conn = dbmod.connect(data)
+            conn.execute("DELETE FROM meta WHERE key=?", (PR_STATES_KEY,))
+            conn.commit()
+            conn.close()
+            restored_html = render_page(data)
+            assert ">已提 PR<" in restored_html, restored_html
+            assert "还没有 PR 状态" in restored_html, restored_html
+
+            fail_detail = render_event_page(data, e_fail)
+            assert fail_detail is not None
+            assert "第一行错误" in fail_detail and "第二行不该出现" in fail_detail
+            assert ">失败<" in fail_detail
+            assert "判定与审批" not in fail_detail, "无审批的事件不该有空审批块"
+            assert "摘要" not in fail_detail and "投递" not in fail_detail
+            assert "None" not in fail_detail
+
+            assert render_event_page(data, 999999) is None
+            assert render_event_page(data, -1) is None
+            assert "bulk-24" not in data_html
+            assert "GitHub 轮询" not in progress_block, progress_block
+            assert "self_alarm" not in progress_block, progress_block
+            assert "GitHub 轮询:recovered" not in data_html
+            assert "第二行不该出现" not in data_html
+            assert "old-fail-1" not in data_html
+            assert 'class="fail"' not in data_html, "最近失败不再列多行报错"
+            assert 'class="dec"' not in data_html, "最近决定不再列 5 行文字"
+            assert data_html.count('class="fail-recent"') == 1
+            assert data_html.count('class="dec-bar"') == 1
+            assert "旧决定-1" not in data_html
+            assert data_html.count('class="spark"') == 1, data_html.count('class="spark"')
+            assert "近 30 天人工决定" not in data_html
+            # A newer recovered alarm clears the top banner; sidebar keeps
+            # showing the latest alarm.
+            conn = dbmod.connect(data)
+            e_rec, _ = dbmod.enqueue(
+                conn, "self_alarm", "GitHub 轮询:recovered:ok",
+                {"title": "GitHub 轮询:recovered:ok"})
+            conn.commit()
+            conn.close()
+            recovered_html = render_page(data)
+            assert 'class="alarm-banner"' not in recovered_html, recovered_html
+            assert "GitHub 轮询:recovered:ok" in recovered_html, recovered_html
+            assert "· 最近一条" in recovered_html, recovered_html
+            conn = dbmod.connect(data)
+            conn.execute("DELETE FROM events WHERE id=?", (e_rec,))
+            conn.commit()
+            conn.close()
+            assert re.search(r'<time[^>]*title="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"',
+                             data_html), "时间缺少完整本地时间 title"
+            assert re.search(r"\d{2}-\d{2} \d{2}:\d{2}", data_html), "时间缺少本地短格式"
+            assert "刚刚" in data_html and "天前" in data_html, "缺少相对时间"
+            assert re.search(r'<time[^>]*\bdata-rel\b[^>]*>', data_html), \
+                "相对时间元素缺少 data-rel 属性"
+            assert 'data-beat="' in data_html and 'data-ok-age="' in data_html, \
+                "心跳/poll 时间缺少可重算的绝对时间属性"
+            low = data_html.lower()
+            assert "http-equiv=\"refresh\"" not in low, "页面不该再有 meta refresh"
+            assert "30 秒" not in data_html, "文案里不该残留「30 秒」"
+            assert low.count("<script") == 1 and "</script>" in low, "页面应只有一个内联 SSE script"
+            assert "<form" not in low and "<button" not in low, \
+                "看板不该有审批按钮"
+            assert "radial-gradient" in low and "linear-gradient" in low, \
+                "深色主题应有光斑/渐变"
+
+            # In-place SSE update: no full page reload, stable swap roots.
+            assert 'id="hdr"' in data_html and 'id="main"' in data_html, data_html
+            assert "location.reload" not in data_html, "页面仍会整页 reload"
+            assert 'fetch("/"' in data_html, "SSE 收到消息后应 fetch 首页"
+            assert "DOMParser" in data_html, "应解析新页面后局部替换"
+            assert "空闲" not in data_html and 'class="now' not in data_html, \
+                "没有 phase 时不渲染 now 行"
+            assert "正在处理：" not in data_html, data_html
+
+            # 正在处理 line follows meta worker:phase; the Chinese phase
+            # labels render, and phase flips change the SSE fingerprint.
+            pconn = dbmod.connect(data)
+            worker_mod.set_phase(pconn, e_run, "checks")
+            fp_checks = _state_fingerprint(pconn)
+            checks_html = render_page(data)
+            assert "正在处理：" in checks_html and "跑自检中" in checks_html, checks_html
+            assert 'class="now"' in checks_html, checks_html
+            assert "正在跑" in checks_html, checks_html
+            assert 'data-since="' in checks_html, checks_html
+            worker_mod.set_phase(pconn, e_run, "prompt")
+            fp_prompt = _state_fingerprint(pconn)
+            assert fp_checks != fp_prompt, "指纹未随 phase 变化"
+            assert "模型处理中" in render_page(data)
+            worker_mod.set_phase(pconn, e_run, "done")
+            done_html = render_page(data)
+            assert 'class="now' not in done_html and "正在处理：" not in done_html, \
+                done_html
+            pconn.execute("DELETE FROM meta WHERE key=?", (worker_mod.PHASE_KEY,))
+            pconn.commit()
+            pconn.close()
+            no_phase_html = render_page(data)
+            assert 'class="now' not in no_phase_html and "正在处理：" not in no_phase_html, \
+                no_phase_html
+            # The phase fixtures above wrote meta rows themselves; rebaseline
+            # before checking the HTTP GET below stays read-only.
+            data_before = digest(data)
+
+            # Real HTTP GET on loopback, and only loopback.
+            server = BoardServer(data, 0)
+            host = str(server.server_address[0])
+            port = int(server.server_address[1])
+            assert host == BIND_HOST, f"只该绑 {BIND_HOST}，实际绑了 {host}"
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                hc = http.client.HTTPConnection(host, port, timeout=10)
+                hc.request("GET", "/")
+                resp = hc.getresponse()
+                body = resp.read().decode("utf-8")
+                assert resp.status == 200, resp.status
+                assert resp.getheader("Content-Type", "").startswith("text/html"), \
+                    resp.getheader("Content-Type")
+                for marker in ("最近活动 · 最近 5 条", "今日花费", "最近决定",
+                               "最近失败", "告警", "每日 PR",
+                               'href="/approvals"', 'href="/prs"', 'href="/events"'):
+                    assert marker in body, marker
+                assert "https://github.com/cmyyy/wick/pull/4242" in body
+                assert 'href="/event?id=' in body
+                # #244: ?m=YYYY-MM switches the heatmap month over HTTP;
+                # bad values fall back to the current month.
+                _today = date.today()
+                _this_label = f"{_today.year:04d}-{_today.month:02d}"
+                _prev = _month_shift(date(_today.year, _today.month, 1), -1)
+                _prev_label = f"{_prev.year:04d}-{_prev.month:02d}"
+                assert f"<h2>每日 PR · {_this_label}</h2>" in body, body
+                hc.request("GET", f"/?m={_prev_label}")
+                mon_resp = hc.getresponse()
+                mon_body = mon_resp.read().decode("utf-8")
+                assert mon_resp.status == 200, mon_resp.status
+                assert f"<h2>每日 PR · {_prev_label}</h2>" in mon_body, mon_body
+                hc.request("GET", "/?m=abc")
+                bad_m_resp = hc.getresponse()
+                bad_m_body = bad_m_resp.read().decode("utf-8")
+                assert bad_m_resp.status == 200, bad_m_resp.status
+                assert f"<h2>每日 PR · {_this_label}</h2>" in bad_m_body, bad_m_body
+                hc.request("GET", f"/event?id={e_pr}")
+                detail_resp = hc.getresponse()
+                detail_body = detail_resp.read().decode("utf-8")
+                assert detail_resp.status == 200, detail_resp.status
+                assert detail_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("#10 有 PR 那条", "判定与审批", "只读了看板代码",
+                               "12/12", 'href="https://github.com/cmyyy/wick/pull/4242"',
+                               "PR #4242", "第一行摘要", "← 看板"):
+                    assert marker in detail_body, (marker, detail_body)
+                hc.request("GET", "/approvals")
+                approvals_resp = hc.getresponse()
+                approvals_body = approvals_resp.read().decode("utf-8")
+                assert approvals_resp.status == 200, approvals_resp.status
+                assert approvals_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("审批", "等待中的", "最近的", "← 看板",
+                               f"#{aid_wait} · 提 PR · 等待批准的标题",
+                               f"python src/cli.py approve {aid_wait}"):
+                    assert marker in approvals_body, (marker, approvals_body)
+                hc.request("GET", "/prs")
+                prs_resp = hc.getresponse()
+                prs_body = prs_resp.read().decode("utf-8")
+                assert prs_resp.status == 200, prs_resp.status
+                assert prs_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("PR", "开着的（待你合）", "最近合并 / 关闭",
+                               "← 看板"):
+                    assert marker in prs_body, (marker, prs_body)
+                hc.request("GET", "/spend")
+                spend_resp = hc.getresponse()
+                spend_body = spend_resp.read().decode("utf-8")
+                assert spend_resp.status == 200, spend_resp.status
+                assert spend_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("花费", "汇总", "逐日", "最贵 10 个事件",
+                               "¥", "← 看板", 'class="spend-chart"',
+                               'class="spend-table"'):
+                    assert marker in spend_body, (marker, spend_body)
+                assert spend_body.count('class="spend-day"') == 30, spend_body
+                hc.request("GET", "/spend?days=7")
+                days_resp = hc.getresponse()
+                days_body = days_resp.read().decode("utf-8")
+                assert days_resp.status == 200 and "窗口 7 天" in days_body, days_body
+                assert days_body.count('class="spend-day"') == 7, days_body
+                hc.request("GET", "/spend?days=2")
+                bad_days_resp = hc.getresponse()
+                bad_days_body = bad_days_resp.read().decode("utf-8")
+                assert bad_days_resp.status == 200 and "窗口 30 天" in bad_days_body, \
+                    bad_days_body
+                hc.request("GET", "/spend?days=abc")
+                bad_days_resp2 = hc.getresponse()
+                bad_days_body2 = bad_days_resp2.read().decode("utf-8")
+                assert bad_days_resp2.status == 200 and "窗口 30 天" in bad_days_body2, \
+                    bad_days_body2
+                hc.request("GET", "/events?st=failed")
+                ev_resp = hc.getresponse()
+                ev_body = ev_resp.read().decode("utf-8")
+                assert ev_resp.status == 200, ev_resp.status
+                assert ev_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("<h1>活动</h1>", "← 看板", "失败的活",
+                               '<a class="on" href="/events?st=failed">失败 4</a>',
+                               "共 4 条 · 第 1 / 1 页"):
+                    assert marker in ev_body, (marker, ev_body)
+                assert "等待批准的活" not in ev_body
+                hc.request("GET", "/events?page=2")
+                ev2_resp = hc.getresponse()
+                ev2_body = ev2_resp.read().decode("utf-8")
+                assert ev2_resp.status == 200, ev2_resp.status
+                assert ev2_resp.getheader("Content-Type", "").startswith("text/html")
+                assert "共 34 条 · 第 2 / 2 页" in ev2_body, ev2_body
+                assert "bulk-07" in ev2_body and "bulk-24" not in ev2_body
+                for bad in ("/event?id=999999", "/event?id=abc", "/event", "/event?id="):
+                    hc.request("GET", bad)
+                    bad_resp = hc.getresponse()
+                    bad_resp.read()
+                    assert bad_resp.status == 404, (bad, bad_resp.status)
+                hc.request("GET", "/nope")
+                missing_resp = hc.getresponse()
+                missing_resp.read()
+                assert missing_resp.status == 404, missing_resp.status
+                hc.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=10)
+            assert digest(data) == data_before, "HTTP GET 改动了数据库文件"
+
+            # Real SSE stream: headers, `: connected`, and `data: reload`
+            # once another connection writes to the database.
+            sse_db = root / "sse.db"
+            conn = dbmod.connect(sse_db)
+            dbmod.enqueue(conn, "manual", "sse-0", {"title": "SSE 测试"})
+            conn.commit()
+            conn.close()
+            sse_server = BoardServer(sse_db, 0)
+            sse_host = str(sse_server.server_address[0])
+            sse_port = int(sse_server.server_address[1])
+            sse_thread = threading.Thread(target=sse_server.serve_forever, daemon=True)
+            sse_thread.start()
+            try:
+                ec = http.client.HTTPConnection(sse_host, sse_port, timeout=5)
+                ec.request("GET", "/events")
+                eresp = ec.getresponse()
+                assert eresp.status == 200, eresp.status
+                assert eresp.getheader("Content-Type", "").startswith("text/event-stream"), \
+                    eresp.getheader("Content-Type")
+                assert eresp.getheader("Cache-Control") == "no-store", \
+                    eresp.getheader("Cache-Control")
+                first = eresp.readline()
+                assert first.strip() == b": connected", first
+                assert eresp.readline().strip() == b"", "connected 注释后应有空行"
+
+                wconn = sqlite3.connect(str(sse_db))
+                try:
+                    wconn.execute("UPDATE events SET status='done' WHERE source_id='sse-0'")
+                    wconn.commit()
+                finally:
+                    wconn.close()
+
+                import socket
+                saw_reload = False
+                try:
+                    while True:
+                        line = eresp.readline()
+                        if not line:
+                            break
+                        if line.strip() == b"data: reload":
+                            saw_reload = True
+                            break
+                except (socket.timeout, TimeoutError) as exc:
+                    raise AssertionError(f"5 秒内没读到 SSE data: reload: {exc!r}") from exc
+                assert saw_reload, "SSE 没推送 data: reload"
+                ec.close()
+
+                # Heartbeat/lease writes alone must not reload; alive -> stale
+                # flipping the fingerprint must push one reload.
+                hconn = dbmod.connect(sse_db)
+                dbmod.set_meta(hconn, worker_mod.HEARTBEAT_KEY,
+                               f"board-selftest#1|fix|{dbmod.now()}")
+                hconn.execute(
+                    "INSERT OR REPLACE INTO worker_leases "
+                    "(id, worker_id, pid, beat_at) VALUES (1, 'board-selftest#1', 1, ?)",
+                    (dbmod.now(),))
+                hconn.commit()
+                hconn.close()
+
+                ec2 = http.client.HTTPConnection(sse_host, sse_port, timeout=5)
+                ec2.request("GET", "/events")
+                eresp2 = ec2.getresponse()
+                assert eresp2.status == 200, eresp2.status
+                assert eresp2.readline().strip() == b": connected"
+                assert eresp2.readline().strip() == b""
+
+                wconn = sqlite3.connect(str(sse_db))
+                try:
+                    stamp = dbmod.now()
+                    wconn.execute(
+                        "UPDATE meta SET value=?, updated_at=? WHERE key=?",
+                        (f"board-selftest#1|fix|{stamp}", stamp,
+                         worker_mod.HEARTBEAT_KEY))
+                    wconn.execute(
+                        "UPDATE worker_leases SET beat_at=? WHERE id=1", (stamp,))
+                    wconn.commit()
+                finally:
+                    wconn.close()
+
+                ec2_sock = eresp2.fp.raw._sock
+                import select
+                readable, _, _ = select.select([ec2_sock], [], [], 3)
+                if readable:
+                    raise AssertionError(
+                        f"只写心跳就收到 SSE: {eresp2.readline()!r}")
+
+                stale_stamp = (datetime.now(timezone.utc)
+                               - timedelta(seconds=worker_mod.HEARTBEAT_STALE + 5)
+                               ).isoformat(timespec="seconds")
+                wconn = sqlite3.connect(str(sse_db))
+                try:
+                    wconn.execute(
+                        "UPDATE meta SET value=?, updated_at=? WHERE key=?",
+                        (f"board-selftest#1|fix|{stale_stamp}", dbmod.now(),
+                         worker_mod.HEARTBEAT_KEY))
+                    wconn.commit()
+                finally:
+                    wconn.close()
+                saw_stale_reload = False
+                try:
+                    while True:
+                        line = eresp2.readline()
+                        if not line:
+                            break
+                        if line.strip() == b"data: reload":
+                            saw_stale_reload = True
+                            break
+                except (socket.timeout, TimeoutError) as exc:
+                    raise AssertionError(
+                        f"alive→stale 没读到 SSE data: reload: {exc!r}") from exc
+                assert saw_stale_reload, "alive→stale 没推送 data: reload"
+                ec2.close()
+            finally:
+                sse_server.shutdown()
+                sse_server.server_close()
+                sse_thread.join(timeout=10)
+
+            # Settling the last waiting approval turns the KPI tile green again.
+            conn = dbmod.connect(data)
+            dbmod.decide_approval(conn, aid_wait, True)
+            conn.close()
+            settled_html = render_page(data)
+            approve_block = settled_html.split('id="approve"', 1)[1].split(
+                "</div>\n</section>", 1)[0]
+            assert '<div class="tile t-approve" id="approve">' in settled_html, settled_html
+            assert 'class="v waiting"' not in settled_html
+            assert '<div class="v">0</div>' in approve_block, approve_block
+            assert "没有等待中的审批" in approve_block, approve_block
+            assert "最近放行：" in approve_block, approve_block
+            # Auto-approved grants count as 已批 in the raw tally but not as a
+            # human decision, which lives in the 验收目标 KPI tile.
+            assert "已批 7 · 已拒 1" in settled_html, settled_html
+            assert "30 天目标 ≤ 10 次" in settled_html, settled_html
+            events_empty = render_events_page(data, "waiting", 1)
+            assert "没有符合条件的记录" in events_empty, events_empty
+            assert "共 0 条 · 第 1 / 1 页" in events_empty
+
+            # Heartbeat staleness also renders (STALE) with a bad dot.
+            conn = dbmod.connect(data)
+            old_stamp = (datetime.now(timezone.utc)
+                         - timedelta(seconds=worker_mod.HEARTBEAT_STALE + 5)
+                         ).isoformat(timespec="seconds")
+            dbmod.set_meta(conn, worker_mod.HEARTBEAT_KEY,
+                           f"board-selftest#1|fix|{old_stamp}")
+            conn.close()
+            stale_html = render_page(data)
+            assert "worker STALE" in stale_html and "worker alive" not in stale_html, \
+                stale_html
+            assert '<span class="dot bad"></span>' in stale_html, stale_html
+    finally:
+        if original_daily is None:
+            os.environ.pop("WICK_DAILY_BUDGET", None)
+        else:
+            os.environ["WICK_DAILY_BUDGET"] = original_daily
+        if original_usd_cny is None:
+            os.environ.pop("WICK_USD_CNY", None)
+        else:
+            os.environ["WICK_USD_CNY"] = original_usd_cny
+
+    print("board.py selftest OK: 深色 KPI 四宫格（验收目标+环形图、花费+面积图、"
+          "待批准、待合 PR）/ 每日 PR 单月热力图（7 行 × 周列、‹ › 切月）/ 最近活动 5 条与 self_alarm 过滤 / "
+          "/events 筛选分页、状态分布条、近 30 天柱图、chips 计数、底部分页 / "
+          "侧栏决定堆叠条、失败计数+入口、告警已恢复 / /approvals 决定占比条 / "
+          "/spend 人民币汇总、逐日、最贵事件 / "
+          "只绑 127.0.0.1 / 只读不写库 / SSE 改库推送 data: reload + 更新闪烁 / "
+          "prefers-reduced-motion")
+    return 0
