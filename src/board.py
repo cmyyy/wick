@@ -316,10 +316,11 @@ def _now_html(conn: sqlite3.Connection | None) -> str:
     """Top-of-main line: what the worker is doing right now, in Chinese.
 
     Reads meta `worker:phase`; an unknown/missing value, a finished phase, or
-    a stale worker all read as idle. The elapsed time uses `data-since` so
-    tick() can recount it every second without a page reload.
+    a stale worker renders nothing (no empty placeholder line). The elapsed
+    time uses `data-since` so tick() can recount it every second without a
+    page reload.
     """
-    idle = '<div class="now muted">空闲：现在没有在处理的任务</div>'
+    idle = ""
     if not _worker_alive(conn):
         return idle
     import worker
@@ -544,7 +545,7 @@ def _merge_html(conn: sqlite3.Connection | None) -> str:
         reverse=True,
     )
     if not open_nums:
-        return age_html + '<p class="empty">没有 —— PR 都合了</p>'
+        return age_html + '<p class="empty empty-line">没有 —— PR 都合了</p>'
 
     known: dict[int, dict] = {}
     rows = _query(
@@ -626,15 +627,18 @@ def _acceptance_html(conn: sqlite3.Connection | None,
     if met:
         status = '<div class="accept-status ok">已达标</div>'
     elif days < 30:
-        status = f'<div class="accept-status">达标还差 {30 - days} 天</div>'
+        status = (f'<div class="accept-status">距 30 天窗口满还有 '
+                  f'{30 - days} 天</div>')
     else:
         status = '<div class="accept-status">未达标</div>'
+    pre_launch = max(0, rolling - since_decisions)
     return (
         '<div class="accept">'
         '<div class="accept-goal">30 天人工决定 ≤ 10 次</div>'
-        f'<div class="note">滚动 30 天：{rolling} 次</div>'
-        f'<div class="note">自 {html.escape(AUTO_APPROVE_SINCE)}（自动审批上线）起：'
-        f'{since_decisions} 次 · 第 {days} / 30 天</div>'
+        f'<div class="note">滚动 30 天：{rolling} 次'
+        f'（其中自动审批上线前 {pre_launch} 次）</div>'
+        f'<div class="note">自动审批上线 {days} / 30 天 · '
+        f'该窗口内 {since_decisions} 次</div>'
         f'{status}'
         '</div>'
     )
@@ -695,9 +699,11 @@ def _spend_html(conn: sqlite3.Connection | None) -> str:
         if peak > 0 and value > 0:
             height = max(2, int(round(36 * value / peak)))
         cls = "b top" if day == today_local else "b"
+        label = ('<div class="l today">今天</div>' if day == today_local
+                 else f'<div class="l">{day.day}</div>')
         cols.append(
             f'<div class="d"><div class="{cls}" style="height:{height}px"></div>'
-            f'<div class="l">{day.day}</div></div>'
+            f'{label}</div>'
         )
     return (
         '<div class="spend">'
@@ -768,7 +774,7 @@ def _failures_html(conn: sqlite3.Connection | None) -> str:
     for row in rows:
         error = str(row["error"] or "").strip()
         first = error.splitlines()[0] if error else "（无错误信息）"
-        why = _clip(first, 42)
+        why = _clip(first, 60)
         raw_ts = str(row["updated_at"])
         ts = _parse_ts(raw_ts)
         when = _short_local(ts) if ts is not None else raw_ts
@@ -782,16 +788,20 @@ def _failures_html(conn: sqlite3.Connection | None) -> str:
     return "\n".join(out)
 
 
-def _alarm_html(conn: sqlite3.Connection | None) -> str:
+def _latest_alarm(conn: sqlite3.Connection | None):
     rows = _query(
         conn,
         "SELECT source_id, payload, updated_at FROM events "
         "WHERE source_type='self_alarm' "
         "ORDER BY updated_at DESC, id DESC LIMIT 1",
     )
-    if not rows:
+    return rows[0] if rows else None
+
+
+def _alarm_html(conn: sqlite3.Connection | None) -> str:
+    row = _latest_alarm(conn)
+    if row is None:
         return '<p class="empty">无</p>'
-    row = rows[0]
     payload = _detail(row["payload"])
     title = str(payload.get("title") or "").strip() or str(row["source_id"])
     raw_ts = str(row["updated_at"])
@@ -801,6 +811,29 @@ def _alarm_html(conn: sqlite3.Connection | None) -> str:
         '<div class="alarm">'
         f'<div>{html.escape(title)}</div>'
         f'<div class="t">{html.escape(when)} · 最近一条</div>'
+        "</div>"
+    )
+
+
+def _alarm_banner_html(conn: sqlite3.Connection | None) -> str:
+    """Unresolved GitHub-poll outage banner under the header.
+
+    Only the newest self_alarm counts: if it is a `GitHub 轮询:down:*` event
+    with no newer `GitHub 轮询:recovered:*`, the outage is still open.
+    """
+    row = _latest_alarm(conn)
+    if row is None:
+        return ""
+    if not str(row["source_id"]).startswith("GitHub 轮询:down:"):
+        return ""
+    payload = _detail(row["payload"])
+    title = str(payload.get("title") or "").strip() or str(row["source_id"])
+    raw_ts = str(row["updated_at"])
+    ts = _parse_ts(raw_ts)
+    when = _short_local(ts) if ts is not None else raw_ts
+    return (
+        '<div class="alarm-banner">'
+        f'告警：{html.escape(title)} · {html.escape(when)}'
         "</div>"
     )
 
@@ -1130,8 +1163,8 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .delivery .dbody{white-space:pre-wrap;overflow-wrap:anywhere}
 .badge{display:inline-block;padding:1px 7px;border-radius:3px;font-size:11.5px;
   font-weight:600;white-space:nowrap;text-align:center}
-.badge.pr{color:var(--ok);background:#e5f3ea;border:1px solid #c3dfcc}
-.badge.merged{color:var(--ok);background:#e5f3ea;border:1px solid #c3dfcc}
+.badge.pr{color:var(--warn);background:#fbf0d9;border:1px solid #e8d3a2}
+.badge.merged{color:#4d5359;background:#eff0f1;border:1px solid #dcdfe2}
 .badge.closed{color:var(--muted);background:#eff0f1;border:1px solid #dcdfe2}
 .badge.done{color:#4d5359;background:#eff0f1;border:1px solid #dcdfe2}
 .badge.fail{color:var(--bad);background:#f7e8e8;border:1px solid #e6c4c4}
@@ -1168,7 +1201,7 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .dec .t{color:var(--muted);font-size:11.5px;white-space:nowrap}
 .fail{font-size:12.5px;padding:7px 0;border-top:1px solid var(--line)}
 .fail:first-child{border-top:0}
-.fail .why{color:var(--bad);overflow-wrap:anywhere}
+.fail .why{color:var(--bad);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fail .who{color:var(--muted);font-size:12px}
 .alarm{font-size:12.5px;padding:4px 0}
 .alarm .t{color:var(--muted);font-size:11.5px}
@@ -1180,6 +1213,10 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .merge-row .what{color:var(--muted)}
 .merge-row .wait{white-space:nowrap;font-weight:600;color:var(--warn)}
 .empty{color:var(--muted);font-size:12.5px}
+.empty-line{font-size:11.5px;line-height:1.4;margin:0;padding:0}
+.alarm-banner{padding:11px 16px;margin-bottom:20px;border:1px solid #e3c27a;
+  border-radius:6px;background:#fbf0d9;color:var(--warn);font-size:13.5px;
+  font-weight:600}
 .foot{margin-top:20px;font-size:12px;color:var(--muted)}
 """
 
@@ -1263,6 +1300,7 @@ def render_page(db_path: Path | str) -> str:
         heartbeat = _heartbeat_pill_html(conn)
         poll = _poll_pill_html(conn)
         now = _now_html(conn)
+        alarm_banner = _alarm_banner_html(conn)
         need = _need_html(conn)
         progress = _progress_html(conn)
         merge = _merge_html(conn)
@@ -1292,6 +1330,7 @@ def render_page(db_path: Path | str) -> str:
 <span class="right">实时更新 · 更新于 {rendered_at}</span>
 </header>
 <main id="main">
+{alarm_banner}
 {now}
 {need}
 <div class="grid">
@@ -1481,9 +1520,11 @@ def _selftest() -> int:
                            "已批 0 · 已拒 0",
                            "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
                            "待你合 PR", "验收目标", "30 天人工决定 ≤ 10 次",
-                           "滚动 30 天：0 次",
-                           "自 2026-12-16（自动审批上线）起：0 次"):
+                           "滚动 30 天：0 次（其中自动审批上线前 0 次）",
+                           "该窗口内 0 次"):
                 assert marker in empty_html, (marker, empty_html)
+            assert 'class="now' not in empty_html, "空闲时不渲染 now 行"
+            assert 'class="alarm-banner"' not in empty_html, "无告警时不该有 banner"
             assert "最近告警" not in empty_html
             assert "近 30 天人工决定" not in empty_html
 
@@ -1494,14 +1535,16 @@ def _selftest() -> int:
                 fixed_acc = _acceptance_html(empty_ro, today=date(2026, 12, 26))
             finally:
                 empty_ro.close()
-            for marker in ("30 天人工决定 ≤ 10 次", "滚动 30 天：0 次",
-                           "自 2026-12-16（自动审批上线）起：0 次 · 第 10 / 30 天",
-                           "达标还差 20 天"):
+            for marker in ("30 天人工决定 ≤ 10 次",
+                           "滚动 30 天：0 次（其中自动审批上线前 0 次）",
+                           "自动审批上线 10 / 30 天 · 该窗口内 0 次",
+                           "距 30 天窗口满还有 20 天"):
                 assert marker in fixed_acc, (marker, fixed_acc)
             assert "已达标" not in fixed_acc
             met_acc = _acceptance_html(None, today=date(2027, 1, 15))
-            assert "第 30 / 30 天" in met_acc and "已达标" in met_acc, met_acc
-            assert "达标还差" not in met_acc
+            assert ("自动审批上线 30 / 30 天 · 该窗口内 0 次" in met_acc
+                    and "已达标" in met_acc), met_acc
+            assert "距 30 天窗口满还有" not in met_acc
 
             # M counts human decisions since 12-16 (local midnight), excluding
             # auto-approved grants and older rows; rolling N matches M here.
@@ -1528,9 +1571,10 @@ def _selftest() -> int:
                 acc_day30 = _acceptance_html(aro, today=date(2027, 1, 15))
             finally:
                 aro.close()
-            assert ("自 2026-12-16（自动审批上线）起：2 次 · 第 10 / 30 天"
+            assert ("自动审批上线 10 / 30 天 · 该窗口内 2 次"
                     in acc_fixed), acc_fixed
-            assert "滚动 30 天：2 次" in acc_fixed, acc_fixed
+            assert ("滚动 30 天：2 次（其中自动审批上线前 0 次）"
+                    in acc_fixed), acc_fixed
             assert "已达标" in acc_day30 and "未达标" not in acc_day30, acc_day30
 
             # The read-only connection itself refuses writes.
@@ -1599,7 +1643,8 @@ def _selftest() -> int:
             ev3 = dbmod.claim_next(conn, "board-selftest")
             assert ev3 is not None and ev3["id"] == e_fail
             assert dbmod.finish_event(conn, e_fail, "failed", "board-selftest",
-                                      ev3["attempts"], "第一行错误\n第二行不该出现")
+                                      ev3["attempts"],
+                                      "第一行错误" + "长" * 100 + "\n第二行不该出现")
 
             e_run, _ = dbmod.enqueue(conn, "manual", "正在跑", {"title": "正在跑"})
             ev4 = dbmod.claim_next(conn, "board-selftest-2")
@@ -1666,7 +1711,7 @@ def _selftest() -> int:
                 conn, "self_alarm", "poll:recovered",
                 {"title": "GitHub 轮询:recovered"})
             e_alarm_new, _ = dbmod.enqueue(
-                conn, "self_alarm", "poll:down",
+                conn, "self_alarm", "GitHub 轮询:down:SSL",
                 {"title": "GitHub 轮询:down:SSL"})
             conn.execute(
                 "UPDATE events SET updated_at='2020-01-02T00:00:00+00:00' WHERE id=?",
@@ -1688,8 +1733,8 @@ def _selftest() -> int:
                 '<span class="brand">wick</span>',
                 "进度 · 最近 12 件", "今日花费", "最近决定", "最近失败", "告警",
                 "验收目标", "30 天人工决定 ≤ 10 次",
-                "滚动 30 天：2 次",
-                "自 2026-12-16（自动审批上线）起：2 次",
+                "滚动 30 天：2 次（其中自动审批上线前 0 次）",
+                "该窗口内 2 次",
                 'new EventSource("/events")',
                 "worker alive", "心跳", "poll ok ·", "秒前",
                 "cmyyy/wick#10", "cmyyy/wick#11",
@@ -1700,6 +1745,8 @@ def _selftest() -> int:
                 ">PR #4242<",
                 "GitHub 轮询:down:SSL", "· 最近一条",
                 "待你合 PR", "还没有 PR 状态",
+                'class="alarm-banner"',
+                "告警：GitHub 轮询:down:SSL · ",
                 '<div class="need attention" id="need">',
                 f"#{aid_wait} · 提 PR · 等待批准的标题",
                 f"python src/cli.py approve {aid_wait}",
@@ -1710,6 +1757,7 @@ def _selftest() -> int:
                 "2 次调用 · 1.2k tokens · 近 7 天 $0.62",
                 'style="width:2.4%"',
                 'class="b top"',
+                'class="l today">今天<',
                 # Decisions: approved + rejected + old rows up to the limit.
                 'class="verdict y">已批<',
                 'class="verdict n">已拒<',
@@ -1724,6 +1772,15 @@ def _selftest() -> int:
 
             assert "今日 $0.12 / $5.00" not in data_html
             assert "近 30 天人工决定" not in data_html
+            # 最近失败: one clipped line at ~60 chars, ellipsis, no second line.
+            assert ("第一行错误" + "长" * 54 + "…") in data_html, data_html
+            assert "长" * 60 not in data_html, "失败行应截到 60 字"
+            assert "white-space:nowrap;overflow:hidden;text-overflow:ellipsis" in _CSS
+            # 徽章: .pr（橙）与 .merged（灰）不再共用同一套颜色。
+            assert (".badge.pr{color:var(--warn);background:#fbf0d9;"
+                    "border:1px solid #e8d3a2}") in _CSS
+            assert (".badge.merged{color:#4d5359;background:#eff0f1;"
+                    "border:1px solid #dcdfe2}") in _CSS
             assert re.search(r'data-beat="[^"]+">[^<]*秒<', data_html), data_html
             assert re.search(r'data-ok-age="[^"]+">[^<]*秒前<', data_html), data_html
             for js_unit in ('" 秒"', '" 分钟"', '" 小时"', '" 秒前"',
@@ -1807,6 +1864,12 @@ def _selftest() -> int:
             assert _event_badge("done", [("approved", {
                 "url": "https://github.com/cmyyy/wick/pull/999"})],
                 {"205": "merged"}) == ("已提 PR", "pr")
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/4242"})],
+                {"4242": "open"}) == ("PR 开着", "pr")
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/205"})],
+                {"205": "merged"})[1] != "pr", ".merged 与 .pr 不该同一 class"
 
             conn = dbmod.connect(data)
             dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
@@ -1815,6 +1878,7 @@ def _selftest() -> int:
             merged_html = render_page(data)
             assert ">已合并<" in merged_html and ">PR 开着<" not in merged_html, merged_html
             assert "没有 —— PR 都合了" in merged_html, merged_html
+            assert 'class="empty empty-line"' in merged_html, merged_html
             assert 'id="merge"' in merged_html and "PR #4242" not in merged_html.split(
                 'id="merge"', 1)[1].split("</section>", 1)[0]
 
@@ -1865,6 +1929,22 @@ def _selftest() -> int:
             assert "旧决定-1" not in data_html
             assert data_html.count('class="d"') == 7, data_html.count('class="d"')
             assert "近 30 天人工决定" not in data_html
+            # A newer recovered alarm clears the top banner; sidebar keeps
+            # showing the latest alarm.
+            conn = dbmod.connect(data)
+            e_rec, _ = dbmod.enqueue(
+                conn, "self_alarm", "GitHub 轮询:recovered:ok",
+                {"title": "GitHub 轮询:recovered:ok"})
+            conn.commit()
+            conn.close()
+            recovered_html = render_page(data)
+            assert 'class="alarm-banner"' not in recovered_html, recovered_html
+            assert "GitHub 轮询:recovered:ok" in recovered_html, recovered_html
+            assert "· 最近一条" in recovered_html, recovered_html
+            conn = dbmod.connect(data)
+            conn.execute("DELETE FROM events WHERE id=?", (e_rec,))
+            conn.commit()
+            conn.close()
             assert re.search(r'<time[^>]*title="\d{4}-\d{2}-\d{2}T[^"]+"', data_html), \
                 "时间缺少完整 ISO title"
             assert re.search(r"\d{2}-\d{2} \d{2}:\d{2}", data_html), "时间缺少本地短格式"
@@ -1886,8 +1966,9 @@ def _selftest() -> int:
             assert "location.reload" not in data_html, "页面仍会整页 reload"
             assert 'fetch("/"' in data_html, "SSE 收到消息后应 fetch 首页"
             assert "DOMParser" in data_html, "应解析新页面后局部替换"
-            assert "空闲" in data_html and "正在处理：" not in data_html, \
-                "没有 phase 时应显示空闲"
+            assert "空闲" not in data_html and 'class="now' not in data_html, \
+                "没有 phase 时不渲染 now 行"
+            assert "正在处理：" not in data_html, data_html
 
             # 正在处理 line follows meta worker:phase; the Chinese phase
             # labels render, and phase flips change the SSE fingerprint.
@@ -1896,6 +1977,7 @@ def _selftest() -> int:
             fp_checks = _state_fingerprint(pconn)
             checks_html = render_page(data)
             assert "正在处理：" in checks_html and "跑自检中" in checks_html, checks_html
+            assert 'class="now"' in checks_html, checks_html
             assert "正在跑" in checks_html, checks_html
             assert 'data-since="' in checks_html, checks_html
             worker_mod.set_phase(pconn, e_run, "prompt")
@@ -1904,12 +1986,13 @@ def _selftest() -> int:
             assert "模型处理中" in render_page(data)
             worker_mod.set_phase(pconn, e_run, "done")
             done_html = render_page(data)
-            assert "空闲" in done_html and "正在处理：" not in done_html, done_html
+            assert 'class="now' not in done_html and "正在处理：" not in done_html, \
+                done_html
             pconn.execute("DELETE FROM meta WHERE key=?", (worker_mod.PHASE_KEY,))
             pconn.commit()
             pconn.close()
             no_phase_html = render_page(data)
-            assert "空闲" in no_phase_html and "正在处理：" not in no_phase_html, \
+            assert 'class="now' not in no_phase_html and "正在处理：" not in no_phase_html, \
                 no_phase_html
             # The phase fixtures above wrote meta rows themselves; rebaseline
             # before checking the HTTP GET below stays read-only.
