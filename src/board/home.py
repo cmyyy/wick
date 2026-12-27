@@ -7,12 +7,12 @@ from pathlib import Path
 from .data import DECISION_DAYS, PROGRESS_LIMIT, connect_ro
 from .theme import _CSS, _SCRIPT
 from .widgets import (
-    _acceptance_tile_html,
     _alarm_banner_html,
     _alarm_html,
     _approve_tile_html,
     _decisions_html,
     _failures_html,
+    _ghost_button_html,
     _heartbeat_pill_html,
     _merge_tile_html,
     _month_shift,
@@ -34,24 +34,25 @@ def render_page(db_path: Path | str, month: str | None = None,
     heat_title = f"{heat_month.year:04d}-{heat_month.month:02d}"
     prev_month = _month_shift(heat_month, -1)
     next_month = _month_shift(heat_month, 1)
-    prev_link = (
-        f'<a class="heat-nav" href="/?m={prev_month.year:04d}-'
-        f'{prev_month.month:02d}" title="上个月">‹</a>'
+    prev_link = _ghost_button_html(
+        "上一月",
+        f"/?m={prev_month.year:04d}-{prev_month.month:02d}",
+        "上个月",
     )
     if heat_month < current_month:
-        next_link = (
-            f'<a class="heat-nav" href="/?m={next_month.year:04d}-'
-            f'{next_month.month:02d}" title="下个月">›</a>'
+        next_link = _ghost_button_html(
+            "下一月",
+            f"/?m={next_month.year:04d}-{next_month.month:02d}",
+            "下个月",
         )
     else:
-        next_link = '<span class="heat-nav disabled" title="已是当月">›</span>'
+        next_link = _ghost_button_html("下一月", None, "已是当月")
     conn = connect_ro(path)
     try:
         heartbeat = _heartbeat_pill_html(conn)
         poll = _poll_pill_html(conn)
         now = _now_html(conn)
         alarm_banner = _alarm_banner_html(conn)
-        acceptance = _acceptance_tile_html(conn)
         spend = _spend_tile_html(conn)
         approve = _approve_tile_html(conn)
         merge = _merge_tile_html(conn)
@@ -85,7 +86,6 @@ def render_page(db_path: Path | str, month: str | None = None,
 {alarm_banner}
 {now}
 <section class="tiles">
-{acceptance}
 {spend}
 {approve}
 {merge}
@@ -104,7 +104,7 @@ def render_page(db_path: Path | str, month: str | None = None,
 <section class="panel" id="progress">
 <div class="panel-head">
 <h2>最近活动 · 最近 {PROGRESS_LIMIT} 条</h2>
-<a class="panel-more" href="/events">查看全部 {progress_total} 条 →</a>
+<a class="panel-more" href="/events">查看全部 {progress_total} 条</a>
 </div>
 <div class="body">
 {progress}

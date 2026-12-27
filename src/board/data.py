@@ -8,7 +8,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .fmt import _parse_ts, _split_label
+from .fmt import _parse_ts
 
 DEFAULT_DB = Path(os.environ.get("WICK_DB") or (Path.home() / ".wick" / "wick.db"))
 DEFAULT_PORT = 8765
@@ -19,7 +19,6 @@ PROGRESS_LIMIT = 5
 EVENTS_PAGE_SIZE = 25
 EVENT_DAILY_DAYS = 30
 DECISION_DAYS = 30
-AUTO_APPROVE_SINCE = "2026-12-16"
 PR_STATES_KEY = "github:pr_states"
 # The worker refreshes PR states every 10 minutes; a stamp older than this is
 # shown as stale on the board.
@@ -178,18 +177,6 @@ def _approval_counts(conn: sqlite3.Connection | None) -> tuple[int, int]:
     )
     counts = {str(row["status"]): int(row["c"]) for row in rows}
     return counts.get("approved", 0), counts.get("rejected", 0)
-
-
-def _human_decisions(conn: sqlite3.Connection | None) -> int:
-    if conn is None:
-        return 0
-    try:
-        from cli import _decisions_line
-        _, value = _split_label(str(_decisions_line(conn)))
-        match = re.search(r"(\d+)\s*次", value)
-        return int(match.group(1)) if match else 0
-    except Exception:  # noqa: BLE001
-        return 0
 
 
 def _events_with_approvals(conn: sqlite3.Connection | None):
