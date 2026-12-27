@@ -255,17 +255,30 @@ def _heartbeat_pill_html(conn: sqlite3.Connection | None) -> str:
     alive = age <= worker.HEARTBEAT_STALE
     dot = "dot" if alive else "dot bad"
     state = "alive" if alive else "STALE"
-    age_text = f"{age:.0f}s" if age < 60 else f"{age / 60:.1f}m"
+    if age < 60:
+        age_text = f"{age:.0f} 秒"
+    elif age < 3600:
+        age_text = f"{age / 60:.1f} 分钟"
+    else:
+        age_text = f"{age / 3600:.1f} 小时"
     safe_beat = html.escape(beat["at"].isoformat(), quote=True)
     return (f'<span class="pill"><span class="{dot}"></span>'
             f'worker {state} · 心跳 '
             f'<span data-beat="{safe_beat}">{age_text}</span></span>')
 
 
+def _ok_age_text(age: float) -> str:
+    """Compact Chinese age for the header poll pill and the tick() JS."""
+    if age < 90:
+        return f"{age:.0f} 秒前"
+    if age < 5400:
+        return f"{age / 60:.0f} 分钟前"
+    return f"{age / 3600:.1f} 小时前"
+
+
 def _poll_pill_html(conn: sqlite3.Connection | None) -> str:
     if conn is None:
         return '<span class="pill">poll 未知</span>'
-    import cli
     import worker
     try:
         last = worker.read_last_ok(conn, worker.POLL_OK_KEY)
@@ -277,20 +290,7 @@ def _poll_pill_html(conn: sqlite3.Connection | None) -> str:
     safe_last = html.escape(last.isoformat(), quote=True)
     return (f'<span class="pill">poll ok · '
             f'<span data-ok-age="{safe_last}">'
-            f'{html.escape(cli._fmt_ok_age(age))}</span></span>')
-
-
-def _today_spend_pill_html(conn: sqlite3.Connection | None) -> str:
-    if conn is None:
-        return '<span class="pill">今日 —</span>'
-    import cli
-    import worker
-    try:
-        state = worker.budget_state(conn)
-    except Exception:  # noqa: BLE001 - bad budget config must not blank the page
-        return '<span class="pill">今日 配置错误</span>'
-    cap = cli._fmt_cap(state["amount"], state["currency"])
-    return f'<span class="pill">今日 ${state["spent"]:.2f} / {html.escape(cap)}</span>'
+            f'{html.escape(_ok_age_text(age))}</span></span>')
 
 
 # ---------------------------------------------------------------- now strip
@@ -387,9 +387,7 @@ def _need_html(conn: sqlite3.Connection | None) -> str:
         "SELECT id, action, detail FROM approvals WHERE status='waiting' ORDER BY id",
     )
     approved, rejected = _approval_counts(conn)
-    human = _human_decisions(conn)
-    stats = (f"没有等待中的审批 · 已批 {approved} · 已拒 {rejected} · "
-             f"近 30 天人工决定 {human} 次")
+    stats = f"没有等待中的审批 · 已批 {approved} · 已拒 {rejected}"
     if not waiting:
         return ('<div class="need" id="need">'
                 '<span class="tag">无需批准</span>'
@@ -845,6 +843,30 @@ def _kv(label: str, value) -> str:
     return _kv_html(label, html.escape(text))
 
 
+_SOURCE_TYPE_LABELS = {
+    "github_issue": "GitHub issue",
+    "manual": "手动",
+    "self_alarm": "自检告警",
+    "followup": "跟进",
+}
+_EVENT_STATUS_LABELS = {
+    "done": "已完成",
+    "failed": "失败",
+    "running": "进行中",
+    "pending": "待处理",
+}
+_APPROVAL_STATUS_LABELS = {
+    "approved": "已批准",
+    "rejected": "已驳回",
+    "waiting": "等你批",
+}
+
+
+def _label(mapping: dict, value) -> str:
+    raw = str(value or "").strip()
+    return mapping.get(raw, raw)
+
+
 def _detail_section(title: str, body: str) -> str:
     if not body:
         return ""
@@ -895,12 +917,12 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
 
     basic = [
         _kv("事件", f"#{row['id']}"),
-        _kv("source_type", row["source_type"]),
-        _kv("source_id", row["source_id"]),
-        _kv("status", row["status"]),
-        _kv("attempts", row["attempts"]),
-        _kv("created_at", _local_time(row["created_at"])),
-        _kv("updated_at", _local_time(row["updated_at"])),
+        _kv("来源类型", _label(_SOURCE_TYPE_LABELS, row["source_type"])),
+        _kv("来源", row["source_id"]),
+        _kv("状态", _label(_EVENT_STATUS_LABELS, row["status"])),
+        _kv("尝试次数", row["attempts"]),
+        _kv("创建", _local_time(row["created_at"])),
+        _kv("更新", _local_time(row["updated_at"])),
     ]
     cost_bits = []
     if row["cost_usd"] is not None:
@@ -917,14 +939,14 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
     if latest is not None:
         a_items = [
             _kv("审批", f"#{latest['id']}"),
-            _kv("action", latest["action"]),
-            _kv("status", latest["status"]),
+            _kv("动作", latest["action"]),
+            _kv("状态", _label(_APPROVAL_STATUS_LABELS, latest["status"])),
         ]
         risk = str(adetail.get("risk") or "").strip()
         risk_reason = str(adetail.get("risk_reason") or "").strip()
         risk_text = " · ".join(x for x in (risk, risk_reason) if x)
         if risk_text:
-            a_items.append(_kv("risk", risk_text))
+            a_items.append(_kv("判定", risk_text))
         reviewer = adetail.get("reviewer")
         if isinstance(reviewer, dict):
             review_text = " · ".join(
@@ -933,14 +955,12 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
                 if x is not None and str(x).strip()
             )
             if review_text:
-                a_items.append(_kv("reviewer", review_text))
+                a_items.append(_kv("复核", review_text))
         elif reviewer:
-            a_items.append(_kv("reviewer", reviewer))
-        a_items.append(_kv("auto_approved_because",
-                           adetail.get("auto_approved_because")))
-        a_items.append(_kv("checks", adetail.get("checks")))
-        a_items.append(_kv("decided_at", _local_time(latest["decided_at"])))
-        a_items.append(_kv("executed_at", _local_time(latest["executed_at"])))
+            a_items.append(_kv("复核", reviewer))
+        a_items.append(_kv("自检", adetail.get("checks")))
+        a_items.append(_kv("决定于", _local_time(latest["decided_at"])))
+        a_items.append(_kv("执行于", _local_time(latest["executed_at"])))
         approval_body = _detail_section(
             "判定与审批", "\n".join(x for x in a_items if x))
 
@@ -948,20 +968,21 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
     files = adetail.get("files")
     if isinstance(files, (list, tuple)) and files:
         lis = "".join(f"<li>{html.escape(str(f))}</li>" for f in files)
-        change_items.append(_kv_html("files", f'<ul class="files">{lis}</ul>'))
+        change_items.append(_kv_html("文件", f'<ul class="files">{lis}</ul>'))
     elif files:
-        change_items.append(_kv("files", files))
-    for key in ("diff", "commit", "pr_title", "branch"):
-        change_items.append(_kv(key, adetail.get(key)))
+        change_items.append(_kv("文件", files))
+    for key, label in (("diff", "改动"), ("commit", "提交"),
+                       ("pr_title", "PR 标题"), ("branch", "分支")):
+        change_items.append(_kv(label, adetail.get(key)))
     url = adetail.get("url")
     if url:
         http = _http_url(url)
         if http:
             safe = html.escape(http, quote=True)
             change_items.append(_kv_html(
-                "url", f'<a href="{safe}" rel="noopener">{html.escape(http)}</a>'))
+                "链接", f'<a href="{safe}" rel="noopener">{html.escape(http)}</a>'))
         else:
-            change_items.append(_kv("url", url))
+            change_items.append(_kv("链接", url))
     change_section = _detail_section(
         "改动", "\n".join(x for x in change_items if x))
 
@@ -1187,15 +1208,17 @@ _SCRIPT = """<script>
     for (var j = 0; j < beats.length; j++) {
       var bs = secs(beats[j].getAttribute("data-beat"));
       if (bs === null) continue;
-      beats[j].textContent = bs < 60 ? Math.round(bs) + "s" : (bs / 60).toFixed(1) + "m";
+      beats[j].textContent = bs < 60 ? Math.round(bs) + " 秒"
+        : bs < 3600 ? (bs / 60).toFixed(1) + " 分钟"
+        : (bs / 3600).toFixed(1) + " 小时";
     }
     var oks = document.querySelectorAll("[data-ok-age]");
     for (var k = 0; k < oks.length; k++) {
       var os = secs(oks[k].getAttribute("data-ok-age"));
       if (os === null) continue;
-      oks[k].textContent = os < 90 ? os.toFixed(0) + "s ago"
-        : os < 5400 ? (os / 60).toFixed(0) + "m ago"
-        : (os / 3600).toFixed(1) + "h ago";
+      oks[k].textContent = os < 90 ? os.toFixed(0) + " 秒前"
+        : os < 5400 ? (os / 60).toFixed(0) + " 分钟前"
+        : (os / 3600).toFixed(1) + " 小时前";
     }
     var sines = document.querySelectorAll("[data-since]");
     for (var m = 0; m < sines.length; m++) {
@@ -1239,7 +1262,6 @@ def render_page(db_path: Path | str) -> str:
     try:
         heartbeat = _heartbeat_pill_html(conn)
         poll = _poll_pill_html(conn)
-        today_pill = _today_spend_pill_html(conn)
         now = _now_html(conn)
         need = _need_html(conn)
         progress = _progress_html(conn)
@@ -1267,9 +1289,7 @@ def render_page(db_path: Path | str) -> str:
 {heartbeat}
 <span class="sep">/</span>
 {poll}
-<span class="sep">/</span>
-{today_pill}
-<span class="right">实时更新 · 渲染 {rendered_at}</span>
+<span class="right">实时更新 · 更新于 {rendered_at}</span>
 </header>
 <main id="main">
 {now}
@@ -1458,13 +1478,14 @@ def _selftest() -> int:
             empty_html = render_page(empty)
             assert digest(empty) == empty_before, "空库渲染改动了数据库文件"
             for marker in ("进度 · 最近 12 件", "无需批准", "没有等待中的审批",
-                           "已批 0 · 已拒 0", "近 30 天人工决定 0 次",
+                           "已批 0 · 已拒 0",
                            "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
                            "待你合 PR", "验收目标", "30 天人工决定 ≤ 10 次",
                            "滚动 30 天：0 次",
                            "自 2026-12-16（自动审批上线）起：0 次"):
                 assert marker in empty_html, (marker, empty_html)
             assert "最近告警" not in empty_html
+            assert "近 30 天人工决定" not in empty_html
 
             # #222: acceptance card with a fixed "now" pins D and the wording.
             empty_ro = connect_ro(empty)
@@ -1663,15 +1684,14 @@ def _selftest() -> int:
             assert digest(data) == data_before, "有数据渲染改动了数据库文件"
 
             for marker in (
-                "实时更新 · 渲染",
+                "实时更新 · 更新于",
                 '<span class="brand">wick</span>',
                 "进度 · 最近 12 件", "今日花费", "最近决定", "最近失败", "告警",
                 "验收目标", "30 天人工决定 ≤ 10 次",
                 "滚动 30 天：2 次",
                 "自 2026-12-16（自动审批上线）起：2 次",
-                "渲染",
                 'new EventSource("/events")',
-                "worker alive", "心跳", "poll ok ·", "今日 $0.12 / $5.00",
+                "worker alive", "心跳", "poll ok ·", "秒前",
                 "cmyyy/wick#10", "cmyyy/wick#11",
                 "有 PR 那条", "等待批准的活",
                 "失败的活", "正在跑", "排队的活",
@@ -1702,6 +1722,14 @@ def _selftest() -> int:
             ):
                 assert marker in data_html, (marker, data_html)
 
+            assert "今日 $0.12 / $5.00" not in data_html
+            assert "近 30 天人工决定" not in data_html
+            assert re.search(r'data-beat="[^"]+">[^<]*秒<', data_html), data_html
+            assert re.search(r'data-ok-age="[^"]+">[^<]*秒前<', data_html), data_html
+            for js_unit in ('" 秒"', '" 分钟"', '" 小时"', '" 秒前"',
+                            '" 分钟前"', '" 小时前"'):
+                assert js_unit in data_html, (js_unit, data_html)
+
             progress_block = data_html.split('<section class="panel" id="progress">', 1)[1] \
                 .split("</section>", 1)[0]
             assert data_html.count('class="row progress-row"') == 12, \
@@ -1722,14 +1750,16 @@ def _selftest() -> int:
                 'href="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242</a>",
                 "基本", "判定与审批", "改动", "摘要", "投递", "原文",
-                f"#{e_pr}", "github_issue", "cmyyy/wick#10", "attempts",
+                f"#{e_pr}", "来源类型", "GitHub issue", "来源", "cmyyy/wick#10",
+                "状态", "已完成", "尝试次数", "创建", "更新",
                 "0.12", "2 次调用", "1234 tokens",
-                f"#{aid_pr}", "提 PR", "approved",
-                "auto · 改动小而可逆",
-                "只读了看板代码",
-                "12/12", "decided_at", "executed_at",
-                "src/board.py", "README.md", "+12/-3", "abc123",
-                "补上只读看板", "wick/issue-10",
+                f"#{aid_pr}", "动作", "提 PR", "已批准",
+                "判定", "auto · 改动小而可逆",
+                "复核", "只读了看板代码",
+                "自检", "12/12", "决定于", "执行于",
+                "文件", "src/board.py", "README.md", "改动", "+12/-3",
+                "提交", "abc123", "PR 标题", "补上只读看板",
+                "分支", "wick/issue-10", "链接",
                 "第一行摘要", "第二行摘要",
                 'class="dump"',
                 "已提 PR #4242", "sent",
@@ -1738,6 +1768,13 @@ def _selftest() -> int:
                 assert marker in detail_html, (marker, detail_html)
             assert "长" * 201 not in detail_html, "投递 body 应截到 200 字"
             assert "长" * 200 in detail_html
+            for raw in (">source_type<", ">source_id<", ">status<", ">attempts<",
+                        ">created_at<", ">updated_at<", ">action<", ">risk<",
+                        ">reviewer<", ">checks<", ">decided_at<", ">executed_at<",
+                        ">files<", ">diff<", ">commit<", ">pr_title<", ">branch<",
+                        ">url<", ">auto_approved_because<", ">approved<", ">done<",
+                        "github_issue"):
+                assert raw not in detail_html, (raw, detail_html)
             assert "None" not in detail_html, "缺失数据不该渲染成 None"
             assert "<script" not in detail_html.lower(), "详情页不需要 JS"
             assert "<form" not in detail_html.lower() and "<button" not in detail_html.lower()
@@ -1827,7 +1864,7 @@ def _selftest() -> int:
             assert data_html.count('class="dec"') == 5, data_html.count('class="dec"')
             assert "旧决定-1" not in data_html
             assert data_html.count('class="d"') == 7, data_html.count('class="d"')
-            assert "已批 5 · 已拒 1 · 近 30 天人工决定 2 次" not in data_html
+            assert "近 30 天人工决定" not in data_html
             assert re.search(r'<time[^>]*title="\d{4}-\d{2}-\d{2}T[^"]+"', data_html), \
                 "时间缺少完整 ISO title"
             assert re.search(r"\d{2}-\d{2} \d{2}:\d{2}", data_html), "时间缺少本地短格式"
@@ -2049,8 +2086,9 @@ def _selftest() -> int:
             assert 'class="need attention"' not in settled_html
             assert '<span class="tag">无需批准</span>' in settled_html
             # Auto-approved grants count as 已批 in the raw tally but not as a
-            # human decision, so the 30-day human count stays at 3.
-            assert "已批 7 · 已拒 1 · 近 30 天人工决定 3 次" in settled_html, settled_html
+            # human decision, which now lives only in the 验收目标 card.
+            assert "已批 7 · 已拒 1" in settled_html, settled_html
+            assert "30 天人工决定" in settled_html, settled_html
 
             # Heartbeat staleness also renders (STALE) with a bad dot.
             conn = dbmod.connect(data)
