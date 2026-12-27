@@ -690,7 +690,10 @@ def _decisions_html(conn: sqlite3.Connection | None) -> str:
     out = []
     for row in rows:
         detail = _detail(row["detail"])
-        if str(row["status"]) == "approved":
+        if detail.get("auto_approved_because"):
+            # mark_auto_approved grants without a human; never label it 已批.
+            label, cls = "自动", "a"
+        elif str(row["status"]) == "approved":
             label, cls = "已批", "y"
         else:
             label, cls = "已拒", "n"
@@ -1100,6 +1103,7 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .dec .verdict{font-weight:600}
 .dec .verdict.y{color:var(--ok)}
 .dec .verdict.n{color:var(--bad)}
+.dec .verdict.a{color:var(--muted)}
 .dec .what{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#33383d}
 .dec .t{color:var(--muted);font-size:11.5px;white-space:nowrap}
 .fail{font-size:12.5px;padding:7px 0;border-top:1px solid var(--line)}
@@ -1493,6 +1497,13 @@ def _selftest() -> int:
             assert aid_rej is not None
             dbmod.decide_approval(conn, aid_rej, False)
 
+            # Auto-approved grant: no human decided, so it renders as 自动
+            # instead of 已批 and stays out of the human-decision count.
+            aid_auto = dbmod.request_approval(
+                conn, None, "提 PR", {"title": "自动放行的那条"})
+            assert aid_auto is not None
+            dbmod.mark_auto_approved(conn, aid_auto, "改动小而可逆")
+
             # Four old decided approvals: exercise the LIMIT 5 decisions list
             # and the 已批 count without inflating the 30-day human count.
             for i in range(1, 5):
@@ -1585,7 +1596,8 @@ def _selftest() -> int:
                 # Decisions: approved + rejected + old rows up to the limit.
                 'class="verdict y">已批<',
                 'class="verdict n">已拒<',
-                "被驳回", "旧决定-4",
+                'class="verdict a">自动<',
+                "自动放行的那条", "被驳回", "旧决定-4",
                 # Failures: first line only, newest failures.
                 "第一行错误", "失败的活 ·",
                 # Footer
@@ -1939,7 +1951,9 @@ def _selftest() -> int:
             assert '<div class="need" id="need">' in settled_html, settled_html
             assert 'class="need attention"' not in settled_html
             assert '<span class="tag">无需批准</span>' in settled_html
-            assert "已批 6 · 已拒 1 · 近 30 天人工决定 3 次" in settled_html, settled_html
+            # Auto-approved grants count as 已批 in the raw tally but not as a
+            # human decision, so the 30-day human count stays at 3.
+            assert "已批 7 · 已拒 1 · 近 30 天人工决定 3 次" in settled_html, settled_html
 
             # Heartbeat staleness also renders (STALE) with a bad dot.
             conn = dbmod.connect(data)
