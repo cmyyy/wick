@@ -1826,21 +1826,27 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
     month = window((now - timedelta(days=30)).isoformat(timespec="seconds"))
     total = window("")
 
-    def summary_line(label: str, row) -> str:
+    def tile_html(label: str, row) -> str:
         usd = float(row["cost"] or 0)
-        return (f'<div class="list-row"><span class="row-main">'
-                f'{html.escape(label)} · {_cny(usd, rate)} '
-                f'<span class="u">≈ ${usd:.2f}</span></span></div>')
+        return (
+            '<div class="tile t-spend">'
+            f'<div class="k">{html.escape(label)}</div>'
+            f'<div class="v">{_cny(usd, rate)}</div>'
+            f'<div class="s muted">≈ ${usd:.2f}</div>'
+            '</div>')
 
-    summary_body = "\n".join((
-        summary_line("今日", today),
-        summary_line("近 7 天", week),
-        summary_line("近 30 天", month),
-        summary_line("累计", total),
+    summary_body = "".join((
+        tile_html("今日", today),
+        tile_html("近 7 天", week),
+        tile_html("近 30 天", month),
+        tile_html("累计", total),
     ))
 
-    daily_cutoff = (now - timedelta(days=days)).isoformat(timespec="seconds")
-    daily_rows = []
+    today_local = now.astimezone().date()
+    day_list = [today_local - timedelta(days=i) for i in range(days - 1, -1, -1)]
+    start_local = datetime.combine(day_list[0], datetime.min.time()).astimezone()
+    daily_cutoff = start_local.astimezone(timezone.utc).isoformat(timespec="seconds")
+    by_day: dict[str, dict] = {}
     if conn is not None:
         rows = _query(
             conn,
@@ -1849,7 +1855,6 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             "ORDER BY updated_at DESC, id DESC",
             (daily_cutoff,),
         )
-        by_day: dict[str, dict] = {}
         for row in rows:
             ts = _parse_ts(row["updated_at"])
             if ts is None:
@@ -1859,15 +1864,58 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             bucket["cost"] += float(row["cost_usd"] or 0)
             bucket["calls"] += int(row["api_calls"] or 0)
             bucket["tokens"] += int(row["total_tokens"] or 0)
-        for day in sorted(by_day, reverse=True):
-            bucket = by_day[day]
-            if bucket["cost"] <= 0:
-                continue
-            daily_rows.append(
-                f'<div class="list-row">{day} · {_cny(bucket["cost"], rate)} · '
-                f'{bucket["calls"]} 次调用 · {bucket["tokens"]} tokens</div>')
-    daily_body = "\n".join(daily_rows) if daily_rows else \
-        '<p class="empty">（最近窗口内暂无花费）</p>'
+
+    day_costs = [float(by_day.get(day.isoformat(), {}).get("cost", 0.0))
+                 for day in day_list]
+    max_cost = max(day_costs) if day_costs else 0.0
+    bars = []
+    ticks = []
+    tick_step = max(1, days // 6)
+    for idx, day in enumerate(day_list):
+        bucket = by_day.get(day.isoformat(), {"cost": 0.0, "calls": 0, "tokens": 0})
+        cost = float(bucket.get("cost", 0.0))
+        calls = int(bucket.get("calls", 0))
+        today_cls = " today" if day == today_local else ""
+        if cost > 0 and max_cost > 0:
+            height = max(4.0, cost * 100.0 / max_cost)
+            cls = f"spend-bar{today_cls}"
+            style = f"height:{height:.1f}%"
+        else:
+            cls = f"spend-bar zero{today_cls}"
+            style = "height:2px"
+        tip = f"{day:%m-%d} · {_cny(cost, rate)} · {calls} 次调用"
+        bars.append(
+            f'<div class="spend-day" title="{html.escape(tip, quote=True)}">'
+            f'<span class="{cls}" style="{style}"></span></div>')
+        tick = f"{day:%m-%d}" if idx % tick_step == 0 else ""
+        ticks.append(f'<span class="spend-tick">{tick}</span>')
+    chart_html = (
+        '<div class="spend-chart">'
+        f'<div class="spend-bars">{"".join(bars)}</div>'
+        f'<div class="spend-axis">{"".join(ticks)}</div>'
+        '</div>')
+
+    daily_rows = []
+    for day in sorted(by_day, reverse=True):
+        bucket = by_day[day]
+        if bucket["cost"] <= 0:
+            continue
+        daily_rows.append(
+            '<tr>'
+            f'<td>{day}</td>'
+            f'<td class="num">{_cny(bucket["cost"], rate)}</td>'
+            f'<td class="num">{bucket["calls"]:,}</td>'
+            f'<td class="num">{bucket["tokens"]:,}</td>'
+            '</tr>')
+    if daily_rows:
+        daily_body = (
+            '<table class="spend-table">'
+            '<thead><tr><th>日期</th><th class="num">花费</th>'
+            '<th class="num">调用</th><th class="num">tokens</th></tr></thead>'
+            f'<tbody>{"".join(daily_rows)}</tbody>'
+            '</table>')
+    else:
+        daily_body = '<p class="empty">（最近窗口内暂无花费）</p>'
 
     top_rows = _query(
         conn,
@@ -1892,14 +1940,17 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
     top_body = "\n".join(top_html) if top_html else \
         '<p class="empty">（暂无花费记录）</p>'
 
+    chips = "".join(
+        '<a' + (' class="on"' if d == days else '')
+        + f' href="/spend?days={d}">{d} 天</a>'
+        for d in (7, 30, 90))
     body = (
         '<div class="stack">'
-        '<p class="back">窗口：'
-        '<a href="/spend?days=7">7 天</a> · '
-        '<a href="/spend?days=30">30 天</a> · '
-        '<a href="/spend?days=90">90 天</a></p>'
-        '<section class="panel"><h2>汇总</h2>'
-        f'<div class="body">{summary_body}</div></section>'
+        f'<div class="chips spend-chips">{chips}</div>'
+        '<section class="panel" id="spend-summary"><h2>汇总</h2>'
+        f'<div class="body"><div class="tiles spend-tiles">{summary_body}</div></div></section>'
+        f'<section class="panel"><h2>每日花费 · 最近 {days} 天</h2>'
+        f'<div class="body">{chart_html}</div></section>'
         f'<section class="panel"><h2>逐日 · 最近 {days} 天</h2>'
         f'<div class="body">{daily_body}</div></section>'
         '<section class="panel"><h2>最贵 10 个事件</h2>'
@@ -2065,6 +2116,23 @@ main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24p
   border:1px solid var(--line2);color:var(--muted);text-decoration:none}
 .chips a:hover{border-color:rgba(79,209,197,.45);color:#dce6f0;text-decoration:none}
 .chips a.on{color:#061418;background:var(--cyan);border-color:var(--cyan);font-weight:600}
+.spend-chips{padding:0}
+.spend-tiles{margin-bottom:0;padding-top:8px}
+.spend-chart{display:flex;flex-direction:column;gap:4px;padding:8px 0 4px}
+.spend-bars{display:flex;align-items:flex-end;gap:2px;height:110px}
+.spend-day{flex:1;min-width:0;height:100%;display:flex;align-items:flex-end}
+.spend-bar{display:block;width:100%;border-radius:2px 2px 0 0;background:#2f6f9f;min-height:1px}
+.spend-bar.zero{background:#1b2532}
+.spend-bar.today{background:var(--cyan);box-shadow:0 0 8px rgba(79,209,197,.5)}
+.spend-axis{display:flex;gap:2px;height:14px;font-size:11px;color:var(--dim)}
+.spend-tick{flex:1;min-width:0;white-space:nowrap;overflow:visible}
+.spend-table{width:100%;border-collapse:collapse;font-size:13px;margin:6px 0}
+.spend-table th{text-align:left;font-size:12px;font-weight:600;color:var(--muted);
+  padding:6px 0;border-bottom:1px solid var(--line)}
+.spend-table td{padding:7px 0;border-top:1px solid var(--line);color:#dce6f0}
+.spend-table tr:first-child td{border-top:0}
+.spend-table .num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
+.spend-table th.num{font-family:"Segoe UI","Microsoft YaHei",sans-serif}
 .events-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;
   padding:2px 16px 8px;font-size:12.5px;color:var(--dim);flex-wrap:wrap}
 .events-meta{color:var(--dim)}
@@ -3097,15 +3165,30 @@ def _selftest() -> int:
                            "PR #205 · 已合并", "PR #214 · 已关闭"):
                 assert marker in prs_html, (marker, prs_html)
             assert "没有 —— PR 都合了" not in prs_html
-            # #234: GET /spend 汇总 / 逐日 / 最贵事件，人民币换算可调。
+            # #234 / #242: GET /spend 4 个数字 tile、每日柱图、窗口 chips、
+            # 逐日表格；人民币换算可调。
             spend_html = render_spend_page(data)
+            today_spend = datetime.now().astimezone().date()
             for marker in ("<h1>花费</h1>", 'href="/"', "← 看板",
                            "窗口 30 天", "汇总", "今日", "近 7 天",
                            "近 30 天", "累计", "逐日 · 最近 30 天",
+                           "每日花费 · 最近 30 天", 'class="spend-chart"',
+                           'class="spend-bars"', 'class="spend-axis"',
+                           'class="spend-tick"', 'class="spend-table"',
+                           "<th>日期</th>", '<th class="num">花费</th>',
+                           '<th class="num">调用</th>',
+                           '<th class="num">tokens</th>',
+                           '<a class="on" href="/spend?days=30">30 天</a>',
+                           'href="/spend?days=7"', 'href="/spend?days=90"',
+                           f'title="{today_spend:%m-%d} · ¥0.86 · 2 次调用"',
+                           'class="spend-bar today"', '1,234',
                            "最贵 10 个事件", "¥0.86", "≈ $0.12",
-                           "¥4.46", "1234 tokens", "2 次调用",
+                           "¥4.46",
                            f'href="/event?id={e_pr}"', "#10 · 有 PR 那条"):
                 assert marker in spend_html, (marker, spend_html)
+            assert spend_html.count('class="tile t-spend"') == 4, spend_html
+            assert spend_html.count('class="spend-day"') == 30, spend_html
+            assert "窗口：" not in spend_html, spend_html
             assert "<form" not in spend_html.lower()
             assert "<button" not in spend_html.lower()
 
@@ -3146,6 +3229,13 @@ def _selftest() -> int:
             spend7 = render_spend_page(spend_days_db, 7)
             spend30 = render_spend_page(spend_days_db, 30)
             assert "窗口 7 天" in spend7 and "逐日 · 最近 7 天" in spend7, spend7
+            assert "每日花费 · 最近 7 天" in spend7, spend7
+            assert spend7.count('class="spend-day"') == 7, spend7
+            assert spend30.count('class="spend-day"') == 30, spend30
+            assert spend7.count("<tr><td>") == 1, spend7
+            assert spend30.count("<tr><td>") == 2, spend30
+            assert '<a class="on" href="/spend?days=7">7 天</a>' in spend7, spend7
+            assert '<a class="on" href="/spend?days=30">30 天</a>' in spend30, spend30
             assert day10 not in spend7, spend7
             assert day10 in spend30, spend30
             spend_bad = render_spend_page(spend_days_db, 2)
@@ -3359,12 +3449,15 @@ def _selftest() -> int:
                 assert spend_resp.status == 200, spend_resp.status
                 assert spend_resp.getheader("Content-Type", "").startswith("text/html")
                 for marker in ("花费", "汇总", "逐日", "最贵 10 个事件",
-                               "¥", "← 看板"):
+                               "¥", "← 看板", 'class="spend-chart"',
+                               'class="spend-table"'):
                     assert marker in spend_body, (marker, spend_body)
+                assert spend_body.count('class="spend-day"') == 30, spend_body
                 hc.request("GET", "/spend?days=7")
                 days_resp = hc.getresponse()
                 days_body = days_resp.read().decode("utf-8")
                 assert days_resp.status == 200 and "窗口 7 天" in days_body, days_body
+                assert days_body.count('class="spend-day"') == 7, days_body
                 hc.request("GET", "/spend?days=2")
                 bad_days_resp = hc.getresponse()
                 bad_days_body = bad_days_resp.read().decode("utf-8")
