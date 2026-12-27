@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .data import _detail, _query, connect_ro
+from .detail import _tokens_text
 from .fmt import _clip, _cny, _parse_ts, _usd_cny_rate
 from .widgets import _subpage_html
 
@@ -28,7 +29,6 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
     today = window(db.day_cutoff())
     week = window((now - timedelta(days=7)).isoformat(timespec="seconds"))
     month = window((now - timedelta(days=30)).isoformat(timespec="seconds"))
-    total = window("")
 
     def tile_html(label: str, row) -> str:
         usd = float(row["cost"] or 0)
@@ -39,11 +39,12 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             f'<div class="s muted">≈ ${usd:.2f}</div>'
             '</div>')
 
+    daily_avg = {"cost": float(month["cost"] or 0) / 30}
     summary_body = "".join((
         tile_html("今日", today),
         tile_html("近 7 天", week),
         tile_html("近 30 天", month),
-        tile_html("累计", total),
+        tile_html("日均", daily_avg),
     ))
 
     today_local = now.astimezone().date()
@@ -109,13 +110,14 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             f'<td>{day}</td>'
             f'<td class="num">{_cny(bucket["cost"], rate)}</td>'
             f'<td class="num">{bucket["calls"]:,}</td>'
-            f'<td class="num">{bucket["tokens"]:,}</td>'
+            f'<td class="num" title="{bucket["tokens"]:,}">'
+            f'{html.escape(_tokens_text(bucket["tokens"]))}</td>'
             '</tr>')
     if daily_rows:
         daily_body = (
             '<table class="spend-table">'
             '<thead><tr><th>日期</th><th class="num">花费</th>'
-            '<th class="num">调用</th><th class="num">tokens</th></tr></thead>'
+            '<th class="num">调用</th><th class="num">Tokens</th></tr></thead>'
             f'<tbody>{"".join(daily_rows)}</tbody>'
             '</table>')
     else:
@@ -161,7 +163,8 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         f'<div class="body">{top_body}</div></section>'
         '</div>'
     )
-    return _subpage_html("花费", body, f"窗口 {days} 天")
+    return _subpage_html(
+        "花费", body, f"{day_list[0]:%m-%d} ~ {day_list[-1]:%m-%d}")
 
 
 def render_spend_page(db_path: Path | str, days: int = 30) -> str:

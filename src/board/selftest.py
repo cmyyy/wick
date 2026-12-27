@@ -378,15 +378,19 @@ def _selftest() -> int:
                 in heat_block, heat_block
             assert 'class="btn disabled"' in heat_block, heat_block
             assert 'href="/?m=2027-01"' not in heat_block, heat_block
+            assert 'class="heat-weekdays"' in heat_block, heat_block
+            for weekday in ("一", "二", "三", "四", "五", "六", "日"):
+                assert f"<span>{weekday}</span>" in heat_block, (weekday, heat_block)
+            assert 'class="heat-days"' not in heat_block, heat_block
             assert ".heat-cell.lv0{background:#1a1b20}" in _CSS
             assert ".heat-cell.lv4{background:#9a97ff}" in _CSS
-            assert "grid-template-rows:repeat(7,1fr)" in _CSS
-            assert "grid-template-columns:repeat(var(--weeks),minmax(0,1fr))" in _CSS
-            assert "aspect-ratio:1" in _CSS
+            assert "grid-template-columns:repeat(7,minmax(0,1fr))" in _CSS
+            assert "min-height:52px" in _CSS
+            assert "aspect-ratio" not in _CSS
             assert "gap:6px" in _CSS
             assert "border-radius:3px" in _CSS
             assert ".heat-cell.future{background:transparent;border:1px dashed" in _CSS
-            assert ".heat-cell[title]:not([title=\"\"]):hover" in _CSS
+            assert '.heat-cell[title]:not([title=""]):hover' in _CSS
             assert ".btn.disabled{" in _CSS
 
             # #236: heatmap counts executed PR approvals by local day, 5 levels.
@@ -432,15 +436,15 @@ def _selftest() -> int:
             finally:
                 hro.close()
             assert ('<span class="heat-cell lv4" '
-                    'title="2026-12-27 · 5 个 PR"></span>') in heat_html, heat_html
+                    'title="2026-12-27 · 5 个 PR">27</span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv3" '
-                    'title="2026-12-25 · 3 个 PR"></span>') in heat_html, heat_html
+                    'title="2026-12-25 · 3 个 PR">25</span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv1" '
-                    'title="2026-12-23 · 1 个 PR"></span>') in heat_html, heat_html
+                    'title="2026-12-23 · 1 个 PR">23</span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv0" '
-                    'title="2026-12-22 · 0 个 PR"></span>') in heat_html, heat_html
+                    'title="2026-12-22 · 0 个 PR">22</span>') in heat_html, heat_html
             assert ('class="heat-cell lv0 future" '
-                    'title="2026-12-28 · 0 个 PR"') in heat_html, heat_html
+                    'title="2026-12-28 · 0 个 PR">28</span>') in heat_html, heat_html
             assert "2026-12-" in heat_html and "2026-11-" not in heat_html
             assert "本月 9 个 PR · 最高 1 天 5 个" in heat_html, heat_html
             assert "本月 0 个 PR · 最高 1 天 0 个" in nov_html, nov_html
@@ -498,7 +502,7 @@ def _selftest() -> int:
                 ">PR #4242</a>",
                 # #253: 数字条 + chips，不再有「基本」kv 块。
                 'class="ev-stats"', "花费", "¥0.86", "≈ $0.12",
-                "调用", ">2<", "tokens", "1.2k", "耗时",
+                "调用", ">2<", "Tokens", "1.2k", "耗时",
                 'class="chips ev-chips"', 'class="chip"',
                 "来源 GitHub issue", f"#{e_pr}", "尝试 1 次", "创建 ", "更新 ",
                 # 判定 chips + 折叠的复核理由全文。
@@ -515,13 +519,18 @@ def _selftest() -> int:
                 # 摘要默认折叠，summary 显示首行。
                 "<summary>第一行摘要</summary>", "第二行摘要",
                 'class="dump"',
-                # 投递：最多 3 条 + 其余进 details；原文是链接 chip。
+                # 投递：最多 3 条 + 其余进 details；来源 chip 本身就是链接。
                 "已提 PR #4242", "sent",
                 "<summary>其余 1 条投递</summary>",
-                'class="chip link-chip"', ">GitHub issue</a>",
+                'class="chip link-chip"', ">来源 GitHub issue</a>",
                 "https://github.com/cmyyy/wick/issues/10",
+                "<h2>结论</h2>", 'class="ev-main"', "max-width:980px",
             ):
                 assert marker in detail_html, (marker, detail_html)
+            assert "<h2>判定</h2>" not in detail_html, detail_html
+            assert "原文" not in detail_html, detail_html
+            assert re.search(r"创建 \d{2}-\d{2} \d{2}:\d{2}", detail_html), detail_html
+            assert re.search(r"更新 \d{2}-\d{2} \d{2}:\d{2}", detail_html), detail_html
             assert "基本" not in detail_html, "详情页不该再有「基本」kv 块"
             assert 'class="kv"' not in detail_html
             assert '<section class="panel"' not in detail_html, "详情页不该满屏卡片"
@@ -554,9 +563,10 @@ def _selftest() -> int:
             pr_open_html = render_page(data)
             for marker in ("待你合 PR", "PR 状态更新于", "PR #4242",
                            'href="https://github.com/cmyyy/wick/pull/4242"',
-                           "#10 有 PR 那条", "等你合", ">PR 开着<",
+                           "issue #10 有 PR 那条", "等你合", ">PR 开着<",
                            'href="/prs"', "查看全部"):
                 assert marker in pr_open_html, (marker, pr_open_html)
+            assert " · </span>" not in pr_open_html, "待你合 PR 列表项尾部不该有 ·"
 
             # #236: GET /events filters by badge category and paginates 25/page.
             events_failed = render_events_page(data, "failed", 1)
@@ -655,25 +665,29 @@ def _selftest() -> int:
             today_spend = datetime.now().astimezone().date()
             for marker in ("<h1>花费</h1>", 'href="/"',
                            'class="btn" href="/">看板</a>',
-                           "窗口 30 天", "汇总", "今日", "近 7 天",
-                           "近 30 天", "累计", "逐日 · 最近 30 天",
+                           f"{(today_spend - timedelta(days=29)):%m-%d} ~ "
+                           f"{today_spend:%m-%d}",
+                           "汇总", "今日", "近 7 天",
+                           "近 30 天", "日均", "逐日 · 最近 30 天",
                            "每日花费 · 最近 30 天", 'class="spend-chart"',
                            'class="spend-bars"', 'class="spend-axis"',
                            'class="spend-tick"', 'class="spend-table"',
                            "<th>日期</th>", '<th class="num">花费</th>',
                            '<th class="num">调用</th>',
-                           '<th class="num">tokens</th>',
+                           '<th class="num">Tokens</th>',
                            '<a class="on" href="/spend?days=30">30 天</a>',
                            'href="/spend?days=7"', 'href="/spend?days=90"',
                            f'title="{today_spend:%m-%d} · ¥0.86 · 2 次调用"',
-                           'class="spend-bar today"', '1,234',
+                           'class="spend-bar today"', 'title="1,234"',
                            "最贵 10 个事件", "¥0.86", "≈ $0.12",
                            "¥4.46",
                            f'href="/event?id={e_pr}"', "#10 · 有 PR 那条"):
                 assert marker in spend_html, (marker, spend_html)
             assert spend_html.count('class="tile t-spend"') == 4, spend_html
             assert spend_html.count('class="spend-day"') == 30, spend_html
-            assert "窗口：" not in spend_html, spend_html
+            assert "窗口" not in spend_html, spend_html
+            assert "grid-template-columns:repeat(4,minmax(0,1fr))" in _CSS
+            assert "grid-template-columns:repeat(4,minmax(0,1fr))" in spend_html
             assert "<form" not in spend_html.lower()
             assert "<button" not in spend_html.lower()
 
@@ -713,7 +727,11 @@ def _selftest() -> int:
             day10 = ten_days_ago.astimezone().date().isoformat()
             spend7 = render_spend_page(spend_days_db, 7)
             spend30 = render_spend_page(spend_days_db, 30)
-            assert "窗口 7 天" in spend7 and "逐日 · 最近 7 天" in spend7, spend7
+            range7 = (f"{(today_spend - timedelta(days=6)):%m-%d} ~ "
+                      f"{today_spend:%m-%d}")
+            range30 = (f"{(today_spend - timedelta(days=29)):%m-%d} ~ "
+                       f"{today_spend:%m-%d}")
+            assert range7 in spend7 and "逐日 · 最近 7 天" in spend7, spend7
             assert "每日花费 · 最近 7 天" in spend7, spend7
             assert spend7.count('class="spend-day"') == 7, spend7
             assert spend30.count('class="spend-day"') == 30, spend30
@@ -724,8 +742,11 @@ def _selftest() -> int:
             assert day10 not in spend7, spend7
             assert day10 in spend30, spend30
             spend_bad = render_spend_page(spend_days_db, 2)
-            assert "窗口 30 天" in spend_bad, spend_bad
-            assert "窗口 90 天" in render_spend_page(spend_days_db, 90)
+            assert range30 in spend_bad and "窗口" not in spend_bad, spend_bad
+            spend90 = render_spend_page(spend_days_db, 90)
+            assert (f"{(today_spend - timedelta(days=89)):%m-%d} ~ "
+                    f"{today_spend:%m-%d}") in spend90, spend90
+            assert "窗口" not in spend90, spend90
             open_detail = render_event_page(data, e_pr)
             assert open_detail is not None and ">PR 开着<" in open_detail
             assert _event_badge("done", [("approved", {
@@ -961,18 +982,23 @@ def _selftest() -> int:
                 hc.request("GET", "/spend?days=7")
                 days_resp = hc.getresponse()
                 days_body = days_resp.read().decode("utf-8")
-                assert days_resp.status == 200 and "窗口 7 天" in days_body, days_body
+                range7 = (f"{(_today - timedelta(days=6)):%m-%d} ~ "
+                          f"{_today:%m-%d}")
+                range30 = (f"{(_today - timedelta(days=29)):%m-%d} ~ "
+                           f"{_today:%m-%d}")
+                assert days_resp.status == 200 and range7 in days_body, days_body
+                assert "窗口" not in days_body, days_body
                 assert days_body.count('class="spend-day"') == 7, days_body
                 hc.request("GET", "/spend?days=2")
                 bad_days_resp = hc.getresponse()
                 bad_days_body = bad_days_resp.read().decode("utf-8")
-                assert bad_days_resp.status == 200 and "窗口 30 天" in bad_days_body, \
-                    bad_days_body
+                assert (bad_days_resp.status == 200 and range30 in bad_days_body
+                        and "窗口" not in bad_days_body), bad_days_body
                 hc.request("GET", "/spend?days=abc")
                 bad_days_resp2 = hc.getresponse()
                 bad_days_body2 = bad_days_resp2.read().decode("utf-8")
-                assert bad_days_resp2.status == 200 and "窗口 30 天" in bad_days_body2, \
-                    bad_days_body2
+                assert (bad_days_resp2.status == 200 and range30 in bad_days_body2
+                        and "窗口" not in bad_days_body2), bad_days_body2
                 hc.request("GET", "/events?st=failed")
                 ev_resp = hc.getresponse()
                 ev_body = ev_resp.read().decode("utf-8")
@@ -1177,8 +1203,8 @@ def _selftest() -> int:
             os.environ["WICK_USD_CNY"] = original_usd_cny
 
     print("board.py selftest OK: Linear 单主色、KPI 三宫格（花费+面积图、"
-          "待批准、待合 PR）/ 每日 PR 单月热力图（7 行 × 周列、上一月/下一月切月、"
-          "铺满面板）/ 最近活动 5 条与 self_alarm 过滤 / "
+          "待批准、待合 PR）/ 每日 PR 月历热力图（7 列 × 周行、日号、上一月/下一月切月）/ "
+          "最近活动 5 条与 self_alarm 过滤 / "
           "/events 筛选分页、状态分布条、近 30 天柱图、chips 计数、底部分页 / "
           "侧栏决定堆叠条、失败计数+入口、告警已恢复 / /approvals 决定占比条 / "
           "/spend 人民币汇总、逐日、最贵事件 / "

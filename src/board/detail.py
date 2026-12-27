@@ -38,7 +38,7 @@ def _short_clock(raw) -> str:
     ts = _parse_ts(text)
     if ts is None:
         return text
-    return ts.astimezone().strftime("%H:%M")
+    return ts.astimezone().strftime("%m-%d %H:%M")
 
 
 def _delivery_time(raw) -> str:
@@ -201,7 +201,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         )
     if row["total_tokens"] is not None:
         stats.append(
-            '<div class="ev-stat"><div class="k">tokens</div>'
+            '<div class="ev-stat"><div class="k">Tokens</div>'
             f'<div class="v">{html.escape(_tokens_text(row["total_tokens"]))}'
             '</div></div>'
         )
@@ -216,9 +216,18 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
     source_label = _label(_SOURCE_TYPE_LABELS, row["source_type"])
     source_text = f"来源 {source_label}".strip()
     source_id = str(row["source_id"] or "").strip()
+    issue_url = _http_url(payload.get("url"))
+    if issue_url:
+        safe = html.escape(issue_url, quote=True)
+        source_chip = (
+            f'<a class="chip link-chip" href="{safe}" title="{safe}" '
+            f'rel="noopener">{html.escape(source_text)}</a>')
+    else:
+        source_chip = (
+            f'<span class="chip" title="{html.escape(source_id, quote=True)}">'
+            f'{html.escape(source_text)}</span>')
     chips = [
-        f'<span class="chip" title="{html.escape(source_id, quote=True)}">'
-        f'{html.escape(source_text)}</span>',
+        source_chip,
         f'<span class="chip" title="事件">#{row["id"]}</span>',
         f'<span class="chip">尝试 {int(row["attempts"] or 0)} 次</span>',
     ]
@@ -270,7 +279,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
             approval_parts.append(
                 f'<div class="chips ev-chips">{"".join(judge_items)}</div>')
         approval_parts.extend(judge_folds)
-        approval_body = _detail_section("判定", "".join(approval_parts))
+        approval_body = _detail_section("结论", "".join(approval_parts))
 
     change_parts = []
     diff_raw = adetail.get("diff")
@@ -330,16 +339,6 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
                 f"其余 {len(delivery_lines) - 3} 条投递", rest)
         delivery_section = _detail_section("投递", delivery_body)
 
-    issue_url = _http_url(payload.get("url"))
-    source_section = ""
-    if issue_url:
-        safe = html.escape(issue_url, quote=True)
-        source_section = _detail_section(
-            "原文",
-            f'<a class="chip link-chip" href="{safe}" title="{safe}" '
-            'rel="noopener">GitHub issue</a>',
-        )
-
     error = str(row["error"] or "").strip()
     error_section = _detail_section(
         "错误",
@@ -349,7 +348,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
 
     sections = "\n".join(x for x in (
         approval_body, change_section, summary_section, delivery_section,
-        source_section, error_section,
+        error_section,
     ) if x)
 
     return f"""<!doctype html>
@@ -361,7 +360,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
 <style>{_CSS}</style>
 </head>
 <body>
-<main>
+<main class="ev-main">
 <p class="back">{_back_button_html()}</p>
 {head}
 {stats_html}
