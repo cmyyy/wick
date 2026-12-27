@@ -33,7 +33,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
 import config  # noqa: E402
@@ -426,8 +426,7 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]]) -> str:
         match = _PR_NUMBER.search(url)
         anchor = f"PR #{match.group(1)}" if match else "PR"
         safe_url = html.escape(url, quote=True)
-        pr_html = (f'<a href="{safe_url}" title="{safe_url}" rel="noopener">'
-                   f'{html.escape(anchor)}</a>')
+        pr_html = f'<span class="pr" title="{safe_url}">{html.escape(anchor)}</span>'
     else:
         pr_html = ""
 
@@ -444,14 +443,14 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]]) -> str:
         time_html = f'<time class="when" title="{safe_raw}">{html.escape(raw_ts)}</time>'
 
     return (
-        '<div class="row progress-row">'
+        f'<a class="row progress-row" href="/event?id={row["id"]}">'
         f'<span><span class="badge {badge_cls}">{html.escape(badge_text)}</span></span>'
         f'<span><div class="title" title="{html.escape(title, quote=True)}">'
         f'{html.escape(title)}</div>'
         f'<div class="sub">{html.escape(source_id)}</div></span>'
         f'<span class="pr">{pr_html}</span>'
         f"{time_html}"
-        "</div>"
+        "</a>"
     )
 
 
@@ -559,7 +558,7 @@ def _spend_html(conn: sqlite3.Connection | None) -> str:
 def _decisions_html(conn: sqlite3.Connection | None) -> str:
     rows = _query(
         conn,
-        "SELECT id, status, detail, decided_at FROM approvals "
+        "SELECT id, event_id, status, detail, decided_at FROM approvals "
         "WHERE status IN ('approved','rejected') AND decided_at IS NOT NULL "
         "ORDER BY decided_at DESC, id DESC LIMIT 5",
     )
@@ -584,21 +583,24 @@ def _decisions_html(conn: sqlite3.Connection | None) -> str:
                     else local.strftime("%m-%d"))
         else:
             when = str(row["decided_at"] or "")
-        out.append(
-            '<div class="dec">'
+        inner = (
             f'<span class="verdict {cls}">{label}</span>'
             f'<span class="what" title="{html.escape(what, quote=True)}">'
             f'{html.escape(what)}</span>'
             f'<span class="t">{html.escape(when)}</span>'
-            "</div>"
         )
+        if row["event_id"] is not None:
+            out.append(
+                f'<a class="dec" href="/event?id={row["event_id"]}">{inner}</a>')
+        else:
+            out.append(f'<div class="dec">{inner}</div>')
     return "\n".join(out)
 
 
 def _failures_html(conn: sqlite3.Connection | None) -> str:
     rows = _query(
         conn,
-        "SELECT source_id, error, updated_at FROM events "
+        "SELECT id, source_id, error, updated_at FROM events "
         "WHERE status='failed' ORDER BY updated_at DESC, id DESC LIMIT 3",
     )
     if not rows:
@@ -613,10 +615,10 @@ def _failures_html(conn: sqlite3.Connection | None) -> str:
         when = _short_local(ts) if ts is not None else raw_ts
         who = f"{row['source_id']} · {when}"
         out.append(
-            '<div class="fail">'
+            f'<a class="fail" href="/event?id={row["id"]}">'
             f'<div class="why">{html.escape(why)}</div>'
             f'<div class="who">{html.escape(who)}</div>'
-            "</div>"
+            "</a>"
         )
     return "\n".join(out)
 
@@ -645,6 +647,242 @@ def _alarm_html(conn: sqlite3.Connection | None) -> str:
 
 
 # -------------------------------------------------------------------- page
+
+_HTTP_URL = re.compile(r"^https?://[^\s]+$")
+
+
+def _http_url(value) -> str | None:
+    url = str(value or "").strip()
+    if url and _HTTP_URL.match(url):
+        return url
+    return None
+
+
+def _local_time(raw) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    ts = _parse_ts(text)
+    if ts is None:
+        return text
+    return ts.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _kv_html(label: str, value_html: str) -> str:
+    if not value_html:
+        return ""
+    return (f'<div class="kv"><span class="k">{html.escape(label)}</span>'
+            f'<span class="v">{value_html}</span></div>')
+
+
+def _kv(label: str, value) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    return _kv_html(label, html.escape(text))
+
+
+def _detail_section(title: str, body: str) -> str:
+    if not body:
+        return ""
+    return (f'<section class="panel"><h2>{html.escape(title)}</h2>'
+            f'<div class="body">{body}</div></section>')
+
+
+def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | None:
+    rows = _query(conn, "SELECT * FROM events WHERE id = ?", (event_id,))
+    if not rows:
+        return None
+    row = rows[0]
+    payload = _detail(row["payload"])
+    approvals = _query(
+        conn,
+        "SELECT id, action, status, detail, decided_at, executed_at "
+        "FROM approvals WHERE event_id = ? ORDER BY id DESC",
+        (event_id,),
+    )
+    appr_pairs = [(str(a["status"]), _detail(a["detail"])) for a in approvals]
+    badge_text, badge_cls = _event_badge(str(row["status"]), appr_pairs)
+    latest = approvals[0] if approvals else None
+    adetail = _detail(latest["detail"]) if latest is not None else {}
+
+    pr_url = None
+    for a in approvals:
+        pr_url = _pr_url(_detail(a["detail"]))
+        if pr_url:
+            break
+
+    number = payload.get("number")
+    title = str(payload.get("title") or "").strip() or str(row["source_id"])
+    heading = f"#{number} {title}" if number is not None else title
+    pr_link = ""
+    if pr_url:
+        match = _PR_NUMBER.search(pr_url)
+        label = f"PR #{match.group(1)}" if match else "PR"
+        safe = html.escape(pr_url, quote=True)
+        pr_link = (f'<a class="pr" href="{safe}" title="{safe}" '
+                   f'rel="noopener">{html.escape(label)}</a>')
+    head = (
+        '<div class="ev-head">'
+        f'<h1>{html.escape(heading)}</h1>'
+        f'<span class="badge {badge_cls}">{html.escape(badge_text)}</span>'
+        f'{pr_link}</div>'
+    )
+
+    basic = [
+        _kv("事件", f"#{row['id']}"),
+        _kv("source_type", row["source_type"]),
+        _kv("source_id", row["source_id"]),
+        _kv("status", row["status"]),
+        _kv("attempts", row["attempts"]),
+        _kv("created_at", _local_time(row["created_at"])),
+        _kv("updated_at", _local_time(row["updated_at"])),
+    ]
+    cost_bits = []
+    if row["cost_usd"] is not None:
+        cost_bits.append(f"${float(row['cost_usd']):.2f}")
+    if row["api_calls"] is not None:
+        cost_bits.append(f"{int(row['api_calls'])} 次调用")
+    if row["total_tokens"] is not None:
+        cost_bits.append(f"{int(row['total_tokens'])} tokens")
+    if cost_bits:
+        basic.append(_kv_html("花费 / 用量", html.escape(" · ".join(cost_bits))))
+    basic_section = _detail_section("基本", "\n".join(x for x in basic if x))
+
+    approval_body = ""
+    if latest is not None:
+        a_items = [
+            _kv("审批", f"#{latest['id']}"),
+            _kv("action", latest["action"]),
+            _kv("status", latest["status"]),
+        ]
+        risk = str(adetail.get("risk") or "").strip()
+        risk_reason = str(adetail.get("risk_reason") or "").strip()
+        risk_text = " · ".join(x for x in (risk, risk_reason) if x)
+        if risk_text:
+            a_items.append(_kv("risk", risk_text))
+        reviewer = adetail.get("reviewer")
+        if isinstance(reviewer, dict):
+            review_text = " · ".join(
+                str(x).strip() for x in
+                (reviewer.get("decision"), reviewer.get("reason"))
+                if x is not None and str(x).strip()
+            )
+            if review_text:
+                a_items.append(_kv("reviewer", review_text))
+        elif reviewer:
+            a_items.append(_kv("reviewer", reviewer))
+        a_items.append(_kv("auto_approved_because",
+                           adetail.get("auto_approved_because")))
+        a_items.append(_kv("checks", adetail.get("checks")))
+        a_items.append(_kv("decided_at", _local_time(latest["decided_at"])))
+        a_items.append(_kv("executed_at", _local_time(latest["executed_at"])))
+        approval_body = _detail_section(
+            "判定与审批", "\n".join(x for x in a_items if x))
+
+    change_items = []
+    files = adetail.get("files")
+    if isinstance(files, (list, tuple)) and files:
+        lis = "".join(f"<li>{html.escape(str(f))}</li>" for f in files)
+        change_items.append(_kv_html("files", f'<ul class="files">{lis}</ul>'))
+    elif files:
+        change_items.append(_kv("files", files))
+    for key in ("diff", "commit", "pr_title", "branch"):
+        change_items.append(_kv(key, adetail.get(key)))
+    url = adetail.get("url")
+    if url:
+        http = _http_url(url)
+        if http:
+            safe = html.escape(http, quote=True)
+            change_items.append(_kv_html(
+                "url", f'<a href="{safe}" rel="noopener">{html.escape(http)}</a>'))
+        else:
+            change_items.append(_kv("url", url))
+    change_section = _detail_section(
+        "改动", "\n".join(x for x in change_items if x))
+
+    summary = adetail.get("summary")
+    summary_text = str(summary or "").strip()
+    summary_section = _detail_section(
+        "摘要",
+        f'<pre class="dump">{html.escape(str(summary or ""))}</pre>'
+        if summary_text else "")
+
+    deliveries = _query(
+        conn,
+        "SELECT body, status, created_at, sent_at FROM deliveries "
+        "WHERE event_id = ? ORDER BY id DESC LIMIT 5",
+        (event_id,),
+    )
+    delivery_rows = []
+    for d in deliveries:
+        body = str(d["body"] or "")
+        if len(body) > 200:
+            body = body[:200] + "…"
+        when = _local_time(d["sent_at"] or d["created_at"])
+        meta = str(d["status"])
+        if when:
+            meta = f"{meta} · {when}"
+        delivery_rows.append(
+            '<div class="delivery">'
+            f'<div class="dmeta">{html.escape(meta)}</div>'
+            f'<div class="dbody">{html.escape(body)}</div>'
+            "</div>"
+        )
+    delivery_section = _detail_section("投递", "\n".join(delivery_rows))
+
+    issue_url = _http_url(payload.get("url"))
+    source_section = ""
+    if issue_url:
+        safe = html.escape(issue_url, quote=True)
+        source_section = _detail_section(
+            "原文",
+            f'<div class="kv"><span class="v">'
+            f'<a href="{safe}" rel="noopener">{html.escape(issue_url)}</a>'
+            f'</span></div>')
+
+    error = str(row["error"] or "").strip()
+    error_section = _detail_section(
+        "错误",
+        f'<pre class="dump">{html.escape(str(row["error"]))}</pre>'
+        if error else "")
+
+    sections = "\n".join(x for x in (
+        basic_section, approval_body, change_section, summary_section,
+        delivery_section, source_section, error_section,
+    ) if x)
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wick · 事件 #{row['id']}</title>
+<style>{_CSS}</style>
+</head>
+<body>
+<main>
+<p class="back"><a href="/">← 看板</a></p>
+{head}
+<div class="stack">
+{sections}
+</div>
+</main>
+</body>
+</html>
+"""
+
+
+def render_event_page(db_path: Path | str, event_id: int) -> str | None:
+    path = Path(db_path)
+    conn = connect_ro(path)
+    try:
+        return _event_detail_html(conn, event_id)
+    finally:
+        if conn is not None:
+            conn.close()
 
 _CSS = """
 :root{
@@ -689,6 +927,24 @@ main{max-width:1240px;margin:0 auto;padding:22px 28px 48px}
 .row{display:grid;grid-template-columns:68px minmax(0,1fr) 96px 112px;gap:12px;
   align-items:baseline;padding:9px 0;border-top:1px solid var(--line)}
 .row:first-child{border-top:0}
+a.row,a.dec,a.fail{color:inherit;text-decoration:none}
+a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
+.back{margin:0 0 14px;font-size:13px}
+.ev-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px}
+.ev-head h1{margin:0;font-size:18px;font-weight:650}
+.stack{display:flex;flex-direction:column;gap:16px}
+.kv{display:grid;grid-template-columns:96px minmax(0,1fr);gap:10px;
+  padding:5px 0;font-size:13px;align-items:baseline}
+.kv .k{color:var(--muted)}
+.kv .v{overflow-wrap:anywhere;min-width:0}
+.dump{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;
+  font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+.files{margin:0;padding-left:18px;font-family:var(--mono);font-size:12px;
+  overflow-wrap:anywhere}
+.delivery{padding:8px 0;border-top:1px solid var(--line);font-size:12.5px}
+.delivery:first-child{border-top:0}
+.delivery .dmeta{color:var(--muted);font-size:11.5px;margin-bottom:2px}
+.delivery .dbody{white-space:pre-wrap;overflow-wrap:anywhere}
 .badge{display:inline-block;padding:1px 7px;border-radius:3px;font-size:11.5px;
   font-weight:600;white-space:nowrap;text-align:center}
 .badge.pr{color:var(--ok);background:#e5f3ea;border:1px solid #c3dfcc}
@@ -879,14 +1135,34 @@ class BoardHandler(BaseHTTPRequestHandler):
     server_version = "wick-board/1"
 
     def do_GET(self) -> None:
-        path = urlsplit(self.path).path
+        parts = urlsplit(self.path)
+        path = parts.path
         if path == "/events":
             self._serve_events()
+            return
+        if path == "/event":
+            params = parse_qs(parts.query)
+            raw_id = (params.get("id") or [""])[0]
+            try:
+                event_id = int(raw_id)
+            except (TypeError, ValueError):
+                self.send_error(404, "not found")
+                return
+            page = render_event_page(
+                getattr(self.server, "db_path", DEFAULT_DB), event_id)
+            if page is None:
+                self.send_error(404, "not found")
+                return
+            self._send_html(page)
             return
         if path not in ("/", ""):
             self.send_error(404, "not found")
             return
-        body = render_page(getattr(self.server, "db_path", DEFAULT_DB)).encode("utf-8")
+        page = render_page(getattr(self.server, "db_path", DEFAULT_DB))
+        self._send_html(page)
+
+    def _send_html(self, page: str) -> None:
+        body = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -1008,8 +1284,10 @@ def _selftest() -> int:
             data = root / "data.db"
             conn = dbmod.connect(data)
 
-            e_pr, _ = dbmod.enqueue(conn, "github_issue", "cmyyy/wick#10",
-                                    {"title": "有 PR 那条"})
+            e_pr, _ = dbmod.enqueue(
+                conn, "github_issue", "cmyyy/wick#10",
+                {"title": "有 PR 那条", "number": 10,
+                 "url": "https://github.com/cmyyy/wick/issues/10"})
             ev = dbmod.claim_next(conn, "board-selftest")
             assert ev is not None and ev["id"] == e_pr
             assert dbmod.record_usage(conn, e_pr, "board-selftest", ev["attempts"],
@@ -1017,7 +1295,12 @@ def _selftest() -> int:
             aid_pr = dbmod.request_approval(
                 conn, e_pr, "提 PR",
                 {"repo": "cmyyy/wick", "number": 10, "title": "有 PR 那条",
-                 "pr_title": "补上只读看板"},
+                 "pr_title": "补上只读看板", "branch": "wick/issue-10",
+                 "files": ["src/board.py", "README.md"], "diff": "+12/-3",
+                 "risk": "auto", "risk_reason": "改动小而可逆",
+                 "reviewer": {"decision": "auto", "reason": "只读了看板代码"},
+                 "checks": "12/12",
+                 "summary": "第一行摘要\n第二行摘要"},
                 worker_id="board-selftest", attempts=ev["attempts"])
             assert aid_pr is not None
             assert dbmod.finish_event(conn, e_pr, "done", "board-selftest", ev["attempts"])
@@ -1025,6 +1308,12 @@ def _selftest() -> int:
             dbmod.mark_executed(conn, aid_pr,
                                 extra={"url": "https://github.com/cmyyy/wick/pull/4242",
                                        "commit": "abc123"})
+            did_sent = dbmod.add_delivery(conn, e_pr, "已提 PR #4242\n第二行投递")
+            assert did_sent is not None
+            conn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
+                         (dbmod.now(), did_sent))
+            dbmod.add_delivery(conn, e_pr, "长" * 250)
+            conn.commit()
 
             e_wait, _ = dbmod.enqueue(conn, "github_issue", "cmyyy/wick#11",
                                       {"title": "等待批准的活"})
@@ -1130,9 +1419,8 @@ def _selftest() -> int:
                 "有 PR 那条", "等待批准的活",
                 "失败的活", "正在跑", "排队的活",
                 ">待批准<", ">已提 PR<", ">失败<", ">进行中<", ">排队<", ">完成<",
-                'href="https://github.com/cmyyy/wick/pull/4242"',
                 'title="https://github.com/cmyyy/wick/pull/4242"',
-                ">PR #4242</a>",
+                ">PR #4242<",
                 "GitHub 轮询:down:SSL", "· 最近一条",
                 '<div class="need attention" id="need">',
                 f"#{aid_wait} · 提 PR · 等待批准的标题",
@@ -1159,6 +1447,52 @@ def _selftest() -> int:
                 .split("</section>", 1)[0]
             assert data_html.count('class="row progress-row"') == 12, \
                 data_html.count('class="row progress-row"')
+            assert progress_block.count('<a class="row progress-row" href="/event?id=') == 12, \
+                progress_block
+            assert f'href="/event?id={e_fail}"' in data_html, "最近失败行应链接详情页"
+            assert f'href="/event?id={e_pr}"' in data_html, "最近决定行应链接详情页"
+            # Standalone approvals have no event_id, so they stay unlinked.
+            assert data_html.count('<a class="dec" href="/event?id=') == 1, \
+                data_html.count('<a class="dec" href="/event?id=')
+
+            detail_html = render_event_page(data, e_pr)
+            assert detail_html is not None
+            for marker in (
+                "← 看板", 'href="/"',
+                "#10 有 PR 那条", ">已提 PR<",
+                'href="https://github.com/cmyyy/wick/pull/4242"',
+                ">PR #4242</a>",
+                "基本", "判定与审批", "改动", "摘要", "投递", "原文",
+                f"#{e_pr}", "github_issue", "cmyyy/wick#10", "attempts",
+                "0.12", "2 次调用", "1234 tokens",
+                f"#{aid_pr}", "提 PR", "approved",
+                "auto · 改动小而可逆",
+                "只读了看板代码",
+                "12/12", "decided_at", "executed_at",
+                "src/board.py", "README.md", "+12/-3", "abc123",
+                "补上只读看板", "wick/issue-10",
+                "第一行摘要", "第二行摘要",
+                'class="dump"',
+                "已提 PR #4242", "sent",
+                "https://github.com/cmyyy/wick/issues/10",
+            ):
+                assert marker in detail_html, (marker, detail_html)
+            assert "长" * 201 not in detail_html, "投递 body 应截到 200 字"
+            assert "长" * 200 in detail_html
+            assert "None" not in detail_html, "缺失数据不该渲染成 None"
+            assert "<script" not in detail_html.lower(), "详情页不需要 JS"
+            assert "<form" not in detail_html.lower() and "<button" not in detail_html.lower()
+
+            fail_detail = render_event_page(data, e_fail)
+            assert fail_detail is not None
+            assert "第一行错误" in fail_detail and "第二行不该出现" in fail_detail
+            assert ">失败<" in fail_detail
+            assert "判定与审批" not in fail_detail, "无审批的事件不该有空审批块"
+            assert "摘要" not in fail_detail and "投递" not in fail_detail
+            assert "None" not in fail_detail
+
+            assert render_event_page(data, 999999) is None
+            assert render_event_page(data, -1) is None
             assert "bulk-24" in data_html and "bulk-17" not in data_html
             assert "GitHub 轮询" not in progress_block, progress_block
             assert "self_alarm" not in progress_block, progress_block
@@ -1239,6 +1573,21 @@ def _selftest() -> int:
                                "最近失败", "告警"):
                     assert marker in body, marker
                 assert "https://github.com/cmyyy/wick/pull/4242" in body
+                assert 'href="/event?id=' in body
+                hc.request("GET", f"/event?id={e_pr}")
+                detail_resp = hc.getresponse()
+                detail_body = detail_resp.read().decode("utf-8")
+                assert detail_resp.status == 200, detail_resp.status
+                assert detail_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("#10 有 PR 那条", "判定与审批", "只读了看板代码",
+                               "12/12", 'href="https://github.com/cmyyy/wick/pull/4242"',
+                               "PR #4242", "第一行摘要", "← 看板"):
+                    assert marker in detail_body, (marker, detail_body)
+                for bad in ("/event?id=999999", "/event?id=abc", "/event", "/event?id="):
+                    hc.request("GET", bad)
+                    bad_resp = hc.getresponse()
+                    bad_resp.read()
+                    assert bad_resp.status == 404, (bad, bad_resp.status)
                 hc.request("GET", "/nope")
                 missing_resp = hc.getresponse()
                 missing_resp.read()
