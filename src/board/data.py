@@ -20,7 +20,7 @@ EVENTS_PAGE_SIZE = 25
 EVENT_DAILY_DAYS = 30
 DECISION_DAYS = 30
 PR_STATES_KEY = "github:pr_states"
-# The worker refreshes PR states every 10 minutes; a stamp older than this is
+# The worker refreshes PR states every minute; a stamp older than this is
 # shown as stale on the board.
 PR_STATES_STALE = timedelta(minutes=15)
 

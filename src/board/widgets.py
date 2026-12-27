@@ -212,6 +212,10 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
     else:
         pr_html = ""
 
+    sub = source_id
+    if "#" in source_id:
+        sub = f"issue #{source_id.rsplit('#', 1)[-1]}"
+
     raw_ts = str(row["updated_at"])
     safe_raw = html.escape(raw_ts, quote=True)
     ts = _parse_ts(raw_ts)
@@ -229,7 +233,7 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
         f'<span><span class="badge {badge_cls}">{html.escape(badge_text)}</span></span>'
         f'<span><div class="title" title="{html.escape(title, quote=True)}">'
         f'{html.escape(title)}</div>'
-        f'<div class="sub">{html.escape(source_id)}</div></span>'
+        f'<div class="sub">{html.escape(sub)}</div></span>'
         f'<span class="pr">{pr_html}</span>'
         '<span class="spacer"></span>'
         f"{time_html}"
@@ -356,11 +360,16 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
     total = sum(counts.values())
     peak = max(counts.values()) if counts else 0
     summary = f"近一年 {total} 个 PR · 最高 1 天 {peak} 个"
+    since_html = ""
+    if counts:
+        earliest = min(counts)
+        since_html = f'<div class="heat-since">数据自 {earliest:%m-%d} 起</div>'
     legend_cells = "".join(
         f'<span class="heat-cell lv{i}"></span>' for i in range(5)
     )
     return (
         '<div class="heat-wrap">'
+        f'{since_html}'
         f'<div class="heat-cal" style="--weeks:{weeks}">'
         f'<div class="heat-months" aria-hidden="true">{"".join(month_labels)}</div>'
         '<div class="heat-body-row">'
@@ -558,6 +567,7 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
         f'<div class="progress"><i style="width:{pct:.1f}%"></i></div>\n'
         f'<div class="s">{calls} 次调用 · {html.escape(tokens)} tokens · '
         f'近 7 天 ¥{week_cost * rate:.2f}</div>\n'
+        '<div class="spark-label">近 7 天</div>\n'
         f'{svg}\n'
         '<div class="s muted more">查看明细</div>\n'
         '</div>'
@@ -597,7 +607,13 @@ def _decision_bar_html(conn: sqlite3.Connection | None) -> str:
     return (
         f'<div class="dec-bar" role="img" aria-label="近 {DECISION_DAYS} 天决定构成">'
         f'{"".join(segments)}</div>'
-        f'<div class="dec-legend">自动 {auto} · 人批 {human} · 驳回 {rejected}</div>'
+        '<div class="dec-legend">'
+        f'<span class="dec-key auto"><i class="dec-swatch auto"></i>自动 {auto}</span>'
+        ' · '
+        f'<span class="dec-key human"><i class="dec-swatch human"></i>人批 {human}</span>'
+        ' · '
+        f'<span class="dec-key reject"><i class="dec-swatch reject"></i>驳回 {rejected}</span>'
+        '</div>'
     )
 
 
@@ -610,34 +626,32 @@ def _decisions_html(conn: sqlite3.Connection | None) -> str:
 
 
 def _failures_html(conn: sqlite3.Connection | None) -> str:
-    """Failed-event count plus the newest failure, with a /events?st=failed link."""
+    """30-day failed-event count plus the newest failure, with a /events link."""
     rows = _query(
         conn,
-        "SELECT COUNT(*) AS c FROM events WHERE status='failed'",
+        "SELECT id, source_id, error, updated_at FROM events "
+        "WHERE status='failed' ORDER BY updated_at DESC, id DESC",
     )
-    total = int(rows[0]["c"]) if rows else 0
+    cutoff = datetime.now(timezone.utc) - timedelta(days=DECISION_DAYS)
+    recent_rows = []
+    for row in rows:
+        ts = _parse_ts(row["updated_at"])
+        if ts is not None and ts >= cutoff:
+            recent_rows.append((row, ts))
+    total = len(recent_rows)
     if total == 0:
         return '<p class="empty">（暂无失败）</p>'
-    latest_rows = _query(
-        conn,
-        "SELECT id, source_id, error, updated_at FROM events "
-        "WHERE status='failed' ORDER BY updated_at DESC, id DESC LIMIT 1",
+    row, ts = recent_rows[0]
+    source = str(row["source_id"] or "").strip()
+    if not source:
+        error = str(row["error"] or "").strip()
+        source = error.splitlines()[0] if error else "（无错误信息）"
+    source = _clip(source, 24)
+    when = ts.astimezone().strftime("%m-%d")
+    recent = (
+        f'<div class="fail-recent" title="{html.escape(source, quote=True)}">'
+        f'最近：{html.escape(when)} {html.escape(source)}</div>'
     )
-    recent = ""
-    if latest_rows:
-        row = latest_rows[0]
-        source = str(row["source_id"] or "").strip()
-        if not source:
-            error = str(row["error"] or "").strip()
-            source = error.splitlines()[0] if error else "（无错误信息）"
-        source = _clip(source, 24)
-        raw_ts = str(row["updated_at"])
-        ts = _parse_ts(raw_ts)
-        when = ts.astimezone().strftime("%m-%d") if ts is not None else raw_ts
-        recent = (
-            f'<div class="fail-recent" title="{html.escape(source, quote=True)}">'
-            f'最近：{html.escape(when)} {html.escape(source)}</div>'
-        )
     return (
         '<div class="fail-stat">'
         f'<div class="v">{total}</div>'
@@ -684,11 +698,18 @@ def _alarm_html(conn: sqlite3.Connection | None) -> str:
     ts = _parse_ts(raw_ts)
     when = _short_local(ts) if ts is not None else raw_ts
     recovered = _alarm_recovered(conn, row)
-    cls = "alarm recovered" if recovered else "alarm open"
-    state = '<span class="alarm-state">已恢复</span>' if recovered else ""
+    if recovered:
+        day = ts.astimezone().strftime("%m-%d") if ts is not None else raw_ts
+        return (
+            '<div class="alarm recovered">'
+            f'<div class="alarm-line">无未恢复告警 · 上次告警：{html.escape(title)}'
+            '<span class="alarm-state">（已恢复）</span> · '
+            f'{html.escape(day)}</div>'
+            '</div>'
+        )
     return (
-        f'<div class="{cls}">'
-        f'<div class="alarm-title">{html.escape(title)}{state}</div>'
+        '<div class="alarm open">'
+        f'<div class="alarm-title">{html.escape(title)}</div>'
         f'<div class="t">{html.escape(when)} · 最近一条</div>'
         "</div>"
     )

@@ -229,16 +229,17 @@ def _selftest() -> int:
                 "实时更新 · 更新于",
                 '<span class="brand">wick</span>',
                 "最近活动 · 最近 5 条", "今日花费", "最近决定 · 近 30 天",
-                "最近失败", "告警",
+                "最近失败 · 近 30 天", "告警",
                 'new EventSource("/events")',
                 "worker alive", "心跳", "poll ok ·", "秒前",
-                "cmyyy/wick#10", "cmyyy/wick#11",
+                "issue #10", "issue #11",
                 "补上只读看板", "等待批准的 PR 标题",
                 "失败的活", "正在跑", "排队的活",
                 ">待批准<", ">已提 PR<", ">失败<", ">进行中<", ">排队<",
                 'title="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242<",
-                "GitHub 轮询:down:SSL", "· 最近一条",
+                "GitHub 轮询:down:SSL", "无未恢复告警",
+                "上次告警：GitHub 轮询:down:SSL", "（已恢复）",
                 'class="alarm recovered"', "已恢复",
                 "待你合 PR", "还没有 PR 状态",
                 'class="alarm-banner"',
@@ -250,15 +251,18 @@ def _selftest() -> int:
                 "2 次调用 · 1.2k tokens · 近 7 天 ¥4.46",
                 'style="width:2.4%"',
                 '<svg class="spark"',
+                'class="spark-label">近 7 天</div>',
                 '<linearGradient id="sg"',
                 'fill="url(#sg)"',
                 "L260,40 L0,40 Z",
-                # Decisions: 30-day stacked bar + counts, no text list.
+                # Decisions: 30-day stacked bar + counts with swatches, no text list.
                 'class="dec-bar"', 'class="dec-seg auto"',
                 'class="dec-seg human"', 'class="dec-seg reject"',
-                "自动 1 · 人批 1 · 驳回 1",
-                # Failures: count + newest failure + link, no error list.
-                'class="fail-stat"', '<div class="v">4</div>',
+                'class="dec-swatch auto"', 'class="dec-swatch human"',
+                'class="dec-swatch reject"',
+                "自动 1", "人批 1", "驳回 1",
+                # Failures: 30-day count + newest failure + link, no error list.
+                'class="fail-stat"', '<div class="v">1</div>',
                 "最近：", "失败的活",
                 'href="/events?st=failed"',
                 # #232: 两卡整卡入口 + 「查看全部」.
@@ -314,10 +318,19 @@ def _selftest() -> int:
                     and 'class="dec-seg reject" style="width:33.3%"' in decisions_block
                     ), decisions_block
             assert 'href="/approvals"' in decisions_block
-            # 最近失败: count + newest line + link, no error list.
+            assert ('class="dec-key auto"' in decisions_block
+                    and 'class="dec-key human"' in decisions_block
+                    and 'class="dec-key reject"' in decisions_block), decisions_block
+            assert ".dec-swatch.auto{background:var(--muted)}" in _CSS
+            assert ".dec-swatch.human{background:var(--ok)}" in _CSS
+            assert ".dec-swatch.reject{background:var(--bad)}" in _CSS
+            assert ".row{display:grid;grid-template-columns:64px minmax(0,1fr) 72px" in _CSS
+            assert ".row .pr{width:72px;text-align:right}" in _CSS
+            # 最近失败: 30-day count + newest line + link, no error list.
             failures_block = data_html.split('<section class="panel" id="failures">', 1)[1] \
                 .split("</section>", 1)[0]
-            assert '<div class="v">4</div>' in failures_block, failures_block
+            assert "<h2>最近失败 · 近 30 天</h2>" in failures_block, failures_block
+            assert '<div class="v">1</div>' in failures_block, failures_block
             assert "第一行错误" not in failures_block, failures_block
             assert "失败" in failures_block and "最近：" in failures_block
             assert 'href="/events?st=failed"' in failures_block, failures_block
@@ -362,6 +375,9 @@ def _selftest() -> int:
             assert "等待批准的活" not in progress_block, progress_block
             assert "失败的活" in progress_block, progress_block
             assert "正在跑" in progress_block, progress_block
+            assert "issue #10" in progress_block and "issue #11" in progress_block, \
+                progress_block
+            assert "cmyyy/wick#" not in progress_block, progress_block
 
             # #258: heatmap is a last-12-month GitHub calendar (53 week columns).
             heat_today = date(2026, 12, 27)
@@ -381,6 +397,7 @@ def _selftest() -> int:
             assert heat_grid.count('class="heat-cell lv0 future"') == 0, heat_grid
             assert "少" in heat_block and "多" in heat_block
             assert "近一年 " in heat_block and "最高 1 天" in heat_block
+            assert "数据自 " in heat_block and " 起" in heat_block, heat_block
             assert "上一月" not in heat_block and "下一月" not in heat_block
             assert 'href="/?m=' not in heat_block, heat_block
             assert 'class="heat-month"' in heat_block, heat_block
@@ -465,6 +482,7 @@ def _selftest() -> int:
             assert 'id="tip"' in heat_page, heat_page
             assert "2025-12-22" in heat_html and "2026-12-27" in heat_html
             assert "近一年 9 个 PR · 最高 1 天 5 个" in heat_html, heat_html
+            assert "数据自 12-23 起" in heat_html, heat_html
             assert heat_html.count('class="heat-cell ') == 371 + 5, heat_html
             assert future_html.count('class="heat-cell lv0 future"') == 1, future_html
 
@@ -500,6 +518,12 @@ def _selftest() -> int:
                 aro.close()
             assert 'class="alarm open"' in open_alarm, open_alarm
             assert "已恢复" not in open_alarm, open_alarm
+            assert "无未恢复告警" not in open_alarm, open_alarm
+            open_page = render_page(alarm_db)
+            open_aside = open_page.split("<aside>", 1)[1]
+            assert open_aside.index('id="alarm"') < open_aside.index('id="decisions"'), \
+                "未恢复告警应排在右栏第一"
+            assert ".alarm.open{background:rgba(229,83,75,.10)" in _CSS
 
             detail_html = render_event_page(data, e_pr)
             assert detail_html is not None
@@ -648,7 +672,9 @@ def _selftest() -> int:
                            "近 30 天决定占比", 'class="dec-bar"',
                            'class="dec-seg auto"', 'class="dec-seg human"',
                            'class="dec-seg reject"',
-                           "自动 1 · 人批 1 · 驳回 1",
+                           'class="dec-swatch auto"', 'class="dec-swatch human"',
+                           'class="dec-swatch reject"',
+                           "自动 1", "人批 1", "驳回 1",
                            f"#{aid_wait} · 提 PR · 等待批准的标题",
                            f"python src/cli.py approve {aid_wait}",
                            "已批", "已拒", "自动",
@@ -877,7 +903,10 @@ def _selftest() -> int:
             recovered_html = render_page(data)
             assert 'class="alarm-banner"' not in recovered_html, recovered_html
             assert "GitHub 轮询:recovered:ok" in recovered_html, recovered_html
-            assert "· 最近一条" in recovered_html, recovered_html
+            assert "无未恢复告警 · 上次告警：GitHub 轮询:recovered:ok" in recovered_html, \
+                recovered_html
+            assert "（已恢复）" in recovered_html, recovered_html
+            assert "· 最近一条" not in recovered_html, recovered_html
             conn = dbmod.connect(data)
             conn.execute("DELETE FROM events WHERE id=?", (e_rec,))
             conn.commit()
