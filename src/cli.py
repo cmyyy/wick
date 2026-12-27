@@ -380,23 +380,31 @@ def _spend_line(conn) -> str:
             f"{_fmt_tokens(today['tokens'])} tokens（近 7 天 {_fmt_spend(week)}）")
 
 
-def _decisions_line(conn) -> str:
-    """`status`'s human-decision count over the last 30 days (#182).
+def _human_decision_count(conn, since_iso: str) -> int:
+    """Human decisions decided at/after `since_iso` (#182, #222).
 
     Only rows a person decided count: `mark_auto_approved` records
     `auto_approved_because` in detail, and those grants were never a decision.
+    """
+    row = conn.execute(
+        "SELECT COUNT(*) c FROM approvals "
+        "WHERE status IN ('approved','rejected') AND decided_at IS NOT NULL "
+        "AND decided_at >= ? "
+        "AND COALESCE(detail, '') NOT LIKE '%auto_approved_because%'",
+        (since_iso,),
+    ).fetchone()
+    return int(row["c"] or 0)
+
+
+def _decisions_line(conn) -> str:
+    """`status`'s human-decision count over the last 30 days (#182).
+
     The window is fixed at 30 days, so "is human intervention dropping?" is
     readable day to day.
     """
     cutoff = ((datetime.now(timezone.utc) - timedelta(days=30))
               .isoformat(timespec="seconds"))
-    n = conn.execute(
-        "SELECT COUNT(*) c FROM approvals "
-        "WHERE status IN ('approved','rejected') AND decided_at IS NOT NULL "
-        "AND decided_at >= ? "
-        "AND COALESCE(detail, '') NOT LIKE '%auto_approved_because%'",
-        (cutoff,),
-    ).fetchone()["c"]
+    n = _human_decision_count(conn, cutoff)
     return f"{'decisions':<12} 近 30 天人工决定 {n} 次"
 
 

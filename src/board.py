@@ -30,7 +30,7 @@ import re
 import sqlite3
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -46,6 +46,7 @@ BIND_HOST = "127.0.0.1"
 SSE_POLL_SECONDS = 1
 SSE_HEARTBEAT_SECONDS = 15
 PROGRESS_LIMIT = 12
+AUTO_APPROVE_SINCE = "2026-12-16"
 PR_STATES_KEY = "github:pr_states"
 # The worker refreshes PR states every 10 minutes; a stamp older than this is
 # shown as stale on the board.
@@ -606,6 +607,41 @@ def _merge_html(conn: sqlite3.Connection | None) -> str:
 
 # ----------------------------------------------------------------- sidebar
 
+def _acceptance_html(conn: sqlite3.Connection | None,
+                     today: date | None = None) -> str:
+    """「验收目标」: 30-day human-decision budget (#222)."""
+    if today is None:
+        today = datetime.now().astimezone().date()
+    start = datetime.strptime(AUTO_APPROVE_SINCE, "%Y-%m-%d").date()
+    days = max(0, (today - start).days)
+    rolling = _human_decisions(conn)
+    since_decisions = 0
+    if conn is not None:
+        try:
+            import cli
+            start_local = datetime(start.year, start.month, start.day).astimezone()
+            since_iso = start_local.astimezone(timezone.utc).isoformat(timespec="seconds")
+            since_decisions = cli._human_decision_count(conn, since_iso)
+        except Exception:  # noqa: BLE001
+            since_decisions = 0
+    met = since_decisions <= 10 and days >= 30
+    if met:
+        status = '<div class="accept-status ok">已达标</div>'
+    elif days < 30:
+        status = f'<div class="accept-status">达标还差 {30 - days} 天</div>'
+    else:
+        status = '<div class="accept-status">未达标</div>'
+    return (
+        '<div class="accept">'
+        '<div class="accept-goal">30 天人工决定 ≤ 10 次</div>'
+        f'<div class="note">滚动 30 天：{rolling} 次</div>'
+        f'<div class="note">自 {html.escape(AUTO_APPROVE_SINCE)}（自动审批上线）起：'
+        f'{since_decisions} 次 · 第 {days} / 30 天</div>'
+        f'{status}'
+        '</div>'
+    )
+
+
 def _spend_html(conn: sqlite3.Connection | None) -> str:
     if conn is None:
         return '<p class="empty">（数据库不存在或无法只读打开）</p>'
@@ -1097,6 +1133,9 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .days .b.top{background:var(--accent)}
 .days .l{font-size:10px;color:var(--muted)}
 .note{font-size:12px;color:var(--muted);margin:10px 0 0}
+.accept .accept-goal{font-size:13px;font-weight:650;padding:6px 0 2px}
+.accept .accept-status{font-size:12px;color:var(--warn);margin-top:8px}
+.accept .accept-status.ok{color:var(--ok)}
 .dec{display:grid;grid-template-columns:44px 1fr auto;gap:8px;font-size:12.5px;
   padding:7px 0;border-top:1px solid var(--line);align-items:baseline}
 .dec:first-child{border-top:0}
@@ -1205,6 +1244,7 @@ def render_page(db_path: Path | str) -> str:
         need = _need_html(conn)
         progress = _progress_html(conn)
         merge = _merge_html(conn)
+        acceptance = _acceptance_html(conn)
         spend = _spend_html(conn)
         decisions = _decisions_html(conn)
         failures = _failures_html(conn)
@@ -1242,6 +1282,12 @@ def render_page(db_path: Path | str) -> str:
 </div>
 </section>
 <aside style="display:flex;flex-direction:column;gap:16px">
+<section class="panel" id="acceptance">
+<h2>验收目标</h2>
+<div class="body">
+{acceptance}
+</div>
+</section>
 <section class="panel" id="merge">
 <h2>待你合 PR</h2>
 <div class="body">
@@ -1402,7 +1448,7 @@ def _selftest() -> int:
             assert not missing.exists(), "看板不该创建数据库文件"
             for marker in ("进度 · 最近 12 件", "今日花费", "最近决定", "最近失败",
                            "告警", "无需批准", "python src/cli.py approve",
-                           "待你合 PR", "还没有 PR 状态"):
+                           "待你合 PR", "还没有 PR 状态", "验收目标"):
                 assert marker in missing_html, (marker, missing_html)
 
             # Empty DB (schema present, no rows) renders without writing.
@@ -1414,9 +1460,57 @@ def _selftest() -> int:
             for marker in ("进度 · 最近 12 件", "无需批准", "没有等待中的审批",
                            "已批 0 · 已拒 0", "近 30 天人工决定 0 次",
                            "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
-                           "待你合 PR"):
+                           "待你合 PR", "验收目标", "30 天人工决定 ≤ 10 次",
+                           "滚动 30 天：0 次",
+                           "自 2026-12-16（自动审批上线）起：0 次"):
                 assert marker in empty_html, (marker, empty_html)
             assert "最近告警" not in empty_html
+
+            # #222: acceptance card with a fixed "now" pins D and the wording.
+            empty_ro = connect_ro(empty)
+            assert empty_ro is not None
+            try:
+                fixed_acc = _acceptance_html(empty_ro, today=date(2026, 12, 26))
+            finally:
+                empty_ro.close()
+            for marker in ("30 天人工决定 ≤ 10 次", "滚动 30 天：0 次",
+                           "自 2026-12-16（自动审批上线）起：0 次 · 第 10 / 30 天",
+                           "达标还差 20 天"):
+                assert marker in fixed_acc, (marker, fixed_acc)
+            assert "已达标" not in fixed_acc
+            met_acc = _acceptance_html(None, today=date(2027, 1, 15))
+            assert "第 30 / 30 天" in met_acc and "已达标" in met_acc, met_acc
+            assert "达标还差" not in met_acc
+
+            # M counts human decisions since 12-16 (local midnight), excluding
+            # auto-approved grants and older rows; rolling N matches M here.
+            acc_db = root / "acceptance.db"
+            aconn = dbmod.connect(acc_db)
+            for stamp, status, detail in (
+                ("2026-12-20T04:00:00+00:00", "approved", "{}"),
+                ("2026-12-25T04:00:00+00:00", "rejected", "{}"),
+                ("2026-12-24T04:00:00+00:00", "approved",
+                 json.dumps({"auto_approved_because": "改动小而可逆"})),
+                ("2025-01-01T00:00:00+00:00", "approved", "{}"),
+            ):
+                aconn.execute(
+                    "INSERT INTO approvals (event_id, action, detail, status, "
+                    "created_at, decided_at) VALUES (NULL, '提 PR', ?, ?, ?, ?)",
+                    (detail, status, stamp, stamp),
+                )
+            aconn.commit()
+            aconn.close()
+            aro = connect_ro(acc_db)
+            assert aro is not None
+            try:
+                acc_fixed = _acceptance_html(aro, today=date(2026, 12, 26))
+                acc_day30 = _acceptance_html(aro, today=date(2027, 1, 15))
+            finally:
+                aro.close()
+            assert ("自 2026-12-16（自动审批上线）起：2 次 · 第 10 / 30 天"
+                    in acc_fixed), acc_fixed
+            assert "滚动 30 天：2 次" in acc_fixed, acc_fixed
+            assert "已达标" in acc_day30 and "未达标" not in acc_day30, acc_day30
 
             # The read-only connection itself refuses writes.
             ro = connect_ro(empty)
@@ -1572,6 +1666,9 @@ def _selftest() -> int:
                 "实时更新 · 渲染",
                 '<span class="brand">wick</span>',
                 "进度 · 最近 12 件", "今日花费", "最近决定", "最近失败", "告警",
+                "验收目标", "30 天人工决定 ≤ 10 次",
+                "滚动 30 天：2 次",
+                "自 2026-12-16（自动审批上线）起：2 次",
                 "渲染",
                 'new EventSource("/events")',
                 "worker alive", "心跳", "poll ok ·", "今日 $0.12 / $5.00",
@@ -1973,8 +2070,8 @@ def _selftest() -> int:
         else:
             os.environ["WICK_DAILY_BUDGET"] = original_daily
 
-    print("board.py selftest OK: 两栏布局 / 待批准条绿黄两态 / 侧栏花费+7 天柱图、"
-          "最近决定、最近失败、告警 / 进度 12 条与 self_alarm 过滤 / "
+    print("board.py selftest OK: 两栏布局 / 待批准条绿黄两态 / 侧栏验收目标、"
+          "花费+7 天柱图、最近决定、最近失败、告警 / 进度 12 条与 self_alarm 过滤 / "
           "只绑 127.0.0.1 / 只读不写库 / SSE 改库推送 data: reload")
     return 0
 
