@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import re
 import sqlite3
@@ -382,38 +383,76 @@ def _human_decisions(conn: sqlite3.Connection | None) -> int:
         return 0
 
 
-def _need_html(conn: sqlite3.Connection | None) -> str:
+def _latest_release_html(conn: sqlite3.Connection | None) -> str:
+    """「最近放行」: newest approved approval (auto or human) for the KPI tile."""
+    rows = _query(
+        conn,
+        "SELECT detail, decided_at FROM approvals "
+        "WHERE status='approved' AND decided_at IS NOT NULL "
+        "ORDER BY decided_at DESC, id DESC LIMIT 1",
+    )
+    if not rows:
+        return ""
+    detail = _detail(rows[0]["detail"])
+    label = "自动" if detail.get("auto_approved_because") else "已批"
+    number = detail.get("number")
+    if number is not None:
+        what = f"#{number}"
+    else:
+        title = str(detail.get("title") or detail.get("pr_title") or "").strip()
+        what = _clip(title, 18) or "（无标题）"
+    ts = _parse_ts(rows[0]["decided_at"])
+    if ts is not None:
+        local = ts.astimezone()
+        today_local = datetime.now().astimezone().date()
+        when = (local.strftime("%H:%M") if local.date() == today_local
+                else local.strftime("%m-%d"))
+        tail = f" · {when}"
+    else:
+        tail = f" · {html.escape(str(rows[0]['decided_at'] or ''))}"
+    return (f'<div class="s muted">最近放行：{label} '
+            f'{html.escape(what)}{tail}</div>')
+
+
+def _approve_tile_html(conn: sqlite3.Connection | None) -> str:
     waiting = _query(
         conn,
         "SELECT id, action, detail FROM approvals WHERE status='waiting' ORDER BY id",
     )
     approved, rejected = _approval_counts(conn)
-    stats = f"没有等待中的审批 · 已批 {approved} · 已拒 {rejected}"
+    count = len(waiting)
+    cls = "v waiting" if waiting else "v"
+    out = [
+        '<div class="tile t-approve" id="approve">',
+        '<div class="k">等待你批准</div>',
+        f'<div class="{cls}">{count}</div>',
+    ]
     if not waiting:
-        return ('<div class="need" id="need">'
-                '<span class="tag">无需批准</span>'
-                f'<span>{html.escape(stats)}</span></div>')
-
-    lines = []
-    for row in waiting:
-        detail = _detail(row["detail"])
-        title = detail.get("title") or detail.get("pr_title") or "（无标题）"
-        aid = row["id"]
-        lines.append(
-            '<div class="need-line">'
-            f'#{html.escape(str(aid))} · {html.escape(str(row["action"]))} · '
-            f'{html.escape(str(title))}　'
-            f'<code>python src/cli.py approve {html.escape(str(aid))}</code>'
-            "</div>"
-        )
-    hint = ('<div class="need-hint">批准：'
+        out.append('<div class="s">没有等待中的审批</div>')
+        out.append(f'<div class="s muted">已批 {approved} · 已拒 {rejected}</div>')
+        release = _latest_release_html(conn)
+        if release:
+            out.append(release)
+    else:
+        out.append(f'<div class="s muted">已批 {approved} · 已拒 {rejected}</div>')
+        for row in waiting:
+            detail = _detail(row["detail"])
+            title = detail.get("title") or detail.get("pr_title") or "（无标题）"
+            aid = row["id"]
+            out.append(
+                '<div class="need-line">'
+                f'#{html.escape(str(aid))} · {html.escape(str(row["action"]))} · '
+                f'{html.escape(str(title))}　'
+                f'<code>python src/cli.py approve {html.escape(str(aid))}</code>'
+                '</div>'
+            )
+        out.append(
+            '<div class="need-hint">批准：'
             '<code>python src/cli.py approve &lt;id&gt;</code>　拒绝：'
-            '<code>python src/cli.py reject &lt;id&gt;</code></div>')
-    return ('<div class="need attention" id="need">'
-            '<span class="tag">需要批准</span>'
-            '<div class="need-body">'
-            + "\n".join(lines) + "\n" + hint +
-            "</div></div>")
+            '<code>python src/cli.py reject &lt;id&gt;</code></div>'
+        )
+    out.append('</div>')
+    return "\n".join(out)
 
 
 # ----------------------------------------------------------------- progress
@@ -519,13 +558,15 @@ def _progress_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
-def _merge_html(conn: sqlite3.Connection | None) -> str:
-    """「待你合 PR」: PRs still open according to meta `github:pr_states`.
-
-    State comes from the poll meta; title/issue number/url come from the
-    matching local approval so each line can anchor to the PR URL.
-    """
+def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
+    """「待你合 PR」KPI tile: PRs still open per meta `github:pr_states`."""
     pr_states, fetched_at = _pr_state_data(conn)
+    if fetched_at is None and not pr_states:
+        return ('<div class="tile t-merge" id="merge">'
+                '<div class="k">待你合 PR</div>'
+                '<div class="v">0</div>'
+                '<p class="empty">还没有 PR 状态（等下次 poll）</p></div>')
+
     age_html = ""
     age_text = ""
     stale = False
@@ -536,29 +577,26 @@ def _merge_html(conn: sqlite3.Connection | None) -> str:
         age_text = _relative_time(fetched_at) + (" · 可能已旧" if stale else "")
         cls = "pr-age stale" if stale else "pr-age"
         safe_fetched = html.escape(fetched_at.isoformat(), quote=True)
-        age_html = (f'<div class="{cls}" data-fetched="{safe_fetched}">'
+        age_html = (f'<div class="s muted {cls}" data-fetched="{safe_fetched}">'
                     f'PR 状态更新于 <span class="pr-age-text">'
                     f'{html.escape(age_text)}</span></div>')
-
-    if fetched_at is None and not pr_states:
-        return '<p class="empty">还没有 PR 状态（等下次 poll）</p>'
 
     open_nums = sorted(
         (int(n) for n, s in pr_states.items() if s == "open" and n.isdigit()),
         reverse=True,
     )
-    if not open_nums:
-        if fetched_at is not None:
-            cls = "empty empty-line stale" if stale else "empty empty-line"
-            return (f'<p class="{cls}" data-fetched="{safe_fetched}">'
-                    f'没有 —— PR 都合了（更新于 <span class="pr-age-text">'
-                    f'{html.escape(age_text)}</span>）</p>')
-        return '<p class="empty empty-line">没有 —— PR 都合了</p>'
+    merged_nums = sorted(
+        (int(n) for n, s in pr_states.items() if s == "merged" and n.isdigit()),
+        reverse=True,
+    )
 
     known: dict[int, dict] = {}
+    merged_at: dict[int, datetime] = {}
     rows = _query(
         conn,
-        "SELECT a.detail AS adetail, e.payload AS epayload, e.source_id AS source_id "
+        "SELECT a.detail AS adetail, a.decided_at AS decided_at, "
+        "a.executed_at AS executed_at, e.payload AS epayload, "
+        "e.source_id AS source_id "
         "FROM approvals a LEFT JOIN events e ON e.id = a.event_id "
         "ORDER BY a.id DESC",
     )
@@ -579,6 +617,9 @@ def _merge_html(conn: sqlite3.Connection | None) -> str:
         if not match:
             continue
         number = int(match.group(1))
+        ts = _parse_ts(row["decided_at"] or row["executed_at"])
+        if ts is not None and number not in merged_at:
+            merged_at[number] = ts
         if number in known:
             continue
         issue_number = detail.get("number")
@@ -609,14 +650,47 @@ def _merge_html(conn: sqlite3.Connection | None) -> str:
                 f'target="_blank" rel="noopener">{inner}</a>')
         else:
             lines.append(f'<div class="merge-row">{inner}</div>')
-    return age_html + "\n".join(lines)
+
+    latest_merged = ""
+    if merged_nums:
+        timed = [(merged_at[n], n) for n in merged_nums if n in merged_at]
+        if timed:
+            ts, number = max(timed)
+            local = ts.astimezone()
+            today_local = datetime.now().astimezone().date()
+            when = (local.strftime("%H:%M") if local.date() == today_local
+                    else local.strftime("%m-%d"))
+            latest_merged = (f'<div class="s muted">最近合并：PR #{number} · '
+                             f'{when}</div>')
+        else:
+            latest_merged = (f'<div class="s muted">最近合并：PR #{merged_nums[0]}'
+                             '</div>')
+
+    if open_nums:
+        return (
+            '<div class="tile t-merge" id="merge">\n'
+            '<div class="k">待你合 PR</div>\n'
+            f'<div class="v">{len(open_nums)}</div>\n'
+            f'{age_html}\n'
+            + "\n".join(lines) + "\n" + latest_merged +
+            '\n</div>'
+        )
+    return (
+        '<div class="tile t-merge" id="merge">\n'
+        '<div class="k">待你合 PR</div>\n'
+        '<div class="v">0</div>\n'
+        '<div class="s">PR 都合了</div>\n'
+        f'{age_html}\n'
+        f'{latest_merged}\n'
+        '</div>'
+    )
 
 
 # ----------------------------------------------------------------- sidebar
 
-def _acceptance_html(conn: sqlite3.Connection | None,
-                     today: date | None = None) -> str:
-    """「验收目标」: 30-day human-decision budget (#222)."""
+def _acceptance_tile_html(conn: sqlite3.Connection | None,
+                          today: date | None = None) -> str:
+    """「验收目标」KPI tile: 30-day human-decision budget (#222, #230)."""
     if today is None:
         today = datetime.now().astimezone().date()
     start = datetime.strptime(AUTO_APPROVE_SINCE, "%Y-%m-%d").date()
@@ -631,30 +705,57 @@ def _acceptance_html(conn: sqlite3.Connection | None,
             since_decisions = cli._human_decision_count(conn, since_iso)
         except Exception:  # noqa: BLE001
             since_decisions = 0
-    met = since_decisions <= 10 and days >= 30
-    if met:
-        status = '<div class="accept-status ok">已达标</div>'
-    elif days < 30:
-        status = (f'<div class="accept-status">距 30 天窗口满还有 '
-                  f'{30 - days} 天</div>')
-    else:
-        status = '<div class="accept-status">未达标</div>'
     pre_launch = max(0, rolling - since_decisions)
+    met = since_decisions <= 10 and days >= 30
+    radius = 22
+    circumference = 2 * math.pi * radius
+    frac = max(0.0, min(1.0, days / 30.0))
+    offset = circumference * (1.0 - frac)
+    ring_label = f"{min(days, 30)}/30"
+    if days < 30:
+        span = f"第 {days} / 30 天 · 距窗口满还有 {30 - days} 天"
+    else:
+        span = f"第 {min(days, 30)} / 30 天"
+    if pre_launch == rolling:
+        debt = f"滚动 30 天 {rolling} 次为上线前旧账"
+    else:
+        debt = f"滚动 30 天 {rolling} 次（上线前旧账 {pre_launch} 次）"
+    if met:
+        status = '<div class="s ok">已达标</div>'
+    elif days >= 30:
+        status = '<div class="s muted">未达标</div>'
+    else:
+        status = ""
     return (
-        '<div class="accept">'
-        '<div class="accept-goal">30 天人工决定 ≤ 10 次</div>'
-        f'<div class="note">滚动 30 天：{rolling} 次'
-        f'（其中自动审批上线前 {pre_launch} 次）</div>'
-        f'<div class="note">自动审批上线 {days} / 30 天 · '
-        f'该窗口内 {since_decisions} 次</div>'
-        f'{status}'
+        '<div class="tile t-target" id="acceptance">\n'
+        '<div class="tiles-head">\n'
+        '<div>\n'
+        '<div class="k">验收目标</div>\n'
+        f'<div class="v">{since_decisions} '
+        '<span class="u">次人工决定</span></div>\n'
+        '</div>\n'
+        '<svg class="ring" width="56" height="56" viewBox="0 0 56 56">'
+        f'<circle cx="28" cy="28" r="{radius}" fill="none" '
+        'stroke="#1d2836" stroke-width="5"/>'
+        f'<circle cx="28" cy="28" r="{radius}" fill="none" '
+        'stroke="#e3b341" stroke-width="5" stroke-linecap="round" '
+        f'stroke-dasharray="{circumference:.1f}" '
+        f'stroke-dashoffset="{offset:.1f}" transform="rotate(-90 28 28)"/>'
+        f'<text x="28" y="32" text-anchor="middle">{ring_label}</text>'
+        '</svg>\n'
+        '</div>\n'
+        '<div class="s">30 天目标 ≤ 10 次</div>\n'
+        f'<div class="s muted">{html.escape(span)} · {html.escape(debt)}</div>\n'
+        f'{status}\n'
         '</div>'
     )
 
 
-def _spend_html(conn: sqlite3.Connection | None) -> str:
+def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
     if conn is None:
-        return '<p class="empty">（数据库不存在或无法只读打开）</p>'
+        return ('<div class="tile t-spend" id="spend">'
+                '<div class="k">今日花费</div>'
+                '<p class="empty">（数据库不存在或无法只读打开）</p></div>')
     import cli
     import db
     import worker
@@ -700,28 +801,39 @@ def _spend_html(conn: sqlite3.Connection | None) -> str:
         if day in day_set:
             by_day[day] += float(row["cost_usd"] or 0)
     peak = max(by_day.values()) if by_day else 0.0
-    cols = []
-    for day in days:
-        value = by_day[day]
-        height = 2
-        if peak > 0 and value > 0:
-            height = max(2, int(round(36 * value / peak)))
-        cls = "b top" if day == today_local else "b"
-        label = ('<div class="l today">今天</div>' if day == today_local
-                 else f'<div class="l">{day.day}</div>')
-        cols.append(
-            f'<div class="d"><div class="{cls}" style="height:{height}px"></div>'
-            f'{label}</div>'
-        )
+    points = []
+    count = len(days)
+    for i, day in enumerate(days):
+        x = 0.0 if count <= 1 else i * 260.0 / (count - 1)
+        if peak > 0:
+            y = 36.0 - 32.0 * (by_day[day] / peak)
+        else:
+            y = 36.0
+        points.append((x, y))
+    line_d = "M" + " L".join(f"{x:.1f},{y:.1f}" for x, y in points)
+    area_d = line_d + " L260,40 L0,40 Z"
+    last_y = points[-1][1]
+    svg = (
+        '<svg class="spark" viewBox="0 0 260 40" preserveAspectRatio="none">'
+        '<defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0" stop-color="#58a6ff" stop-opacity=".38"/>'
+        '<stop offset="1" stop-color="#58a6ff" stop-opacity="0"/>'
+        '</linearGradient></defs>'
+        f'<path d="{area_d}" fill="url(#sg)"/>'
+        f'<path d="{line_d}" fill="none" stroke="#58a6ff" stroke-width="1.6"/>'
+        f'<circle cx="260" cy="{last_y:.1f}" r="3" fill="#58a6ff"/>'
+        '</svg>'
+    )
     return (
-        '<div class="spend">'
-        f'<span class="num">${spent:.2f}</span>'
-        f'<span class="cap">/ {html.escape(cap_text)} 上限</span>'
-        "</div>"
-        f'<div class="bar"><i style="width:{pct:.1f}%"></i></div>'
-        f'<div class="note">{calls} 次调用 · {html.escape(tokens)} tokens · '
-        f'近 7 天 ${week_cost:.2f}</div>'
-        f'<div class="days">{"".join(cols)}</div>'
+        '<div class="tile t-spend" id="spend">\n'
+        '<div class="k">今日花费</div>\n'
+        f'<div class="v">${spent:.2f} '
+        f'<span class="u">/ {html.escape(cap_text)} 上限</span></div>\n'
+        f'<div class="progress"><i style="width:{pct:.1f}%"></i></div>\n'
+        f'<div class="s">{calls} 次调用 · {html.escape(tokens)} tokens · '
+        f'近 7 天 ${week_cost:.2f}</div>\n'
+        f'{svg}\n'
+        '</div>'
     )
 
 
@@ -1110,50 +1222,170 @@ def render_event_page(db_path: Path | str, event_id: int) -> str | None:
 
 _CSS = """
 :root{
-  --bg:#f3f3f0; --panel:#fff; --ink:#15171a; --muted:#6a6f76; --line:#e2e3e5;
-  --accent:#1c5f8a; --ok:#1a7a53; --warn:#8a5a00; --bad:#a32a2a;
+  --bg:#090d12; --panel:#101722; --panel2:#0d131c; --line:#1d2836; --line2:#253344;
+  --ink:#e6edf3; --muted:#95a6b9; --dim:#73859a;
+  --cyan:#4fd1c5; --blue:#58a6ff; --green:#3fb950; --amber:#e3b341; --red:#f85149;
+  --accent:#4fd1c5; --ok:#3fb950; --warn:#e3b341; --bad:#f85149;
   --mono:"Cascadia Mono",Consolas,monospace;
 }
 *{box-sizing:border-box}
+html{color-scheme:dark}
 html,body{margin:0}
-body{background:var(--bg);color:var(--ink);
-  font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;
-  font-variant-numeric:tabular-nums;}
-a{color:var(--accent);text-decoration:none}
+body{
+  background:
+    radial-gradient(1000px 560px at 6% -12%, rgba(79,209,197,.13), transparent 62%),
+    radial-gradient(900px 520px at 98% -6%, rgba(88,166,255,.12), transparent 58%),
+    radial-gradient(700px 480px at 60% 110%, rgba(124,92,255,.08), transparent 60%),
+    var(--bg);
+  color:var(--ink); font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;
+  font-variant-numeric:tabular-nums; min-height:100vh;
+}
+body::before{
+  content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+  background-image:radial-gradient(rgba(255,255,255,.055) 1px, transparent 1px);
+  background-size:26px 26px;
+  -webkit-mask-image:linear-gradient(180deg, rgba(0,0,0,.9), transparent 72%);
+  mask-image:linear-gradient(180deg, rgba(0,0,0,.9), transparent 72%);
+}
+a{color:var(--cyan);text-decoration:none}
 a:hover{text-decoration:underline}
-header{display:flex;align-items:center;gap:16px;padding:12px 28px;
-  background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
-.brand{font-weight:700;letter-spacing:.14em;font-size:13px;text-transform:uppercase}
-.pill{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted)}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--ok)}
-.dot.bad{background:var(--bad)}
-.sep{color:#c4c6c9}
-header .right{margin-left:auto;font-size:12.5px;color:var(--muted)}
-main{max-width:1240px;margin:0 auto;padding:22px 28px 48px}
-.grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:24px;align-items:start}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:6px}
-.panel.key{background:#fffaf0;border-color:#e6d8b8}
-.panel h2{margin:0;padding:12px 16px 10px;font-size:12px;letter-spacing:.1em;
-  text-transform:uppercase;color:var(--muted);font-weight:600;
-  border-bottom:1px solid var(--line)}
-.panel .body{padding:6px 16px 14px}
-.now{display:flex;align-items:center;gap:12px;padding:11px 16px;margin-bottom:20px;
-  border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:13.5px}
-.now.muted{color:var(--muted)}
-.need{display:flex;align-items:center;gap:12px;padding:11px 16px;margin-bottom:20px;
-  border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:13.5px}
-.need .tag{font-weight:600;color:var(--ok);white-space:nowrap}
-.need.attention{border-color:#e3c27a;background:#fdf8ec;align-items:flex-start}
-.need.attention .tag{color:var(--warn)}
-.need-body{display:flex;flex-direction:column;gap:4px;min-width:0}
-.need-line{font-size:13px;overflow-wrap:anywhere}
-.need-hint{font-size:12.5px;color:var(--muted)}
-.need code,footer code,.foot code{font-family:var(--mono);font-size:12px}
-.row{display:grid;grid-template-columns:68px minmax(0,1fr) 96px 112px;gap:12px;
-  align-items:baseline;padding:9px 0;border-top:1px solid var(--line)}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#22303f;border-radius:6px;border:2px solid var(--bg)}
+::-webkit-scrollbar-thumb:hover{background:#2d3f52}
+
+header{position:relative;z-index:1;display:flex;align-items:center;gap:18px;
+  background:rgba(16,23,34,.82);backdrop-filter:blur(8px);
+  padding:14px 28px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{font-weight:700;letter-spacing:.22em;font-size:14px;color:#fff}
+.pill{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:#a9b8c9}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--green);
+  box-shadow:0 0 10px rgba(63,185,80,.9);animation:pulse 2.4s ease-out infinite}
+.dot.bad{background:var(--red);box-shadow:0 0 10px rgba(248,81,73,.85);
+  animation:none}
+@keyframes pulse{
+  0%{box-shadow:0 0 0 0 rgba(63,185,80,.55),0 0 10px rgba(63,185,80,.9)}
+  70%{box-shadow:0 0 0 9px rgba(63,185,80,0),0 0 10px rgba(63,185,80,.9)}
+  100%{box-shadow:0 0 0 0 rgba(63,185,80,0),0 0 10px rgba(63,185,80,.9)}
+}
+header .right{margin-left:auto;font-size:12.5px;color:var(--dim)}
+.sep{color:var(--line2)}
+
+main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24px 40px}
+
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:18px}
+.tile{position:relative;background:linear-gradient(180deg,#121b27,#0e151f);
+  border:1px solid var(--line);border-radius:12px;padding:14px 16px 13px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.04), 0 0 0 rgba(0,0,0,0);
+  transition:box-shadow .25s ease, border-color .25s ease}
+.tile:hover{border-color:rgba(79,209,197,.35);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.05), 0 0 26px rgba(79,209,197,.14)}
+.tile .k{font-size:12px;letter-spacing:.1em;font-weight:600;color:var(--muted)}
+.tile .v{font-size:31px;font-weight:700;line-height:1.15;letter-spacing:-.01em;
+  margin-top:3px;font-family:var(--mono)}
+.tile .u{font-size:13px;font-weight:500;color:var(--muted);letter-spacing:0;
+  font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+.tile .s{font-size:12.5px;color:#c4d0dd;margin-top:3px}
+.tile .s.muted{color:var(--dim)}
+.tile .s.ok{color:var(--green)}
+.tile .progress{height:7px;border-radius:4px;background:#1a2431;
+  margin:9px 0 7px;overflow:hidden}
+.tile .progress>i{display:block;height:100%;border-radius:4px;
+  background:linear-gradient(90deg,#2f6f9f,#58a6ff);
+  box-shadow:0 0 12px rgba(88,166,255,.55)}
+.t-target{box-shadow:inset 0 2px 0 rgba(227,179,65,.7), 0 0 24px rgba(227,179,65,.05)}
+.t-target .v{color:var(--amber)}
+.t-spend .v{color:var(--blue)}
+.t-approve{box-shadow:inset 0 2px 0 rgba(63,185,80,.7), 0 0 24px rgba(63,185,80,.05)}
+.t-approve .v{color:var(--green)}
+.t-approve .v.waiting{color:var(--amber)}
+.t-merge{box-shadow:inset 0 2px 0 rgba(79,209,197,.7), 0 0 24px rgba(79,209,197,.05)}
+.t-merge .v{color:var(--cyan)}
+.tiles-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.ring{flex:none;margin-top:2px}
+.ring text{font-family:var(--mono);font-size:12px;fill:#e3b341}
+.spark{display:block;width:100%;height:40px;margin-top:8px}
+
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;
+  align-items:start}
+.panel{background:rgba(16,23,34,.86);border:1px solid var(--line);
+  border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.25)}
+.panel h2{margin:0;padding:12px 16px 10px;font-size:12px;letter-spacing:.12em;
+  font-weight:600;color:var(--muted);border-bottom:1px solid var(--line)}
+.panel .body{padding:4px 16px 10px}
+aside{display:flex;flex-direction:column;gap:16px}
+
+.row{display:grid;grid-template-columns:68px minmax(0,1fr) 72px 86px;gap:12px;
+  align-items:baseline;padding:9px 0;border-top:1px solid var(--line);
+  color:inherit;text-decoration:none}
 .row:first-child{border-top:0}
+.row:hover{background:rgba(255,255,255,.03)}
+.badge{display:inline-block;padding:1px 7px;border-radius:3px;font-size:12px;
+  font-weight:600;white-space:nowrap;text-align:center}
+.badge.pr{color:var(--amber);background:rgba(227,179,65,.12);
+  border:1px solid rgba(227,179,65,.35)}
+.badge.wait{color:var(--amber);background:rgba(227,179,65,.14);
+  border:1px solid rgba(227,179,65,.42)}
+.badge.merged{color:#8fa3b8;background:rgba(143,163,184,.12);
+  border:1px solid rgba(143,163,184,.25)}
+.badge.closed{color:var(--muted);background:rgba(149,166,185,.10);
+  border:1px solid rgba(149,166,185,.22)}
+.badge.done{color:#a9b8c9;background:rgba(149,166,185,.12);
+  border:1px solid rgba(149,166,185,.22)}
+.badge.fail{color:var(--red);background:rgba(248,81,73,.12);
+  border:1px solid rgba(248,81,73,.35)}
+.badge.run{color:var(--blue);background:rgba(88,166,255,.12);
+  border:1px solid rgba(88,166,255,.35)}
+.title{font-size:13.5px;color:#dce6f0;display:-webkit-box;-webkit-box-orient:vertical;
+  -webkit-line-clamp:2;overflow:hidden;white-space:normal;line-height:1.35}
+.sub{font-size:12px;color:var(--dim);font-family:var(--mono);margin-top:1px}
+.pr{font-size:12.5px;font-weight:600;color:var(--cyan);white-space:nowrap}
+.when{font-size:12px;color:var(--dim);text-align:right;white-space:nowrap}
+
+.dec{display:grid;grid-template-columns:44px 1fr auto;gap:8px;font-size:12.5px;
+  padding:7px 0;border-top:1px solid var(--line);align-items:baseline}
+.dec:first-child{border-top:0}
+.dec .verdict{font-weight:600;color:var(--muted)}
+.dec .verdict.y{color:var(--green)}
+.dec .verdict.n{color:var(--red)}
+.dec .verdict.a{color:var(--muted)}
+.dec .what{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:#c2d0de}
+.dec .t{color:var(--dim);font-size:12px;white-space:nowrap}
+.fail{font-size:12.5px;padding:7px 0;border-top:1px solid var(--line);
+  color:inherit;text-decoration:none}
+.fail:first-child{border-top:0}
+.fail .why{color:var(--red);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.fail .who{color:var(--dim);font-size:12px}
+.alarm{font-size:12.5px;padding:4px 0}
+.alarm .t{color:var(--dim);font-size:12px}
 a.row,a.dec,a.fail{color:inherit;text-decoration:none}
-a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
+a.row:hover,a.dec:hover,a.fail:hover{text-decoration:none}
+.dec:hover,.fail:hover{background:rgba(255,255,255,.03)}
+.pr-age{font-size:12px;color:var(--dim);padding:2px 0 6px}
+.pr-age.stale{color:var(--amber)}
+.merge-row{display:flex;flex-wrap:wrap;gap:4px;align-items:baseline;
+  padding:7px 0;border-top:1px solid var(--line);font-size:12.5px;
+  color:inherit;text-decoration:none;overflow-wrap:anywhere}
+.merge-row .what{color:var(--muted)}
+.merge-row .wait{white-space:nowrap;font-weight:600;color:var(--amber)}
+.empty{color:var(--muted);font-size:12.5px}
+.empty-line{font-size:12px;line-height:1.4;margin:0;padding:0}
+.empty-line.stale{color:var(--amber)}
+.alarm-banner{padding:11px 16px;margin-bottom:20px;
+  border:1px solid rgba(248,81,73,.45);border-radius:10px;
+  background:rgba(248,81,73,.10);color:#ff9b94;font-size:13.5px;font-weight:600}
+.foot{margin-top:18px;font-size:12px;color:var(--dim)}
+
+.now{display:flex;align-items:center;gap:12px;padding:11px 16px;
+  margin-bottom:16px;border:1px solid var(--line);border-radius:10px;
+  background:rgba(16,23,34,.86);font-size:13.5px}
+.need-line{font-size:12px;overflow-wrap:anywhere;margin-top:4px}
+.need-hint{font-size:12px;color:var(--dim);margin-top:4px}
+.need-line code,.need-hint code,.foot code{font-family:var(--mono);
+  font-size:12px;color:var(--cyan)}
+
 .back{margin:0 0 14px;font-size:13px}
 .ev-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px}
 .ev-head h1{margin:0;font-size:18px;font-weight:650}
@@ -1170,65 +1402,15 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .delivery:first-child{border-top:0}
 .delivery .dmeta{color:var(--muted);font-size:12px;margin-bottom:2px}
 .delivery .dbody{white-space:pre-wrap;overflow-wrap:anywhere}
-.badge{display:inline-block;padding:1px 7px;border-radius:3px;font-size:12px;
-  font-weight:600;white-space:nowrap;text-align:center}
-.badge.pr{color:var(--warn);background:#fbf0d9;border:1px solid #e8d3a2}
-.badge.merged{color:#4d5359;background:#eff0f1;border:1px solid #dcdfe2}
-.badge.closed{color:var(--muted);background:#eff0f1;border:1px solid #dcdfe2}
-.badge.done{color:#4d5359;background:#eff0f1;border:1px solid #dcdfe2}
-.badge.fail{color:var(--bad);background:#f7e8e8;border:1px solid #e6c4c4}
-.badge.wait{color:var(--warn);background:#fbf0d9;border:1px solid #e8d3a2}
-.badge.run{color:var(--accent);background:#e8f0f5;border:1px solid #c5d8e4}
-.title{font-size:13.5px;display:-webkit-box;-webkit-box-orient:vertical;
-  -webkit-line-clamp:2;overflow:hidden;white-space:normal;line-height:1.35}
-.sub{font-size:12px;color:var(--muted);font-family:var(--mono)}
-.pr{font-size:12.5px;font-weight:600}
-.when{font-size:12px;color:var(--muted);text-align:right;white-space:nowrap}
-.when b{font-weight:500;color:#3c4045}
-.spend{display:flex;align-items:baseline;gap:8px}
-.spend .num{font-size:22px;font-weight:650}
-.spend .cap{color:var(--muted);font-size:12.5px}
-.bar{height:6px;border-radius:3px;background:#e9eaec;margin:9px 0 6px;overflow:hidden}
-.bar>i{display:block;height:100%;background:var(--accent)}
-.days{display:flex;align-items:flex-end;gap:6px;height:52px;margin-top:12px}
-.days .d{flex:1;display:flex;flex-direction:column;justify-content:flex-end;
-  align-items:center;gap:3px}
-.days .b{width:100%;background:#c9d3da;border-radius:2px}
-.days .b.top{background:var(--accent)}
-.days .l{font-size:11px;color:var(--muted)}
-.note{font-size:12px;color:var(--muted);margin:10px 0 0}
-.accept .accept-goal{font-size:13px;font-weight:650;padding:6px 0 2px}
-.accept .accept-status{font-size:12px;color:var(--warn);margin-top:8px}
-.accept .accept-status.ok{color:var(--ok)}
-.dec{display:grid;grid-template-columns:44px 1fr auto;gap:8px;font-size:12.5px;
-  padding:7px 0;border-top:1px solid var(--line);align-items:baseline}
-.dec:first-child{border-top:0}
-.dec .verdict{font-weight:600}
-.dec .verdict.y{color:var(--ok)}
-.dec .verdict.n{color:var(--bad)}
-.dec .verdict.a{color:var(--muted)}
-.dec .what{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#33383d}
-.dec .t{color:var(--muted);font-size:12px;white-space:nowrap}
-.fail{font-size:12.5px;padding:7px 0;border-top:1px solid var(--line)}
-.fail:first-child{border-top:0}
-.fail .why{color:var(--bad);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fail .who{color:var(--muted);font-size:12px}
-.alarm{font-size:12.5px;padding:4px 0}
-.alarm .t{color:var(--muted);font-size:12px}
-.pr-age{font-size:12px;color:var(--muted);padding:2px 0 6px}
-.pr-age.stale{color:var(--warn)}
-.merge-row{display:flex;gap:4px;align-items:baseline;padding:7px 0;
-  border-top:1px solid var(--line);font-size:12.5px;color:inherit;
-  text-decoration:none;overflow-wrap:anywhere}
-.merge-row .what{color:var(--muted)}
-.merge-row .wait{white-space:nowrap;font-weight:600;color:var(--warn)}
-.empty{color:var(--muted);font-size:12.5px}
-.empty-line{font-size:12px;line-height:1.4;margin:0;padding:0}
-.empty-line.stale{color:var(--warn)}
-.alarm-banner{padding:11px 16px;margin-bottom:20px;border:1px solid #e3c27a;
-  border-radius:6px;background:#fbf0d9;color:var(--warn);font-size:13.5px;
-  font-weight:600}
-.foot{margin-top:20px;font-size:12px;color:var(--muted)}
+
+@keyframes update-flash{
+  0%{background-color:rgba(79,209,197,.08)}
+  100%{background-color:transparent}
+}
+#main.flash{animation:update-flash .18s ease-out}
+@media (prefers-reduced-motion: reduce){
+  *{animation:none !important;transition:none !important}
+}
 """
 
 _SCRIPT = """<script>
@@ -1297,6 +1479,13 @@ _SCRIPT = """<script>
         var cur = document.getElementById(id);
         if (fresh && cur) cur.innerHTML = fresh.innerHTML;
       });
+      var mainEl = document.getElementById("main");
+      if (mainEl) {
+        mainEl.classList.remove("flash");
+        void mainEl.offsetWidth;
+        mainEl.classList.add("flash");
+        setTimeout(function () { mainEl.classList.remove("flash"); }, 200);
+      }
       tick();
     }).catch(function () {});
   };
@@ -1312,11 +1501,11 @@ def render_page(db_path: Path | str) -> str:
         poll = _poll_pill_html(conn)
         now = _now_html(conn)
         alarm_banner = _alarm_banner_html(conn)
-        need = _need_html(conn)
+        acceptance = _acceptance_tile_html(conn)
+        spend = _spend_tile_html(conn)
+        approve = _approve_tile_html(conn)
+        merge = _merge_tile_html(conn)
         progress = _progress_html(conn)
-        merge = _merge_html(conn)
-        acceptance = _acceptance_html(conn)
-        spend = _spend_html(conn)
         decisions = _decisions_html(conn)
         failures = _failures_html(conn)
         alarm = _alarm_html(conn)
@@ -1343,7 +1532,12 @@ def render_page(db_path: Path | str) -> str:
 <main id="main">
 {alarm_banner}
 {now}
-{need}
+<section class="tiles">
+{acceptance}
+{spend}
+{approve}
+{merge}
+</section>
 <div class="grid">
 <section class="panel" id="progress">
 <h2>进度 · 最近 {PROGRESS_LIMIT} 件</h2>
@@ -1351,25 +1545,7 @@ def render_page(db_path: Path | str) -> str:
 {progress}
 </div>
 </section>
-<aside style="display:flex;flex-direction:column;gap:16px">
-<section class="panel key" id="acceptance">
-<h2>验收目标</h2>
-<div class="body">
-{acceptance}
-</div>
-</section>
-<section class="panel key" id="merge">
-<h2>待你合 PR</h2>
-<div class="body">
-{merge}
-</div>
-</section>
-<section class="panel" id="spend">
-<h2>今日花费</h2>
-<div class="body">
-{spend}
-</div>
-</section>
+<aside>
 <section class="panel" id="decisions">
 <h2>最近决定</h2>
 <div class="body">
@@ -1517,9 +1693,10 @@ def _selftest() -> int:
             missing_html = render_page(missing)
             assert not missing.exists(), "看板不该创建数据库文件"
             for marker in ("进度 · 最近 12 件", "今日花费", "最近决定", "最近失败",
-                           "告警", "无需批准", "python src/cli.py approve",
+                           "告警", "python src/cli.py approve",
                            "待你合 PR", "还没有 PR 状态", "验收目标"):
                 assert marker in missing_html, (marker, missing_html)
+            assert "无需批准" not in missing_html
 
             # Empty DB (schema present, no rows) renders without writing.
             empty = root / "empty.db"
@@ -1527,33 +1704,34 @@ def _selftest() -> int:
             empty_before = digest(empty)
             empty_html = render_page(empty)
             assert digest(empty) == empty_before, "空库渲染改动了数据库文件"
-            for marker in ("进度 · 最近 12 件", "无需批准", "没有等待中的审批",
+            for marker in ("进度 · 最近 12 件", "没有等待中的审批",
                            "已批 0 · 已拒 0",
                            "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
-                           "待你合 PR", "验收目标", "30 天人工决定 ≤ 10 次",
-                           "滚动 30 天：0 次（其中自动审批上线前 0 次）",
-                           "该窗口内 0 次"):
+                           "待你合 PR", "验收目标", "30 天目标 ≤ 10 次",
+                           "滚动 30 天 0 次为上线前旧账",
+                           "次人工决定", "没有等待中的审批"):
                 assert marker in empty_html, (marker, empty_html)
+            assert "无需批准" not in empty_html
             assert 'class="now' not in empty_html, "空闲时不渲染 now 行"
             assert 'class="alarm-banner"' not in empty_html, "无告警时不该有 banner"
             assert "最近告警" not in empty_html
             assert "近 30 天人工决定" not in empty_html
 
-            # #222: acceptance card with a fixed "now" pins D and the wording.
+            # #222/#230: acceptance KPI tile with a fixed "now" pins D and wording.
             empty_ro = connect_ro(empty)
             assert empty_ro is not None
             try:
-                fixed_acc = _acceptance_html(empty_ro, today=date(2026, 12, 26))
+                fixed_acc = _acceptance_tile_html(empty_ro, today=date(2026, 12, 26))
             finally:
                 empty_ro.close()
-            for marker in ("30 天人工决定 ≤ 10 次",
-                           "滚动 30 天：0 次（其中自动审批上线前 0 次）",
-                           "自动审批上线 10 / 30 天 · 该窗口内 0 次",
-                           "距 30 天窗口满还有 20 天"):
+            for marker in ("30 天目标 ≤ 10 次",
+                           "滚动 30 天 0 次为上线前旧账",
+                           "第 10 / 30 天 · 距窗口满还有 20 天",
+                           "10/30", "次人工决定", "stroke-dasharray="):
                 assert marker in fixed_acc, (marker, fixed_acc)
             assert "已达标" not in fixed_acc
-            met_acc = _acceptance_html(None, today=date(2027, 1, 15))
-            assert ("自动审批上线 30 / 30 天 · 该窗口内 0 次" in met_acc
+            met_acc = _acceptance_tile_html(None, today=date(2027, 1, 15))
+            assert ("第 30 / 30 天" in met_acc and "30/30" in met_acc
                     and "已达标" in met_acc), met_acc
             assert "距 30 天窗口满还有" not in met_acc
 
@@ -1578,13 +1756,15 @@ def _selftest() -> int:
             aro = connect_ro(acc_db)
             assert aro is not None
             try:
-                acc_fixed = _acceptance_html(aro, today=date(2026, 12, 26))
-                acc_day30 = _acceptance_html(aro, today=date(2027, 1, 15))
+                acc_fixed = _acceptance_tile_html(aro, today=date(2026, 12, 26))
+                acc_day30 = _acceptance_tile_html(aro, today=date(2027, 1, 15))
             finally:
                 aro.close()
-            assert ("自动审批上线 10 / 30 天 · 该窗口内 2 次"
+            assert ('<div class="v">2 <span class="u">次人工决定</span></div>'
                     in acc_fixed), acc_fixed
-            assert ("滚动 30 天：2 次（其中自动审批上线前 0 次）"
+            assert ("滚动 30 天 2 次（上线前旧账 0 次）"
+                    in acc_fixed), acc_fixed
+            assert ("第 10 / 30 天 · 距窗口满还有 20 天"
                     in acc_fixed), acc_fixed
             assert "已达标" in acc_day30 and "未达标" not in acc_day30, acc_day30
 
@@ -1743,9 +1923,9 @@ def _selftest() -> int:
                 "实时更新 · 更新于",
                 '<span class="brand">wick</span>',
                 "进度 · 最近 12 件", "今日花费", "最近决定", "最近失败", "告警",
-                "验收目标", "30 天人工决定 ≤ 10 次",
-                "滚动 30 天：2 次（其中自动审批上线前 0 次）",
-                "该窗口内 2 次",
+                "验收目标", "30 天目标 ≤ 10 次",
+                "滚动 30 天 2 次（上线前旧账 0 次）",
+                "第 11 / 30 天 · 距窗口满还有 19 天",
                 'new EventSource("/events")',
                 "worker alive", "心跳", "poll ok ·", "秒前",
                 "cmyyy/wick#10", "cmyyy/wick#11",
@@ -1758,17 +1938,24 @@ def _selftest() -> int:
                 "待你合 PR", "还没有 PR 状态",
                 'class="alarm-banner"',
                 "告警：GitHub 轮询:down:SSL · ",
-                '<div class="need attention" id="need">',
+                '<div class="tile t-approve" id="approve">',
+                '<div class="v waiting">1</div>',
                 f"#{aid_wait} · 提 PR · 等待批准的标题",
                 f"python src/cli.py approve {aid_wait}",
                 "python src/cli.py approve &lt;id&gt;",
-                # Spend panel: bar, calls/tokens/week, 7-day chart with today lit.
-                '<span class="num">$0.12</span>',
+                # Spend tile: bar, calls/tokens/week, 7-day SVG area chart.
+                '<div class="v">$0.12 <span class="u">/ $5.00 上限</span></div>',
                 "/ $5.00 上限",
                 "2 次调用 · 1.2k tokens · 近 7 天 $0.62",
                 'style="width:2.4%"',
-                'class="b top"',
-                'class="l today">今天<',
+                '<svg class="spark"',
+                '<linearGradient id="sg"',
+                'fill="url(#sg)"',
+                "L260,40 L0,40 Z",
+                # Acceptance ring SVG.
+                '<svg class="ring"',
+                'stroke-dasharray="',
+                ">11/30</text>",
                 # Decisions: approved + rejected + old rows up to the limit.
                 'class="verdict y">已批<',
                 'class="verdict n">已拒<',
@@ -1781,29 +1968,38 @@ def _selftest() -> int:
             ):
                 assert marker in data_html, (marker, data_html)
 
+            assert data_html.count('<div class="tile t-target"') == 1
+            assert data_html.count('<div class="tile t-spend"') == 1
+            assert data_html.count('<div class="tile t-approve"') == 1
+            assert data_html.count('<div class="tile t-merge"') == 1
+            assert data_html.count('<svg') >= 2, "环形图与面积图都该在"
+            assert "--bg:#090d12" in _CSS
+            assert "max-width:1360px" in _CSS
+            assert "@keyframes pulse" in _CSS
+            assert "@keyframes update-flash" in _CSS
+            assert "prefers-reduced-motion: reduce" in _CSS
+            assert "radial-gradient" in _CSS and "linear-gradient" in _CSS
+            assert "26px 26px" in _CSS, "点阵网格"
+            assert 'classList.add("flash")' in data_html, "SSE 换完 DOM 应闪一下"
             assert "今日 $0.12 / $5.00" not in data_html
             assert "近 30 天人工决定" not in data_html
             # 最近失败: one clipped line at ~60 chars, ellipsis, no second line.
             assert ("第一行错误" + "长" * 54 + "…") in data_html, data_html
             assert "长" * 60 not in data_html, "失败行应截到 60 字"
-            assert "white-space:nowrap;overflow:hidden;text-overflow:ellipsis" in _CSS
-            # #228: 标题最多 2 行、全页没有 12px 以下小字（柱图 11px）、
-            # 两个重要块浅底、进度行时间只留相对时间。
+            assert "white-space:nowrap" in _CSS and "text-overflow:ellipsis" in _CSS
             assert "-webkit-line-clamp:2" in _CSS
             assert "font-size:11.5px" not in _CSS and "font-size:10px" not in _CSS
-            assert ".panel.key{background:#fffaf0;border-color:#e6d8b8}" in _CSS
-            assert data_html.count('class="panel key"') == 2, \
-                data_html.count('class="panel key"')
+            assert 'class="panel key"' not in data_html, "旧侧栏浅底卡片已挪进 KPI"
             assert not re.search(r"<time[^>]*>\s*<b>", data_html), \
                 "进度行不该再拼绝对时间"
             assert not re.search(r"<b>\d{2}-\d{2} \d{2}:\d{2}</b>", data_html)
             assert re.search(r'<time class="when"[^>]*data-rel[^>]*>[^<]+</time>',
                              data_html), "进度行时间应只显示相对时间"
-            # 徽章: .pr（橙）与 .merged（灰）不再共用同一套颜色。
-            assert (".badge.pr{color:var(--warn);background:#fbf0d9;"
-                    "border:1px solid #e8d3a2}") in _CSS
-            assert (".badge.merged{color:#4d5359;background:#eff0f1;"
-                    "border:1px solid #dcdfe2}") in _CSS
+            # 徽章按深色底重新配色：.pr（琥珀）与 .merged（灰蓝）不共用一套。
+            assert ".badge.pr{color:var(--amber)" in _CSS
+            assert "background:rgba(227,179,65,.12)" in _CSS
+            assert ".badge.merged{color:#8fa3b8" in _CSS
+            assert "background:rgba(143,163,184,.12)" in _CSS
             assert re.search(r'data-beat="[^"]+">[^<]*秒<', data_html), data_html
             assert re.search(r'data-ok-age="[^"]+">[^<]*秒前<', data_html), data_html
             for js_unit in ('" 秒"', '" 分钟"', '" 小时"', '" 秒前"',
@@ -1900,12 +2096,12 @@ def _selftest() -> int:
             conn.close()
             merged_html = render_page(data)
             assert ">已合并<" in merged_html and ">PR 开着<" not in merged_html, merged_html
-            assert "没有 —— PR 都合了" in merged_html, merged_html
-            assert "没有 —— PR 都合了（更新于 " in merged_html, merged_html
-            assert "PR 状态更新于" not in merged_html, "空态应压成一行"
-            assert 'class="empty empty-line"' in merged_html, merged_html
-            assert 'id="merge"' in merged_html and "PR #4242" not in merged_html.split(
-                'id="merge"', 1)[1].split("</section>", 1)[0]
+            assert "PR 都合了" in merged_html, merged_html
+            assert "PR 状态更新于" in merged_html, merged_html
+            assert "最近合并：PR #4242 · " in merged_html, merged_html
+            merge_block = merged_html.split('id="merge"', 1)[1].split(
+                "</section>", 1)[0]
+            assert 'class="merge-row"' not in merge_block, merge_block
 
             conn = dbmod.connect(data)
             dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
@@ -1952,7 +2148,7 @@ def _selftest() -> int:
             assert data_html.count('class="fail"') == 3, data_html.count('class="fail"')
             assert data_html.count('class="dec"') == 5, data_html.count('class="dec"')
             assert "旧决定-1" not in data_html
-            assert data_html.count('class="d"') == 7, data_html.count('class="d"')
+            assert data_html.count('class="spark"') == 1, data_html.count('class="spark"')
             assert "近 30 天人工决定" not in data_html
             # A newer recovered alarm clears the top banner; sidebar keeps
             # showing the latest alarm.
@@ -1984,7 +2180,8 @@ def _selftest() -> int:
             assert low.count("<script") == 1 and "</script>" in low, "页面应只有一个内联 SSE script"
             assert "<form" not in low and "<button" not in low, \
                 "看板不该有审批按钮"
-            assert "gradient" not in low, "不该用渐变"
+            assert "radial-gradient" in low and "linear-gradient" in low, \
+                "深色主题应有光斑/渐变"
 
             # In-place SSE update: no full page reload, stable swap roots.
             assert 'id="hdr"' in data_html and 'id="main"' in data_html, data_html
@@ -2185,18 +2382,22 @@ def _selftest() -> int:
                 sse_server.server_close()
                 sse_thread.join(timeout=10)
 
-            # Settling the last waiting approval turns the banner green.
+            # Settling the last waiting approval turns the KPI tile green again.
             conn = dbmod.connect(data)
             dbmod.decide_approval(conn, aid_wait, True)
             conn.close()
             settled_html = render_page(data)
-            assert '<div class="need" id="need">' in settled_html, settled_html
-            assert 'class="need attention"' not in settled_html
-            assert '<span class="tag">无需批准</span>' in settled_html
+            approve_block = settled_html.split('id="approve"', 1)[1].split(
+                "</div>\n</section>", 1)[0]
+            assert '<div class="tile t-approve" id="approve">' in settled_html, settled_html
+            assert 'class="v waiting"' not in settled_html
+            assert '<div class="v">0</div>' in approve_block, approve_block
+            assert "没有等待中的审批" in approve_block, approve_block
+            assert "最近放行：" in approve_block, approve_block
             # Auto-approved grants count as 已批 in the raw tally but not as a
-            # human decision, which now lives only in the 验收目标 card.
+            # human decision, which lives in the 验收目标 KPI tile.
             assert "已批 7 · 已拒 1" in settled_html, settled_html
-            assert "30 天人工决定" in settled_html, settled_html
+            assert "30 天目标 ≤ 10 次" in settled_html, settled_html
 
             # Heartbeat staleness also renders (STALE) with a bad dot.
             conn = dbmod.connect(data)
@@ -2216,9 +2417,10 @@ def _selftest() -> int:
         else:
             os.environ["WICK_DAILY_BUDGET"] = original_daily
 
-    print("board.py selftest OK: 两栏布局 / 待批准条绿黄两态 / 侧栏验收目标、"
-          "花费+7 天柱图、最近决定、最近失败、告警 / 进度 12 条与 self_alarm 过滤 / "
-          "只绑 127.0.0.1 / 只读不写库 / SSE 改库推送 data: reload")
+    print("board.py selftest OK: 深色 KPI 四宫格（验收目标+环形图、花费+面积图、"
+          "待批准、待合 PR）/ 进度 12 条与 self_alarm 过滤 / 侧栏最近决定、失败、告警 / "
+          "只绑 127.0.0.1 / 只读不写库 / SSE 改库推送 data: reload + 更新闪烁 / "
+          "prefers-reduced-motion")
     return 0
 
 
