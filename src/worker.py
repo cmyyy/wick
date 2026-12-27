@@ -107,13 +107,14 @@ DEAD_ALARM_GAP = 3600
 # the outage covered.
 POLL_OK_KEY = "poll:last_ok"
 
-# #52: which phase the one running event is in. The heartbeat only proves the
-# process is alive; the phase proves it is moving. One meta key, overwritten at
-# every transition -- no events column, because a phase describes only the event
-# that is running right now: a column would write N rows to record one fact and
-# leave N stale values behind. Same table and shape as HEARTBEAT_KEY.
+# #52/#270: which phase the running attempts are in. The heartbeat only proves
+# the process is alive; the phase list proves it is moving. One meta key holding
+# {"attempts": [{event_id, phase, since}, ...]}, upserted per event_id -- no
+# events column, because a phase describes only the attempts running right now
+# and a column would leave N stale values behind. Same table as HEARTBEAT_KEY.
 PHASE_KEY = "worker:phase"
 PHASES = ("claim", "prompt", "checks", "approval", "done")
+TERMINAL_PHASES = ("done", "failed")
 # One global number cannot serve a whole run: 60s flags every prompt (minutes
 # long) and 750s never flags a hung check subprocess. prompt's threshold is half
 # of agent.FIX_TIMEOUT (750s) -- one real fix run took 1500s, so half is where
@@ -321,37 +322,8 @@ def read_heartbeat(conn) -> dict | None:
     return {"worker_id": worker_id, "mode": mode, "at": at}
 
 
-def set_phase(conn, event_id: int, phase: str) -> None:
-    """Record which phase the running event is in (#52).
-
-    One key, overwritten in place: this is a readout of the present, not a log.
-    `since` uses db.now() (UTC, seconds) like every other stored time, so the
-    reader only has to subtract. Rejecting an unknown phase here keeps typos out
-    of the meta row instead of letting them render as an unreadable value.
-    """
-    if phase not in PHASES:
-        raise ValueError(f"未知阶段：{phase}")
-    db.set_meta(conn, PHASE_KEY, json.dumps(
-        {"event_id": int(event_id), "phase": phase, "since": db.now()},
-        ensure_ascii=False))
-
-
-def read_phase(conn) -> dict | None:
-    """Current phase as {'event_id','phase','since'}, or None.
-
-    None covers "never written" and "value not readable" alike -- same contract
-    as read_heartbeat(): `status` must degrade to no line rather than crash on a
-    row from another build. Anything malformed (not JSON, not an object, a
-    non-int event_id, an unknown phase, a bad timestamp) is unreadable.
-    `since` is tz-aware (naive input is read as UTC) so cli.py can subtract.
-    """
-    raw = db.get_meta(conn, PHASE_KEY)
-    if not raw:
-        return None
-    try:
-        value = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
+def _parse_phase_entry(value) -> dict | None:
+    """One stored attempt entry -> {'event_id','phase','since'}, or None."""
     if not isinstance(value, dict):
         return None
     event_id, phase, stamp = value.get("event_id"), value.get("phase"), value.get("since")
@@ -370,6 +342,90 @@ def read_phase(conn) -> dict | None:
     return {"event_id": event_id, "phase": phase, "since": since}
 
 
+def read_phases(conn) -> list[dict]:
+    """Every current attempt phase, oldest stored order.
+
+    New format is {"attempts": [entry, ...]}; the pre-#270 single-dict value is
+    accepted as a list of one so an old meta row still renders. Anything
+    malformed (not JSON, unknown phase, bad timestamp) is skipped, same degrade
+    contract as read_heartbeat(). `since` is tz-aware (naive input is UTC).
+    """
+    raw = db.get_meta(conn, PHASE_KEY)
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(value, dict):
+        return []
+    if isinstance(value.get("attempts"), list):
+        entries = value["attempts"]
+    elif "event_id" in value or "phase" in value or "since" in value:
+        entries = [value]
+    else:
+        return []
+    out: list[dict] = []
+    seen: set[int] = set()
+    for item in entries:
+        entry = _parse_phase_entry(item)
+        if entry is None or entry["event_id"] in seen:
+            continue
+        seen.add(entry["event_id"])
+        out.append(entry)
+    return out
+
+
+def set_phase(conn, event_id: int, phase: str) -> None:
+    """Record which phase one running attempt is in (#52/#270).
+
+    Updates only this event's entry in the list, keeping concurrent attempts
+    intact. Terminal phases (done/failed) remove the entry: an ended attempt
+    must leave no stale row behind. Rejecting unknown phases here keeps typos
+    out of the meta row instead of letting them render as unreadable values.
+    """
+    if phase not in PHASES and phase not in TERMINAL_PHASES:
+        raise ValueError(f"未知阶段：{phase}")
+    eid = int(event_id)
+    with db.LOCK:
+        attempts = read_phases(conn)
+        if phase in TERMINAL_PHASES:
+            attempts = [a for a in attempts if a["event_id"] != eid]
+        else:
+            stamp = db.now()
+            replaced = False
+            updated = []
+            for entry in attempts:
+                if entry["event_id"] == eid:
+                    if not replaced:
+                        updated.append({"event_id": eid, "phase": phase, "since": stamp})
+                        replaced = True
+                else:
+                    updated.append(entry)
+            if not replaced:
+                updated.append({"event_id": eid, "phase": phase, "since": stamp})
+            attempts = updated
+        payload = {
+            "attempts": [
+                {"event_id": a["event_id"], "phase": a["phase"],
+                 "since": a["since"] if isinstance(a["since"], str)
+                 else a["since"].isoformat()}
+                for a in attempts
+            ]
+        }
+        db.set_meta(conn, PHASE_KEY, json.dumps(payload, ensure_ascii=False))
+
+
+def read_phase(conn) -> dict | None:
+    """First current attempt as {'event_id','phase','since'}, or None.
+
+    Kept for display readers that showed one phase before #270; None covers
+    "never written" and "value not readable" alike.
+    """
+    phases = read_phases(conn)
+    return phases[0] if phases else None
+
+
 # #52: one warning per (event, phase), not one per pass. A stalled run keeps the
 # same phase for minutes; the same line every two seconds is noise, not signal.
 # The set is process-lifetime on purpose: the phase names the event, and a new
@@ -378,32 +434,32 @@ _stall_announced: set[tuple[int, str]] = set()
 
 
 def warn_if_stalled(conn) -> bool:
-    """Log a stalled phase once per (event, phase). Display only: never kills.
+    """Log a stalled phase once per (event, phase), for every live attempt.
 
     A stall is a suspicion, not a verdict: #25 spent 22 minutes on one run and
     was still editing cli.py at minute 21, so a half-automatic judgement would
     kill real work. The only real termination stays with _handler_budget() and
-    MAX_ATTEMPTS. Returns True only when this call emitted the warning.
+    MAX_ATTEMPTS. Returns True only when this call emitted a warning.
     """
-    phase = read_phase(conn)
-    if phase is None:
-        return False
-    row = conn.execute("SELECT status FROM events WHERE id=?",
-                       (phase["event_id"],)).fetchone()
-    if row is None or row["status"] != "running":
-        return False
-    age = max(0.0, (datetime.now(timezone.utc) - phase["since"]).total_seconds())
-    limit = phase_timeout(phase["phase"])
-    if age <= limit:
-        return False
-    key = (phase["event_id"], phase["phase"])
-    if key in _stall_announced:
-        return False
-    _stall_announced.add(key)
-    log.warning("事件 #%s 的 %s 阶段已经 %ss（超过 %gs 阈值），疑似卡住；只看不杀，"
-                "真正的终止仍交给运行预算与 MAX_ATTEMPTS",
-                phase["event_id"], phase["phase"], int(age), limit)
-    return True
+    warned = False
+    for phase in read_phases(conn):
+        row = conn.execute("SELECT status FROM events WHERE id=?",
+                           (phase["event_id"],)).fetchone()
+        if row is None or row["status"] != "running":
+            continue
+        age = max(0.0, (datetime.now(timezone.utc) - phase["since"]).total_seconds())
+        limit = phase_timeout(phase["phase"])
+        if age <= limit:
+            continue
+        key = (phase["event_id"], phase["phase"])
+        if key in _stall_announced:
+            continue
+        _stall_announced.add(key)
+        log.warning("事件 #%s 的 %s 阶段已经 %ss（超过 %gs 阈值），疑似卡住；只看不杀，"
+                    "真正的终止仍交给运行预算与 MAX_ATTEMPTS",
+                    phase["event_id"], phase["phase"], int(age), limit)
+        warned = True
+    return warned
 
 
 def phase_timeout(phase: str) -> float:
@@ -2506,6 +2562,7 @@ def _selftest() -> int:
     # check suite, and the assertions below pin each named value.
     pc = db.connect(":memory:")
     assert read_phase(pc) is None, "从没写过阶段时应该读回 None"
+    assert read_phases(pc) == [], "从没写过阶段时应该读回空列表"
     stamp = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(timespec="seconds")
     for garbage in (
             "not json",
@@ -2514,20 +2571,49 @@ def _selftest() -> int:
             '{"event_id": 7, "phase": "sleeping", "since": "%s"}' % stamp,
             '{"event_id": 7, "phase": "prompt", "since": "不是时间"}',
             '{"event_id": 7, "phase": "prompt"}',
+            '{"attempts": "not a list"}',
+            '{"attempts": [{"event_id": 7, "phase": "sleeping", "since": "%s"}]}' % stamp,
     ):
         db.set_meta(pc, PHASE_KEY, garbage)
         assert read_phase(pc) is None, f"垃圾值 {garbage!r} 应该读回 None"
+        assert read_phases(pc) == [], f"垃圾值 {garbage!r} 应该读回空列表"
+
+    # Pre-#270 single-dict value still reads as one attempt.
+    db.set_meta(pc, PHASE_KEY, json.dumps(
+        {"event_id": 7, "phase": "prompt", "since": stamp}))
+    legacy = read_phases(pc)
+    assert len(legacy) == 1 and legacy[0]["event_id"] == 7 \
+        and legacy[0]["phase"] == "prompt", legacy
+    db.set_meta(pc, PHASE_KEY, json.dumps({"attempts": []}))
 
     set_phase(pc, 25, "checks")
     raw = db.get_meta(pc, PHASE_KEY)
     assert raw is not None, "set_phase 没有写 meta"
     stored = json.loads(raw)
-    assert stored["event_id"] == 25 and stored["phase"] == "checks", stored
-    assert stored["since"], "阶段值里必须带 since"
+    assert isinstance(stored, dict) and isinstance(stored.get("attempts"), list), stored
+    first = next(a for a in stored["attempts"] if a["event_id"] == 25)
+    assert first["event_id"] == 25 and first["phase"] == "checks", stored
+    assert first["since"], "阶段值里必须带 since"
     got = read_phase(pc)
     assert got is not None and got["event_id"] == 25 and got["phase"] == "checks", got
     age = (datetime.now(timezone.utc) - got["since"]).total_seconds()
     assert 0 <= age < 5, f"刚写下的阶段就不新鲜（{age:g}s）：{stored!r}"
+
+    # Two concurrent attempts, independent phases, dedupe upsert by event_id.
+    set_phase(pc, 26, "prompt")
+    phases = read_phases(pc)
+    assert [p["event_id"] for p in phases] == [25, 26], phases
+    assert {p["event_id"]: p["phase"] for p in phases} == {25: "checks", 26: "prompt"}
+    set_phase(pc, 25, "approval")
+    phases = read_phases(pc)
+    assert len(phases) == 2, phases
+    assert {p["event_id"]: p["phase"] for p in phases} == {25: "approval", 26: "prompt"}
+    set_phase(pc, 25, "done")
+    assert [p["event_id"] for p in read_phases(pc)] == [26], \
+        "结束的 attempt 必须从列表移除，不能留下残留"
+    set_phase(pc, 26, "failed")
+    assert read_phases(pc) == [], "最后一个 attempt 结束后列表应为空"
+    assert read_phase(pc) is None
 
     try:
         set_phase(pc, 25, "sleeping")
@@ -2549,13 +2635,17 @@ def _selftest() -> int:
     _stall_announced.clear()
     wc = db.connect(":memory:")
     weid, _ = db.enqueue(wc, "manual", "stall-1", {"title": "卡住警告"})
-    assert weid is not None
+    weid2, _ = db.enqueue(wc, "manual", "stall-2", {"title": "卡住警告 2"})
+    assert weid is not None and weid2 is not None
     wev = db.claim_next(wc, "w-stall")
-    assert wev is not None
+    wev2 = db.claim_next(wc, "w-stall")
+    assert wev is not None and wev2 is not None
     old = (datetime.now(timezone.utc) - timedelta(seconds=61)).isoformat(timespec="seconds")
-    db.set_meta(wc, PHASE_KEY, json.dumps(
-        {"event_id": weid, "phase": "claim", "since": old}))
-    assert warn_if_stalled(wc) is True, "claim 超过 60s 应该告警"
+    db.set_meta(wc, PHASE_KEY, json.dumps({"attempts": [
+        {"event_id": weid, "phase": "claim", "since": old},
+        {"event_id": weid2, "phase": "claim", "since": old},
+    ]}))
+    assert warn_if_stalled(wc) is True, "列表里的 claim 超过 60s 应该告警"
     assert warn_if_stalled(wc) is False, "同一事件同一阶段警告了第二次"
     row = wc.execute("SELECT status FROM events WHERE id=?", (weid,)).fetchone()
     assert row["status"] == "running", "告警不该 kill 或回收事件"
@@ -2564,8 +2654,10 @@ def _selftest() -> int:
     assert warn_if_stalled(wc) is False, "刚写的 checks 不该报卡住"
 
     old_checks = (datetime.now(timezone.utc) - timedelta(seconds=301)).isoformat(timespec="seconds")
-    db.set_meta(wc, PHASE_KEY, json.dumps(
-        {"event_id": weid, "phase": "checks", "since": old_checks}))
+    db.set_meta(wc, PHASE_KEY, json.dumps({"attempts": [
+        {"event_id": weid, "phase": "checks", "since": old_checks},
+        {"event_id": weid2, "phase": "claim", "since": old},
+    ]}))
     assert warn_if_stalled(wc) is True, "同一事件换成新阶段后应该再告警一次"
     wc.close()
 

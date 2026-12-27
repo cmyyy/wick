@@ -41,6 +41,51 @@ def _short_clock(raw) -> str:
     return ts.astimezone().strftime("%m-%d %H:%M")
 
 
+def _time_range_text(start_raw, end_raw) -> str:
+    """Compact `12-27 23:55 → 23:59`; falls back to whichever side exists."""
+    start, end = _parse_ts(start_raw), _parse_ts(end_raw)
+    if start is None and end is None:
+        return ""
+    if start is None:
+        return end.astimezone().strftime("%m-%d %H:%M")
+    local_start = start.astimezone()
+    if end is None:
+        return local_start.strftime("%m-%d %H:%M")
+    local_end = end.astimezone()
+    if local_start.date() == local_end.date():
+        return f"{local_start:%m-%d %H:%M} → {local_end:%H:%M}"
+    return f"{local_start:%m-%d %H:%M} → {local_end:%m-%d %H:%M}"
+
+
+def _files_html(files) -> str:
+    """Group changed files by directory prefix, one prefix then its files."""
+    groups: dict[str, list[str]] = {}
+    order: list[str] = []
+    for item in files:
+        text = str(item).strip()
+        if not text:
+            continue
+        dirpart, sep, name = text.rpartition("/")
+        prefix = f"{dirpart}/" if sep else "./"
+        filename = name if sep else text
+        if prefix not in groups:
+            groups[prefix] = []
+            order.append(prefix)
+        groups[prefix].append(filename)
+    parts = []
+    for prefix in order:
+        names = "".join(
+            f'<div class="file-name">{html.escape(name)}</div>'
+            for name in groups[prefix]
+        )
+        parts.append(
+            '<div class="file-group">'
+            f'<div class="file-dir">{html.escape(prefix)}</div>'
+            f'{names}</div>'
+        )
+    return f'<div class="file-groups">{"".join(parts)}</div>'
+
+
 def _delivery_time(raw) -> str:
     text = str(raw or "").strip()
     if not text:
@@ -120,9 +165,10 @@ def _diff_bar_html(raw) -> str:
     )
 
 
-def _details_html(summary: str, body_html: str) -> str:
+def _details_html(summary: str, body_html: str, inline: bool = False) -> str:
+    cls = "fold fold-inline" if inline else "fold"
     return (
-        '<details class="fold">'
+        f'<details class="{cls}">'
         f'<summary>{html.escape(summary)}</summary>'
         f'<div class="fold-body">{body_html}</div>'
         '</details>'
@@ -177,13 +223,22 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         match = _PR_NUMBER.search(pr_url)
         label = f"PR #{match.group(1)}" if match else "PR"
         safe = html.escape(pr_url, quote=True)
-        pr_link = (f'<a class="chip pr-chip" href="{safe}" title="{safe}" '
+        pr_link = (f'<a class="ev-pr" href="{safe}" title="{safe}" '
                    f'rel="noopener">{html.escape(label)}</a>')
+    time_range = _time_range_text(row["created_at"], row["updated_at"])
+    meta_items = [
+        f'<span class="badge ev-badge {badge_cls}">{html.escape(badge_text)}</span>',
+        pr_link,
+        f'<span class="ev-id">#{row["id"]}</span>',
+        (f'<span class="ev-range">{html.escape(time_range)}</span>'
+         if time_range else ""),
+        f'<span class="ev-attempts">尝试 {int(row["attempts"] or 0)}</span>',
+    ]
     head = (
         '<div class="ev-head">'
         f'<h1>{html.escape(heading)}</h1>'
-        f'<span class="badge {badge_cls}">{html.escape(badge_text)}</span>'
-        f'{pr_link}</div>'
+        f'<div class="ev-meta">{"".join(meta_items)}</div>'
+        '</div>'
     )
 
     stats = []
@@ -191,8 +246,8 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         usd = float(row["cost_usd"])
         stats.append(
             '<div class="ev-stat"><div class="k">花费</div>'
-            f'<div class="v">{html.escape(_cny(usd))} '
-            f'<span class="u">≈ ${usd:.2f}</span></div></div>'
+            f'<div class="v">{html.escape(_cny(usd))}</div>'
+            f'<div class="u">≈ ${usd:.2f}</div></div>'
         )
     if row["api_calls"] is not None:
         stats.append(
@@ -213,34 +268,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         )
     stats_html = f'<div class="ev-stats">{"".join(stats)}</div>' if stats else ""
 
-    source_label = _label(_SOURCE_TYPE_LABELS, row["source_type"])
-    source_text = f"来源 {source_label}".strip()
-    source_id = str(row["source_id"] or "").strip()
-    issue_url = _http_url(payload.get("url"))
-    if issue_url:
-        safe = html.escape(issue_url, quote=True)
-        source_chip = (
-            f'<a class="chip link-chip" href="{safe}" title="{safe}" '
-            f'rel="noopener">{html.escape(source_text)}</a>')
-    else:
-        source_chip = (
-            f'<span class="chip" title="{html.escape(source_id, quote=True)}">'
-            f'{html.escape(source_text)}</span>')
-    chips = [
-        source_chip,
-        f'<span class="chip" title="事件">#{row["id"]}</span>',
-        f'<span class="chip">尝试 {int(row["attempts"] or 0)} 次</span>',
-    ]
-    created_clock = _short_clock(row["created_at"])
-    if created_clock:
-        chips.append(f'<span class="chip">创建 {html.escape(created_clock)}</span>')
-    updated_clock = _short_clock(row["updated_at"])
-    if updated_clock:
-        chips.append(f'<span class="chip">更新 {html.escape(updated_clock)}</span>')
-    chips_html = f'<div class="chips ev-chips">{"".join(chips)}</div>'
-
-    judge_items = []
-    judge_folds = []
+    judge_bits = []
     if latest is not None:
         risk = str(adetail.get("risk") or "").strip()
         risk_reason = str(adetail.get("risk_reason") or "").strip()
@@ -248,8 +276,8 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
             label = f"判定 {risk}".strip()
             title_attr = (f' title="{html.escape(risk_reason, quote=True)}"'
                           if risk_reason else "")
-            judge_items.append(
-                f'<span class="chip"{title_attr}>{html.escape(label)}</span>')
+            judge_bits.append(
+                f'<span class="ev-kv"{title_attr}>{html.escape(label)}</span>')
         reviewer = adetail.get("reviewer")
         review_decision = ""
         review_reason = ""
@@ -262,24 +290,27 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
             label = f"复核 {review_decision}".strip()
             title_attr = (f' title="{html.escape(review_reason, quote=True)}"'
                           if review_reason else "")
-            judge_items.append(
-                f'<span class="chip"{title_attr}>{html.escape(label)}</span>')
-        if review_reason:
-            judge_folds.append(
-                _details_html("复核理由", f"<p>{html.escape(review_reason)}</p>"))
+            review_html = (
+                f'<span class="ev-kv"{title_attr}>{html.escape(label)}</span>')
+            if review_reason:
+                review_html += _details_html(
+                    "复核理由",
+                    f"<p>{html.escape(review_reason)}</p>",
+                    inline=True,
+                )
+            judge_bits.append(review_html)
         checks = adetail.get("checks")
         checks_text = str(checks).strip() if checks is not None else ""
         if checks_text:
-            judge_items.append(
-                f'<span class="chip">自检 {html.escape(checks_text)}</span>')
+            judge_bits.append(
+                f'<span class="ev-kv">自检 {html.escape(checks_text)}</span>')
     approval_body = ""
-    if judge_items or judge_folds:
-        approval_parts = []
-        if judge_items:
-            approval_parts.append(
-                f'<div class="chips ev-chips">{"".join(judge_items)}</div>')
-        approval_parts.extend(judge_folds)
-        approval_body = _detail_section("结论", "".join(approval_parts))
+    if judge_bits:
+        approval_parts = (
+            '<div class="ev-judge">'
+            + '<span class="ev-sep">·</span>'.join(judge_bits)
+            + '</div>')
+        approval_body = _detail_section("结论", approval_parts)
 
     change_parts = []
     diff_raw = adetail.get("diff")
@@ -287,24 +318,26 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         change_parts.append(_diff_bar_html(diff_raw))
     files = adetail.get("files")
     if isinstance(files, (list, tuple)) and files:
-        lis = "".join(f"<li>{html.escape(str(f))}</li>" for f in files)
-        change_parts.append(f'<ul class="files">{lis}</ul>')
+        change_parts.append(_files_html(files))
     elif files:
         change_parts.append(
             f'<div class="file-line">{html.escape(str(files))}</div>')
-    meta_bits = []
+    meta_rows = []
     commit = adetail.get("commit")
     if commit:
-        meta_bits.append(
-            '<span class="change-meta">提交 '
-            f'<code class="code-chip">{html.escape(str(commit))}</code></span>')
+        meta_rows.append(
+            '<dt>提交</dt>'
+            f'<dd><code class="change-code">{html.escape(str(commit))}</code></dd>')
     branch = adetail.get("branch")
     if branch:
-        meta_bits.append(
-            f'<span class="branch">分支 {html.escape(str(branch))}</span>')
-    if meta_bits:
+        safe_branch = html.escape(str(branch), quote=True)
+        meta_rows.append(
+            '<dt>分支</dt>'
+            f'<dd class="change-branch" title="{safe_branch}">'
+            f'{html.escape(str(branch))}</dd>')
+    if meta_rows:
         change_parts.append(
-            f'<div class="change-meta-row">{"".join(meta_bits)}</div>')
+            f'<dl class="change-dl">{"".join(meta_rows)}</dl>')
     change_section = _detail_section("改动", "".join(change_parts))
 
     summary = adetail.get("summary")
@@ -365,7 +398,6 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
 <main class="ev-main">
 {head}
 {stats_html}
-{chips_html}
 <div class="ev-sections">
 {sections}
 </div>

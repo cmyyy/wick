@@ -1303,9 +1303,8 @@ def _selftest() -> int:
             handle_event(conn, event)                       # round 1
             assert trail == ["claim", "prompt", "done"], f"分析模式的阶段轨迹错了：{trail}"
             assert "checks" not in trail, f"analyze 不该报 checks：{trail}"
-            done = worker_mod.read_phase(conn)
-            assert done is not None and done["event_id"] == event["id"] \
-                and done["phase"] == "done", done
+            assert worker_mod.read_phases(conn) == [], \
+                "分析结束后应把该 attempt 从阶段列表移除"
             assert NO_PROGRESS in prompts[0], "第一轮不该有历史"
             assert "1. 复现步骤" not in prompts[0]
 
@@ -1508,9 +1507,8 @@ def _selftest() -> int:
             assert "已自动批准" in report, report[:200]
             assert trail == ["claim", "prompt", "checks", "approval", "done"], \
                 f"fix 路径的阶段轨迹错了：{trail}"
-            final = worker_mod.read_phase(fconn)
-            assert final is not None and final["event_id"] == fevent["id"] \
-                and final["phase"] == "done", final
+            assert worker_mod.read_phases(fconn) == [], \
+                "fix 结束后应把该 attempt 从阶段列表移除"
             # #69: the delivery is a short notice, not the whole report. The
             # full text must still be the approval's summary -- this is the
             # check that a "render short" change did not also drop the record.

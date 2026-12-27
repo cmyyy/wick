@@ -342,7 +342,9 @@ def _selftest() -> int:
             assert 'href="/events?st=failed"' in failures_block, failures_block
             assert "white-space:nowrap" in _CSS and "text-overflow:ellipsis" in _CSS
             assert "-webkit-line-clamp:2" in _CSS
-            assert "font-size:11.5px" not in _CSS and "font-size:10px" not in _CSS
+            assert "font-size:10px" not in _CSS
+            assert _CSS.count("font-size:11.5px") == 1 \
+                and ".flow-label{font-size:11.5px" in _CSS
             assert 'class="panel key"' not in data_html, "旧侧栏浅底卡片已挪进 KPI"
             assert not re.search(r"<time[^>]*>\s*<b>", data_html), \
                 "进度行不该再拼绝对时间"
@@ -409,6 +411,9 @@ def _selftest() -> int:
             assert 'id="flow"' in heat_page and ">流程<" in heat_page, heat_page
             assert ".flow-track{display:flex;align-items:flex-start;" \
                    "justify-content:space-between}" in _CSS
+            assert ".flow-tracks{display:flex;flex-direction:column;gap:6px}" in _CSS
+            assert ".flow-dot{width:14px;height:14px" in _CSS
+            assert ".flow-label{font-size:11.5px" in _CSS
             assert "box-shadow:0 0 0 4px rgba(91,91,214,.18)" in _CSS
             assert "@keyframes flow-pulse" in _CSS
             assert "上一月" not in heat_block and "下一月" not in heat_block
@@ -588,39 +593,50 @@ def _selftest() -> int:
                 'class="tab" aria-current="page" href="/events">活动</a>',
                 'href="/"',
                 "#10 有 PR 那条", ">已提 PR<",
+                'class="badge ev-badge pr"',
+                'class="ev-meta"', f"#{e_pr}", "尝试 1",
                 'href="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242</a>",
-                # #253: 数字条 + chips，不再有「基本」kv 块。
+                # #253/#270: 4 等分数字条 + 页头一行，不再有来源/时间 chip 行。
                 'class="ev-stats"', "花费", "¥0.86", "≈ $0.12",
                 "调用", ">2<", "Tokens", "1.2k", "耗时",
-                'class="chips ev-chips"', 'class="chip"',
-                "来源 GitHub issue", f"#{e_pr}", "尝试 1 次", "创建 ", "更新 ",
-                # 判定 chips + 折叠的复核理由全文。
+                # 结论 inline 键值 + 紧挨复核理由折叠。
+                'class="ev-judge"', 'class="ev-kv"',
                 "判定 auto", 'title="改动小而可逆"',
                 "复核 auto", 'title="只读了看板代码"', "自检 12/12",
-                "<details", "<summary>复核理由</summary>",
+                '<details class="fold fold-inline">', "<summary>复核理由</summary>",
                 "<p>只读了看板代码</p>",
-                # GitHub 风格 diff bar + 文件 + commit/branch。
+                # 淡 diff bar + 分组文件 + 两行定义列表。
                 'class="diff-bar"', 'class="diff-seg add"',
                 'class="diff-seg del"', ">+12<", ">-3<",
                 'aria-label="改动 +12/-3"',
-                "src/board.py", "README.md",
-                "提交", "abc123", "分支", "wick/issue-10",
+                'class="file-dir">src/</div>',
+                'class="file-name">board.py</div>',
+                'class="file-dir">./</div>',
+                'class="file-name">README.md</div>',
+                '<dl class="change-dl">', "<dt>提交</dt>", "abc123",
+                "<dt>分支</dt>", 'title="wick/issue-10"', "wick/issue-10",
                 # 摘要默认折叠，summary 显示首行。
                 "<summary>第一行摘要</summary>", "第二行摘要",
                 'class="dump"',
-                # 投递：最多 3 条 + 其余进 details；来源 chip 本身就是链接。
+                # 投递：最多 3 条 + 其余进 details。
                 "已提 PR #4242", "sent",
                 "<summary>其余 1 条投递</summary>",
-                'class="chip link-chip"', ">来源 GitHub issue</a>",
-                "https://github.com/cmyyy/wick/issues/10",
                 "<h2>结论</h2>", 'class="ev-main"', "max-width:980px",
             ):
                 assert marker in detail_html, (marker, detail_html)
+            assert "来源 GitHub issue" not in detail_html, detail_html
+            assert 'class="chips ev-chips"' not in detail_html, detail_html
+            assert "创建 " not in detail_html and "更新 " not in detail_html, detail_html
+            assert re.search(
+                r"\d{2}-\d{2} \d{2}:\d{2} → \d{2}:\d{2}", detail_html), detail_html
+            assert "grid-template-columns:repeat(4,1fr)" in _CSS
+            assert ".ev-meta .ev-badge{border:0" in _CSS
+            assert ".ev-badge.merged,.ev-badge.done{background:var(--ok-soft)" in _CSS
+            assert "height:5px;border-radius:3px" in _CSS
+            assert ".fold summary:hover{background:#f1f5f9}" in _CSS
             assert "<h2>判定</h2>" not in detail_html, detail_html
             assert "原文" not in detail_html, detail_html
-            assert re.search(r"创建 \d{2}-\d{2} \d{2}:\d{2}", detail_html), detail_html
-            assert re.search(r"更新 \d{2}-\d{2} \d{2}:\d{2}", detail_html), detail_html
             assert "基本" not in detail_html, "详情页不该再有「基本」kv 块"
             assert 'class="kv"' not in detail_html
             assert '<section class="panel"' not in detail_html, "详情页不该满屏卡片"
@@ -997,10 +1013,9 @@ def _selftest() -> int:
                 '<section class="panel" id="flow">', 1)[1].split("</section>", 1)[0]
             assert "<h2>流程</h2>" in flow_idle, flow_idle
             assert "空闲" in flow_idle, flow_idle
-            assert flow_idle.count('class="flow-step"') == 5, flow_idle
+            assert 'class="flow-attempt"' not in flow_idle, flow_idle
+            assert 'class="flow-step"' not in flow_idle, flow_idle
             assert 'class="flow-step current"' not in flow_idle, flow_idle
-            assert 'class="flow-step done"' not in flow_idle, flow_idle
-            assert 'aria-label="流程进度：空闲"' in flow_idle, flow_idle
 
             # 正在处理 line follows meta worker:phase; the Chinese phase
             # labels render, and phase flips change the SSE fingerprint.
@@ -1018,15 +1033,13 @@ def _selftest() -> int:
             prompt_html = render_page(data)
             assert "模型处理中" in prompt_html
 
-            # #268: the flow stepper highlights the current phase's node for
-            # all five phases, shows the event number, and goes all-green on
-            # done.
+            # #268/#270: each attempt gets its own stepper track: event link,
+            # elapsed time, 5 compact steps, current highlighted.
             flow_cases = (
                 ("claim", "领取", 0),
                 ("prompt", "修改", 1),
                 ("checks", "自检", 2),
                 ("approval", "提 PR", 3),
-                ("done", "完成", 5),
             )
             for phase_key, label, done_count in flow_cases:
                 worker_mod.set_phase(pconn, e_run, phase_key)
@@ -1035,28 +1048,71 @@ def _selftest() -> int:
                     '<section class="panel" id="flow">', 1
                 )[1].split("</section>", 1)[0]
                 assert f"事件 #{e_run}" in flow_block, (phase_key, flow_block)
+                assert f'href="/event?id={e_run}"' in flow_block, flow_block
+                assert 'class="flow-attempt"' in flow_block, flow_block
                 assert 'role="list"' in flow_block, flow_block
                 assert 'aria-label="流程进度：' in flow_block, flow_block
-                if phase_key == "done":
-                    assert flow_block.count('class="flow-step done"') == 5, \
-                        flow_block
-                    assert 'class="flow-step current"' not in flow_block, flow_block
-                    assert flow_block.count('class="flow-line done"') == 4, flow_block
-                    assert "完成" in flow_block, flow_block
-                else:
-                    assert flow_block.count('class="flow-step done"') == done_count, \
-                        (phase_key, flow_block)
-                    assert flow_block.count('class="flow-step current"') == 1, \
-                        (phase_key, flow_block)
-                    assert (f'class="flow-step current" aria-current="step">'
-                            f'<span class="flow-dot"></span>'
-                            f'<span class="flow-label">{label}</span></div>'
-                            ) in flow_block, (phase_key, flow_block)
-                    assert flow_block.count('class="flow-line done"') == done_count, \
-                        (phase_key, flow_block)
+                assert flow_block.count('class="flow-dot"') == 5, \
+                    (phase_key, flow_block)
+                assert flow_block.count('class="flow-step done"') == done_count, \
+                    (phase_key, flow_block)
+                assert flow_block.count('class="flow-step current"') == 1, \
+                    (phase_key, flow_block)
+                assert (f'class="flow-step current" aria-current="step">'
+                        f'<span class="flow-dot"></span>'
+                        f'<span class="flow-label">{label}</span></div>'
+                        ) in flow_block, (phase_key, flow_block)
+                assert flow_block.count('class="flow-line done"') == done_count, \
+                    (phase_key, flow_block)
+                assert "已 " in flow_block, flow_block
+
+            # Two live attempts render as two independent tracks.
+            worker_mod.set_phase(pconn, e_run, "prompt")
+            worker_mod.set_phase(pconn, e_wait, "checks")
+            two_html = render_page(data)
+            two_block = two_html.split(
+                '<section class="panel" id="flow">', 1
+            )[1].split("</section>", 1)[0]
+            assert two_block.count('class="flow-attempt"') == 2, two_block
+            assert f"事件 #{e_run}" in two_block and f"事件 #{e_wait}" in two_block, \
+                two_block
+            assert two_block.count('class="flow-dot"') == 10, two_block
+            assert two_block.count('class="flow-step current"') == 2, two_block
+            assert two_block.count('class="flow-step done"') == 3, two_block
+            assert f'href="/event?id={e_wait}"' in two_block, two_block
+
+            # Ending one attempt removes its track; ending the last goes idle.
+            worker_mod.set_phase(pconn, e_wait, "done")
+            one_html = render_page(data)
+            one_block = one_html.split(
+                '<section class="panel" id="flow">', 1
+            )[1].split("</section>", 1)[0]
+            assert one_block.count('class="flow-attempt"') == 1, one_block
+            assert f"事件 #{e_run}" in one_block and f"事件 #{e_wait}" not in one_block
+            worker_mod.set_phase(pconn, e_run, "done")
             done_html = render_page(data)
+            done_block = done_html.split(
+                '<section class="panel" id="flow">', 1
+            )[1].split("</section>", 1)[0]
+            assert "空闲" in done_block and 'class="flow-attempt"' not in done_block
             assert 'class="now' not in done_html and "正在处理：" not in done_html, \
                 done_html
+
+            # Old single-dict meta still renders as one track.
+            legacy_stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            pconn.execute(
+                "UPDATE meta SET value=? WHERE key=?",
+                (json.dumps({"event_id": e_run, "phase": "prompt",
+                             "since": legacy_stamp}), worker_mod.PHASE_KEY),
+            )
+            pconn.commit()
+            legacy_html = render_page(data)
+            legacy_block = legacy_html.split(
+                '<section class="panel" id="flow">', 1
+            )[1].split("</section>", 1)[0]
+            assert legacy_block.count('class="flow-attempt"') == 1, legacy_block
+            assert f"事件 #{e_run}" in legacy_block, legacy_block
+            assert legacy_block.count('class="flow-step current"') == 1, legacy_block
 
             # #268: a phase older than phase_timeout renders as idle.
             expired_since = (datetime.now(timezone.utc)
@@ -1073,6 +1129,7 @@ def _selftest() -> int:
             )[1].split("</section>", 1)[0]
             assert "空闲" in flow_expired, flow_expired
             assert 'class="flow-step current"' not in flow_expired, flow_expired
+            assert 'class="flow-attempt"' not in flow_expired, flow_expired
 
             pconn.execute("DELETE FROM meta WHERE key=?", (worker_mod.PHASE_KEY,))
             pconn.commit()
@@ -1370,6 +1427,11 @@ def _selftest() -> int:
                                ("spend", spend_html), ("heat", heat_page),
                                ("nov", nov_page)):
                 for arrow in ("←", "→", "‹", "›"):
+                    if arrow == "→" and name == "detail":
+                        # #270: the header time range uses exactly one arrow.
+                        assert page.count("→") == 1 and re.search(
+                            r"\d{2}-\d{2} \d{2}:\d{2} → \d{2}:\d{2}", page), page
+                        continue
                     assert arrow not in page, (name, arrow)
 
             # Heartbeat staleness also renders (STALE) with a bad dot.
