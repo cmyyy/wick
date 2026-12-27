@@ -18,7 +18,6 @@ from .server import BoardServer
 from .spend import render_spend_page
 from .theme import _CSS
 from .widgets import (
-    _acceptance_tile_html,
     _alarm_html,
     _event_badge,
     _month_shift,
@@ -52,8 +51,9 @@ def _selftest() -> int:
             assert not missing.exists(), "看板不该创建数据库文件"
             for marker in ("最近活动 · 最近 5 条", "今日花费", "最近决定", "最近失败",
                            "告警", "python src/cli.py approve",
-                           "待你合 PR", "还没有 PR 状态", "验收目标"):
+                           "待你合 PR", "还没有 PR 状态"):
                 assert marker in missing_html, (marker, missing_html)
+            assert "验收目标" not in missing_html
             assert "无需批准" not in missing_html
 
             # Empty DB (schema present, no rows) renders without writing.
@@ -65,66 +65,14 @@ def _selftest() -> int:
             for marker in ("最近活动 · 最近 5 条", "没有等待中的审批",
                            "已批 0 · 已拒 0",
                            "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
-                           "待你合 PR", "验收目标", "30 天目标 ≤ 10 次",
-                           "滚动 30 天 0 次为上线前旧账",
-                           "次人工决定", "没有等待中的审批"):
+                           "待你合 PR"):
                 assert marker in empty_html, (marker, empty_html)
+            assert "验收目标" not in empty_html
             assert "无需批准" not in empty_html
             assert 'class="now' not in empty_html, "空闲时不渲染 now 行"
             assert 'class="alarm-banner"' not in empty_html, "无告警时不该有 banner"
             assert "最近告警" not in empty_html
             assert "近 30 天人工决定" not in empty_html
-
-            # #222/#230: acceptance KPI tile with a fixed "now" pins D and wording.
-            empty_ro = connect_ro(empty)
-            assert empty_ro is not None
-            try:
-                fixed_acc = _acceptance_tile_html(empty_ro, today=date(2026, 12, 26))
-            finally:
-                empty_ro.close()
-            for marker in ("30 天目标 ≤ 10 次",
-                           "滚动 30 天 0 次为上线前旧账",
-                           "第 10 / 30 天 · 距窗口满还有 20 天",
-                           "10/30", "次人工决定", "stroke-dasharray="):
-                assert marker in fixed_acc, (marker, fixed_acc)
-            assert "已达标" not in fixed_acc
-            met_acc = _acceptance_tile_html(None, today=date(2027, 1, 15))
-            assert ("第 30 / 30 天" in met_acc and "30/30" in met_acc
-                    and "已达标" in met_acc), met_acc
-            assert "距 30 天窗口满还有" not in met_acc
-
-            # M counts human decisions since 12-16 (local midnight), excluding
-            # auto-approved grants and older rows; rolling N matches M here.
-            acc_db = root / "acceptance.db"
-            aconn = dbmod.connect(acc_db)
-            for stamp, status, detail in (
-                ("2026-12-20T04:00:00+00:00", "approved", "{}"),
-                ("2026-12-25T04:00:00+00:00", "rejected", "{}"),
-                ("2026-12-24T04:00:00+00:00", "approved",
-                 json.dumps({"auto_approved_because": "改动小而可逆"})),
-                ("2025-01-01T00:00:00+00:00", "approved", "{}"),
-            ):
-                aconn.execute(
-                    "INSERT INTO approvals (event_id, action, detail, status, "
-                    "created_at, decided_at) VALUES (NULL, '提 PR', ?, ?, ?, ?)",
-                    (detail, status, stamp, stamp),
-                )
-            aconn.commit()
-            aconn.close()
-            aro = connect_ro(acc_db)
-            assert aro is not None
-            try:
-                acc_fixed = _acceptance_tile_html(aro, today=date(2026, 12, 26))
-                acc_day30 = _acceptance_tile_html(aro, today=date(2027, 1, 15))
-            finally:
-                aro.close()
-            assert ('<div class="v">2 <span class="u">次人工决定</span></div>'
-                    in acc_fixed), acc_fixed
-            assert ("滚动 30 天 2 次（上线前旧账 0 次）"
-                    in acc_fixed), acc_fixed
-            assert ("第 10 / 30 天 · 距窗口满还有 20 天"
-                    in acc_fixed), acc_fixed
-            assert "已达标" in acc_day30 and "未达标" not in acc_day30, acc_day30
 
             # The read-only connection itself refuses writes.
             ro = connect_ro(empty)
@@ -281,9 +229,6 @@ def _selftest() -> int:
                 '<span class="brand">wick</span>',
                 "最近活动 · 最近 5 条", "今日花费", "最近决定 · 近 30 天",
                 "最近失败", "告警",
-                "验收目标", "30 天目标 ≤ 10 次",
-                "滚动 30 天 2 次（上线前旧账 0 次）",
-                "第 11 / 30 天 · 距窗口满还有 19 天",
                 'new EventSource("/events")',
                 "worker alive", "心跳", "poll ok ·", "秒前",
                 "cmyyy/wick#10", "cmyyy/wick#11",
@@ -297,7 +242,7 @@ def _selftest() -> int:
                 "待你合 PR", "还没有 PR 状态",
                 'class="alarm-banner"',
                 "告警：GitHub 轮询:down:SSL · ",
-                '<div class="tile t-approve" id="approve">',
+                '<div class="tile t-approve waiting" id="approve">',
                 '<div class="v waiting">1</div>',
                 f"#{aid_wait} · 提 PR · 等待批准的标题",
                 f"python src/cli.py approve {aid_wait}",
@@ -312,10 +257,6 @@ def _selftest() -> int:
                 '<linearGradient id="sg"',
                 'fill="url(#sg)"',
                 "L260,40 L0,40 Z",
-                # Acceptance ring SVG.
-                '<svg class="ring"',
-                'stroke-dasharray="',
-                ">11/30</text>",
                 # Decisions: 30-day stacked bar + counts, no text list.
                 'class="dec-bar"', 'class="dec-seg auto"',
                 'class="dec-seg human"', 'class="dec-seg reject"',
@@ -326,8 +267,8 @@ def _selftest() -> int:
                 'href="/events?st=failed"',
                 # Footer
                 "只读 · 数据变化即刷新 · 批准走",
-                # #232: 两卡整卡入口 + 「查看全部 →」.
-                'href="/approvals"', 'href="/prs"', "查看全部 →",
+                # #232: 两卡整卡入口 + 「查看全部」.
+                'href="/approvals"', 'href="/prs"', "查看全部",
             ):
                 assert marker in data_html, (marker, data_html)
 
@@ -336,16 +277,20 @@ def _selftest() -> int:
             assert data_html.count('href="/spend"') == 1
             assert data_html.count('href="/events?st=failed"') == 1
             assert 'class="tile-link" href="/spend"' in data_html
-            assert data_html.count("查看全部 →") == 4
-            assert "查看历史 →" in data_html
-            assert ".t-spend{box-shadow:inset 0 2px 0 rgba(88,166,255,.7)" in _CSS
+            assert data_html.count(">查看全部<") == 4
+            assert "查看明细" in data_html
+            assert ".t-spend{box-shadow:inset 0 2px 0 var(--accent)}" in _CSS
             assert '.tile-link{' in _CSS
-            assert data_html.count('<div class="tile t-target"') == 1
+            assert "验收目标" not in data_html
+            assert data_html.count('<div class="tile t-target"') == 0
+            assert data_html.count('<div class="tile ') == 3
             assert data_html.count('<div class="tile t-spend"') == 1
-            assert data_html.count('<div class="tile t-approve"') == 1
-            assert data_html.count('<div class="tile t-merge"') == 1
-            assert data_html.count('<svg') >= 2, "环形图与面积图都该在"
-            assert "--bg:#090d12" in _CSS
+            assert data_html.count('<div class="tile t-approve') == 1
+            assert data_html.count('<div class="tile t-merge') == 1
+            assert data_html.count('<svg') == 1, "面积图应在"
+            assert "--bg:#08090a" in _CSS
+            assert "repeat(3,1fr)" in _CSS
+            assert "--accent:#7170ff" in _CSS
             assert "max-width:1360px" in _CSS
             assert "@keyframes pulse" in _CSS
             assert "@keyframes update-flash" in _CSS
@@ -382,10 +327,10 @@ def _selftest() -> int:
             assert re.search(r'<time class="when"[^>]*data-rel[^>]*>[^<]+</time>',
                              data_html), "进度行时间应只显示相对时间"
             # 徽章按深色底重新配色：.pr（琥珀）与 .merged（灰蓝）不共用一套。
-            assert ".badge.pr{color:var(--amber)" in _CSS
-            assert "background:rgba(227,179,65,.12)" in _CSS
-            assert ".badge.merged{color:#8fa3b8" in _CSS
-            assert "background:rgba(143,163,184,.12)" in _CSS
+            assert ".badge.pr{color:var(--warn)" in _CSS
+            assert "background:rgba(198,144,38,.12)" in _CSS
+            assert ".badge.merged{color:#b0b6c3" in _CSS
+            assert "background:rgba(176,182,195,.10)" in _CSS
             assert re.search(r'data-beat="[^"]+">[^<]*秒<', data_html), data_html
             assert re.search(r'data-ok-age="[^"]+">[^<]*秒前<', data_html), data_html
             for js_unit in ('" 秒"', '" 分钟"', '" 小时"', '" 秒前"',
@@ -403,7 +348,7 @@ def _selftest() -> int:
 
             # #236: progress header links to all events.
             assert 'class="panel-more" href="/events"' in progress_block, progress_block
-            assert "查看全部 34 条 →" in progress_block, progress_block
+            assert "查看全部 34 条" in progress_block, progress_block
 
             # #244: heatmap is a single-month calendar (7 rows x month weeks).
             heat_today = date(2026, 12, 27)
@@ -411,11 +356,12 @@ def _selftest() -> int:
             heat_block = heat_page.split('<section class="panel" id="heatmap">', 1)[1] \
                 .split("</section>", 1)[0]
             assert "<h2>每日 PR · 2026-12</h2>" in heat_block, heat_block
-            heat_grid = heat_block.split('<div class="heat-grid">', 1)[1] \
-                .split("</div>", 1)[0]
+            heat_grid = heat_block.split('<div class="heat-grid"', 1)[1] \
+                .split(">", 1)[1].split("</div>", 1)[0]
             # Dec 2026: 1st is Tue, 31st is Thu -> 5 week columns = 35 cells.
             assert heat_grid.count('class="heat-cell ') == 35, \
                 heat_grid.count('class="heat-cell ')
+            assert "--weeks:5" in heat_block, heat_block
             assert heat_block.count('class="heat-cell ') > 28
             assert heat_grid.count("title=") == 35, "每格都该有 title"
             assert heat_grid.count('title="2026-12-') == 31, heat_grid
@@ -424,17 +370,22 @@ def _selftest() -> int:
             assert "少" in heat_block and "多" in heat_block
             assert "本月 " in heat_block and "最高 1 天" in heat_block
             assert 'href="/?m=2026-11"' in heat_block, heat_block
-            assert 'class="heat-nav disabled"' in heat_block, heat_block
+            assert ('<a class="btn" href="/?m=2026-11" title="上个月">上一月</a>'
+                    in heat_block), heat_block
+            assert '<span class="btn disabled" title="已是当月">下一月</span>' \
+                in heat_block, heat_block
+            assert 'class="btn disabled"' in heat_block, heat_block
             assert 'href="/?m=2027-01"' not in heat_block, heat_block
-            assert ".heat-cell.lv0{background:#1b2532}" in _CSS
-            assert ".heat-cell.lv4{background:#4fd1c5}" in _CSS
-            assert "grid-template-rows:repeat(7,14px)" in _CSS
-            assert "grid-auto-columns:14px" in _CSS
-            assert "gap:4px" in _CSS
+            assert ".heat-cell.lv0{background:#1a1b20}" in _CSS
+            assert ".heat-cell.lv4{background:#9a97ff}" in _CSS
+            assert "grid-template-rows:repeat(7,1fr)" in _CSS
+            assert "grid-template-columns:repeat(var(--weeks),minmax(0,1fr))" in _CSS
+            assert "aspect-ratio:1" in _CSS
+            assert "gap:6px" in _CSS
             assert "border-radius:3px" in _CSS
             assert ".heat-cell.future{background:transparent;border:1px dashed" in _CSS
             assert ".heat-cell[title]:not([title=\"\"]):hover" in _CSS
-            assert ".heat-nav.disabled{" in _CSS
+            assert ".btn.disabled{" in _CSS
 
             # #236: heatmap counts executed PR approvals by local day, 5 levels.
             heat_db = root / "heat.db"
@@ -498,16 +449,19 @@ def _selftest() -> int:
             nov_block = nov_page.split('<section class="panel" id="heatmap">', 1)[1] \
                 .split("</section>", 1)[0]
             assert "<h2>每日 PR · 2026-11</h2>" in nov_block, nov_block
-            nov_grid = nov_block.split('<div class="heat-grid">', 1)[1] \
-                .split("</div>", 1)[0]
+            nov_grid = nov_block.split('<div class="heat-grid"', 1)[1] \
+                .split(">", 1)[1].split("</div>", 1)[0]
             # Nov 2026: 1st is Sun, 30th is Mon -> 6 week columns = 42 cells.
             assert nov_grid.count('class="heat-cell ') == 42, \
                 nov_grid.count('class="heat-cell ')
+            assert nov_block.count('class="heat-cell ') > 35
             assert nov_grid.count('title="2026-11-') == 30, nov_grid
+            assert "--weeks:6" in nov_block, nov_block
             assert "2026-12-" not in nov_grid
             assert 'href="/?m=2026-10"' in nov_block, nov_block
-            assert 'href="/?m=2026-12"' in nov_block, "past month keeps › active"
-            assert 'class="heat-nav disabled"' not in nov_block
+            assert ('<a class="btn" href="/?m=2026-12" title="下个月">下一月</a>'
+                    in nov_block), nov_block
+            assert 'class="btn disabled"' not in nov_block
             for bad in ("2026-13", "abcd", "2027-01", "2026-00", ""):
                 fb = render_page(heat_db, bad, today=date(2026, 12, 27))
                 assert "<h2>每日 PR · 2026-12</h2>" in fb, (bad, fb)
@@ -536,7 +490,7 @@ def _selftest() -> int:
             detail_html = render_event_page(data, e_pr)
             assert detail_html is not None
             for marker in (
-                "← 看板", 'href="/"',
+                'class="btn" href="/">看板</a>', 'href="/"',
                 "#10 有 PR 那条", ">已提 PR<",
                 'href="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242</a>",
@@ -586,7 +540,7 @@ def _selftest() -> int:
             for marker in ("待你合 PR", "PR 状态更新于", "PR #4242",
                            'href="https://github.com/cmyyy/wick/pull/4242"',
                            "#10 有 PR 那条", "等你合", ">PR 开着<",
-                           'href="/prs"', "查看全部 →"):
+                           'href="/prs"', "查看全部"):
                 assert marker in pr_open_html, (marker, pr_open_html)
 
             # #236: GET /events filters by badge category and paginates 25/page.
@@ -621,8 +575,13 @@ def _selftest() -> int:
             assert "bulk-24" in events_p1 and "bulk-24" not in events_p2
             assert "bulk-07" in events_p2 and "bulk-07" not in events_p1
             assert '<a class="on" href="/events?st=all">全部 34</a>' in events_p1
-            assert 'href="/events?st=all&page=2"' in events_p1
-            assert 'href="/events?st=all&page=1"' in events_p2
+            assert 'href="/events?st=all&amp;page=2"' in events_p1
+            assert 'href="/events?st=all&amp;page=1"' in events_p2
+            assert '<span class="btn disabled">上一页</span>' in events_p1
+            assert '<span class="btn disabled">下一页</span>' in events_p2
+            assert 'class="btn" href="/events?st=all&amp;page=2">下一页</a>' in events_p1
+            assert 'class="btn" href="/events?st=all&amp;page=1">上一页</a>' in events_p2
+            assert '<span class="btn disabled">下一页</span>' in events_p2
             assert 'href="/event?id=' in events_p1
             events_bad = render_events_page(data, "bogus", 0)
             assert "共 34 条 · 第 1 / 2 页" in events_bad, events_bad
@@ -642,15 +601,16 @@ def _selftest() -> int:
             assert events_p1.count('class="ev-day"') == 30
             today_local = datetime.now().astimezone().date()
             assert f'title="{today_local:%m-%d} · 30 件"' in events_p1, events_p1
-            assert events_p1.count('href="/events?st=all&page=2"') == 2, \
+            assert events_p1.count('href="/events?st=all&amp;page=2"') == 2, \
                 "顶部分页与底部分页都应保留 st"
-            assert events_p2.count('href="/events?st=all&page=1"') == 2
-            assert ".ev-status-seg.fail{background:var(--red)}" in _CSS
+            assert events_p2.count('href="/events?st=all&amp;page=1"') == 2
+            assert ".ev-status-seg.fail{background:var(--bad)}" in _CSS
             assert ".ev-daily{" in _CSS and "height:56px" in _CSS
 
             # #232: GET /approvals 列出等待中（带 approve 命令）与最近已决.
             approvals_html = render_approvals_page(data)
-            for marker in ("<h1>审批</h1>", 'href="/"', "← 看板",
+            for marker in ("<h1>审批</h1>", 'href="/"',
+                           'class="btn" href="/">看板</a>',
                            "等待中的", "最近的",
                            "近 30 天决定占比", 'class="dec-bar"',
                            'class="dec-seg auto"', 'class="dec-seg human"',
@@ -665,7 +625,8 @@ def _selftest() -> int:
 
             # #232: GET /prs 列出开着（锚 PR url）与最近合并/关闭.
             prs_html = render_prs_page(data)
-            for marker in ("<h1>PR</h1>", 'href="/"', "← 看板",
+            for marker in ("<h1>PR</h1>", 'href="/"',
+                           'class="btn" href="/">看板</a>',
                            "PR 状态更新于", "开着的（待你合）",
                            "最近合并 / 关闭",
                            "PR #4242 · #10 有 PR 那条 · 待你合",
@@ -677,7 +638,8 @@ def _selftest() -> int:
             # 逐日表格；人民币换算可调。
             spend_html = render_spend_page(data)
             today_spend = datetime.now().astimezone().date()
-            for marker in ("<h1>花费</h1>", 'href="/"', "← 看板",
+            for marker in ("<h1>花费</h1>", 'href="/"',
+                           'class="btn" href="/">看板</a>',
                            "窗口 30 天", "汇总", "今日", "近 7 天",
                            "近 30 天", "累计", "逐日 · 最近 30 天",
                            "每日花费 · 最近 30 天", 'class="spend-chart"',
@@ -949,14 +911,16 @@ def _selftest() -> int:
                 assert detail_resp.getheader("Content-Type", "").startswith("text/html")
                 for marker in ("#10 有 PR 那条", "判定与审批", "只读了看板代码",
                                "12/12", 'href="https://github.com/cmyyy/wick/pull/4242"',
-                               "PR #4242", "第一行摘要", "← 看板"):
+                               "PR #4242", "第一行摘要",
+                               'class="btn" href="/">看板</a>'):
                     assert marker in detail_body, (marker, detail_body)
                 hc.request("GET", "/approvals")
                 approvals_resp = hc.getresponse()
                 approvals_body = approvals_resp.read().decode("utf-8")
                 assert approvals_resp.status == 200, approvals_resp.status
                 assert approvals_resp.getheader("Content-Type", "").startswith("text/html")
-                for marker in ("审批", "等待中的", "最近的", "← 看板",
+                for marker in ("审批", "等待中的", "最近的",
+                               'class="btn" href="/">看板</a>',
                                f"#{aid_wait} · 提 PR · 等待批准的标题",
                                f"python src/cli.py approve {aid_wait}"):
                     assert marker in approvals_body, (marker, approvals_body)
@@ -966,7 +930,7 @@ def _selftest() -> int:
                 assert prs_resp.status == 200, prs_resp.status
                 assert prs_resp.getheader("Content-Type", "").startswith("text/html")
                 for marker in ("PR", "开着的（待你合）", "最近合并 / 关闭",
-                               "← 看板"):
+                               'class="btn" href="/">看板</a>'):
                     assert marker in prs_body, (marker, prs_body)
                 hc.request("GET", "/spend")
                 spend_resp = hc.getresponse()
@@ -974,7 +938,8 @@ def _selftest() -> int:
                 assert spend_resp.status == 200, spend_resp.status
                 assert spend_resp.getheader("Content-Type", "").startswith("text/html")
                 for marker in ("花费", "汇总", "逐日", "最贵 10 个事件",
-                               "¥", "← 看板", 'class="spend-chart"',
+                               "¥", 'class="btn" href="/">看板</a>',
+                               'class="spend-chart"',
                                'class="spend-table"'):
                     assert marker in spend_body, (marker, spend_body)
                 assert spend_body.count('class="spend-day"') == 30, spend_body
@@ -998,7 +963,8 @@ def _selftest() -> int:
                 ev_body = ev_resp.read().decode("utf-8")
                 assert ev_resp.status == 200, ev_resp.status
                 assert ev_resp.getheader("Content-Type", "").startswith("text/html")
-                for marker in ("<h1>活动</h1>", "← 看板", "失败的活",
+                for marker in ("<h1>活动</h1>", 'class="btn" href="/">看板</a>',
+                               "失败的活",
                                '<a class="on" href="/events?st=failed">失败 4</a>',
                                "共 4 条 · 第 1 / 1 页"):
                     assert marker in ev_body, (marker, ev_body)
@@ -1155,13 +1121,23 @@ def _selftest() -> int:
             assert '<div class="v">0</div>' in approve_block, approve_block
             assert "没有等待中的审批" in approve_block, approve_block
             assert "最近放行：" in approve_block, approve_block
-            # Auto-approved grants count as 已批 in the raw tally but not as a
-            # human decision, which lives in the 验收目标 KPI tile.
+            # Auto-approved grants count as 已批 in the raw tally; the human
+            # decision count no longer has a KPI tile.
             assert "已批 7 · 已拒 1" in settled_html, settled_html
-            assert "30 天目标 ≤ 10 次" in settled_html, settled_html
+            assert "验收目标" not in settled_html, settled_html
             events_empty = render_events_page(data, "waiting", 1)
             assert "没有符合条件的记录" in events_empty, events_empty
             assert "共 0 条 · 第 1 / 1 页" in events_empty
+
+            # No arrow glyphs anywhere in rendered HTML; navigation uses buttons.
+            for name, page in (("missing", missing_html), ("empty", empty_html),
+                               ("home", data_html), ("detail", detail_html),
+                               ("events1", events_p1), ("events2", events_p2),
+                               ("approvals", approvals_html), ("prs", prs_html),
+                               ("spend", spend_html), ("heat", heat_page),
+                               ("nov", nov_page)):
+                for arrow in ("←", "→", "‹", "›"):
+                    assert arrow not in page, (name, arrow)
 
             # Heartbeat staleness also renders (STALE) with a bad dot.
             conn = dbmod.connect(data)
@@ -1185,8 +1161,9 @@ def _selftest() -> int:
         else:
             os.environ["WICK_USD_CNY"] = original_usd_cny
 
-    print("board.py selftest OK: 深色 KPI 四宫格（验收目标+环形图、花费+面积图、"
-          "待批准、待合 PR）/ 每日 PR 单月热力图（7 行 × 周列、‹ › 切月）/ 最近活动 5 条与 self_alarm 过滤 / "
+    print("board.py selftest OK: Linear 单主色、KPI 三宫格（花费+面积图、"
+          "待批准、待合 PR）/ 每日 PR 单月热力图（7 行 × 周列、上一月/下一月切月、"
+          "铺满面板）/ 最近活动 5 条与 self_alarm 过滤 / "
           "/events 筛选分页、状态分布条、近 30 天柱图、chips 计数、底部分页 / "
           "侧栏决定堆叠条、失败计数+入口、告警已恢复 / /approvals 决定占比条 / "
           "/spend 人民币汇总、逐日、最贵事件 / "

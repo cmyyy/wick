@@ -13,7 +13,7 @@ from .data import (
     connect_ro,
 )
 from .fmt import _parse_ts
-from .widgets import _event_badge, _progress_row_html, _subpage_html
+from .widgets import _event_badge, _ghost_button_html, _progress_row_html, _subpage_html
 
 EVENT_FILTERS = (
     ("all", "全部"),
@@ -170,13 +170,13 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
         + f' href="/events?st={key}">{label} {filter_counts.get(key, 0)}</a>'
         for key, label in EVENT_FILTERS
     )
-    prev_html = (
-        f'<a href="/events?st={st}&page={page - 1}">← 上一页</a>'
-        if page > 1 else '<span class="disabled">← 上一页</span>'
+    prev_html = _ghost_button_html(
+        "上一页",
+        f"/events?st={st}&page={page - 1}" if page > 1 else None,
     )
-    next_html = (
-        f'<a href="/events?st={st}&page={page + 1}">下一页 →</a>'
-        if page < pages else '<span class="disabled">下一页 →</span>'
+    next_html = _ghost_button_html(
+        "下一页",
+        f"/events?st={st}&page={page + 1}" if page < pages else None,
     )
     overview = (
         '<section class="panel" id="events-overview">'

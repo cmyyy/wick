@@ -7,7 +7,7 @@ from pathlib import Path
 from .data import _PR_NUMBER, _detail, _pr_state_data, _pr_url, _query, connect_ro
 from .fmt import _cny, _http_url, _local_time, _parse_ts
 from .theme import _CSS
-from .widgets import _event_badge
+from .widgets import _back_button_html, _event_badge
 
 def _kv_html(label: str, value_html: str) -> str:
     if not value_html:
@@ -230,7 +230,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
 </head>
 <body>
 <main>
-<p class="back"><a href="/">← 看板</a></p>
+<p class="back">{_back_button_html()}</p>
 {head}
 <div class="stack">
 {sections}

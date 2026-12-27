@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 import html
-import math
 from datetime import date, datetime, timedelta, timezone
 
 from .data import (
-    AUTO_APPROVE_SINCE,
     DECISION_DAYS,
     PROGRESS_LIMIT,
     PR_STATES_STALE,
@@ -14,7 +12,6 @@ from .data import (
     _PR_NUMBER,
     _approval_counts,
     _detail,
-    _human_decisions,
     _latest_alarm,
     _pr_inventory,
     _pr_state_data,
@@ -33,6 +30,21 @@ from .fmt import (
     _usd_cny_rate,
 )
 from .theme import _CSS
+
+
+def _ghost_button_html(label: str, href: str | None = None, title: str = "") -> str:
+    """Shared ghost pill button: an anchor when enabled, a grey span when not."""
+    safe_label = html.escape(label)
+    safe_title = f' title="{html.escape(title, quote=True)}"' if title else ""
+    if href is None:
+        return f'<span class="btn disabled"{safe_title}>{safe_label}</span>'
+    return (f'<a class="btn" href="{html.escape(href, quote=True)}"'
+            f'{safe_title}>{safe_label}</a>')
+
+
+def _back_button_html() -> str:
+    return _ghost_button_html("看板", "/")
+
 
 def _heartbeat_pill_html(conn: sqlite3.Connection | None) -> str:
     if conn is None:
@@ -189,7 +201,7 @@ def _approve_tile_html(conn: sqlite3.Connection | None) -> str:
     count = len(waiting)
     cls = "v waiting" if waiting else "v"
     out = [
-        '<div class="tile t-approve" id="approve">',
+        f'<div class="tile t-approve{" waiting" if waiting else ""}" id="approve">',
         '<a class="tile-link" href="/approvals" aria-label="查看全部审批"></a>',
         '<div class="k">等待你批准</div>',
         f'<div class="{cls}">{count}</div>',
@@ -218,7 +230,7 @@ def _approve_tile_html(conn: sqlite3.Connection | None) -> str:
             '<code>python src/cli.py approve &lt;id&gt;</code>　拒绝：'
             '<code>python src/cli.py reject &lt;id&gt;</code></div>'
         )
-    out.append('<div class="s muted more">查看全部 →</div>')
+    out.append('<div class="s muted more">查看全部</div>')
     out.append('</div>')
     return "\n".join(out)
 
@@ -436,7 +448,7 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         '<div class="heat-wrap">'
         '<div class="heat-cal">'
         f'<div class="heat-days">{day_labels}</div>'
-        f'<div class="heat-grid">{"".join(cells)}</div>'
+        f'<div class="heat-grid" style="--weeks:{weeks}">{"".join(cells)}</div>'
         '</div>'
         '</div>'
         '<div class="heat-side">'
@@ -455,7 +467,7 @@ def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
                 '<div class="k">待你合 PR</div>'
                 '<div class="v">0</div>'
                 '<p class="empty">还没有 PR 状态（等下次 poll）</p>'
-                '<div class="s muted more">查看全部 →</div></div>')
+                '<div class="s muted more">查看全部</div></div>')
 
     age_html = ""
     age_text = ""
@@ -521,13 +533,13 @@ def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
 
     if open_nums:
         return (
-            '<div class="tile t-merge" id="merge">\n'
+            '<div class="tile t-merge waiting" id="merge">\n'
             '<a class="tile-link" href="/prs" aria-label="查看全部 PR"></a>\n'
             '<div class="k">待你合 PR</div>\n'
             f'<div class="v">{len(open_nums)}</div>\n'
             f'{age_html}\n'
             + "\n".join(lines) + "\n" + latest_merged +
-            '\n<div class="s muted more">查看全部 →</div>\n</div>'
+            '\n<div class="s muted more">查看全部</div>\n</div>'
         )
     return (
         '<div class="tile t-merge" id="merge">\n'
@@ -537,70 +549,7 @@ def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
         '<div class="s">PR 都合了</div>\n'
         f'{age_html}\n'
         f'{latest_merged}\n'
-        '<div class="s muted more">查看全部 →</div>\n'
-        '</div>'
-    )
-
-
-def _acceptance_tile_html(conn: sqlite3.Connection | None,
-                          today: date | None = None) -> str:
-    """「验收目标」KPI tile: 30-day human-decision budget (#222, #230)."""
-    if today is None:
-        today = datetime.now().astimezone().date()
-    start = datetime.strptime(AUTO_APPROVE_SINCE, "%Y-%m-%d").date()
-    days = max(0, (today - start).days)
-    rolling = _human_decisions(conn)
-    since_decisions = 0
-    if conn is not None:
-        try:
-            import cli
-            start_local = datetime(start.year, start.month, start.day).astimezone()
-            since_iso = start_local.astimezone(timezone.utc).isoformat(timespec="seconds")
-            since_decisions = cli._human_decision_count(conn, since_iso)
-        except Exception:  # noqa: BLE001
-            since_decisions = 0
-    pre_launch = max(0, rolling - since_decisions)
-    met = since_decisions <= 10 and days >= 30
-    radius = 22
-    circumference = 2 * math.pi * radius
-    frac = max(0.0, min(1.0, days / 30.0))
-    offset = circumference * (1.0 - frac)
-    ring_label = f"{min(days, 30)}/30"
-    if days < 30:
-        span = f"第 {days} / 30 天 · 距窗口满还有 {30 - days} 天"
-    else:
-        span = f"第 {min(days, 30)} / 30 天"
-    if pre_launch == rolling:
-        debt = f"滚动 30 天 {rolling} 次为上线前旧账"
-    else:
-        debt = f"滚动 30 天 {rolling} 次（上线前旧账 {pre_launch} 次）"
-    if met:
-        status = '<div class="s ok">已达标</div>'
-    elif days >= 30:
-        status = '<div class="s muted">未达标</div>'
-    else:
-        status = ""
-    return (
-        '<div class="tile t-target" id="acceptance">\n'
-        '<div class="tiles-head">\n'
-        '<div>\n'
-        '<div class="k">验收目标</div>\n'
-        f'<div class="v">{since_decisions} '
-        '<span class="u">次人工决定</span></div>\n'
-        '</div>\n'
-        '<svg class="ring" width="56" height="56" viewBox="0 0 56 56">'
-        f'<circle cx="28" cy="28" r="{radius}" fill="none" '
-        'stroke="#1d2836" stroke-width="5"/>'
-        f'<circle cx="28" cy="28" r="{radius}" fill="none" '
-        'stroke="#e3b341" stroke-width="5" stroke-linecap="round" '
-        f'stroke-dasharray="{circumference:.1f}" '
-        f'stroke-dashoffset="{offset:.1f}" transform="rotate(-90 28 28)"/>'
-        f'<text x="28" y="32" text-anchor="middle">{ring_label}</text>'
-        '</svg>\n'
-        '</div>\n'
-        '<div class="s">30 天目标 ≤ 10 次</div>\n'
-        f'<div class="s muted">{html.escape(span)} · {html.escape(debt)}</div>\n'
-        f'{status}\n'
+        '<div class="s muted more">查看全部</div>\n'
         '</div>'
     )
 
@@ -611,7 +560,7 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
                 '<a class="tile-link" href="/spend" aria-label="查看花费历史"></a>'
                 '<div class="k">今日花费</div>'
                 '<p class="empty">（数据库不存在或无法只读打开）</p>'
-                '<div class="s muted more">查看历史 →</div></div>')
+                '<div class="s muted more">查看明细</div></div>')
     import cli
     import db
     import worker
@@ -673,12 +622,12 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
     svg = (
         '<svg class="spark" viewBox="0 0 260 40" preserveAspectRatio="none">'
         '<defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">'
-        '<stop offset="0" stop-color="#58a6ff" stop-opacity=".38"/>'
-        '<stop offset="1" stop-color="#58a6ff" stop-opacity="0"/>'
+        '<stop offset="0" stop-color="#7170ff" stop-opacity=".38"/>'
+        '<stop offset="1" stop-color="#7170ff" stop-opacity="0"/>'
         '</linearGradient></defs>'
         f'<path d="{area_d}" fill="url(#sg)"/>'
-        f'<path d="{line_d}" fill="none" stroke="#58a6ff" stroke-width="1.6"/>'
-        f'<circle cx="260" cy="{last_y:.1f}" r="3" fill="#58a6ff"/>'
+        f'<path d="{line_d}" fill="none" stroke="#7170ff" stroke-width="1.6"/>'
+        f'<circle cx="260" cy="{last_y:.1f}" r="3" fill="#7170ff"/>'
         '</svg>'
     )
     return (
@@ -692,7 +641,7 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
         f'<div class="s">{calls} 次调用 · {html.escape(tokens)} tokens · '
         f'近 7 天 ¥{week_cost * rate:.2f}</div>\n'
         f'{svg}\n'
-        '<div class="s muted more">查看历史 →</div>\n'
+        '<div class="s muted more">查看明细</div>\n'
         '</div>'
     )
 
@@ -739,7 +688,7 @@ def _decisions_html(conn: sqlite3.Connection | None) -> str:
     bar = _decision_bar_html(conn)
     if bar.startswith("<p "):
         return bar
-    return bar + '<a class="panel-more dec-more" href="/approvals">查看全部 →</a>'
+    return bar + '<a class="panel-more dec-more" href="/approvals">查看全部</a>'
 
 
 def _failures_html(conn: sqlite3.Connection | None) -> str:
@@ -775,7 +724,7 @@ def _failures_html(conn: sqlite3.Connection | None) -> str:
         '<div class="fail-stat">'
         f'<div class="v">{total}</div>'
         f'{recent}'
-        '<a class="panel-more fail-more" href="/events?st=failed">查看全部 →</a>'
+        '<a class="panel-more fail-more" href="/events?st=failed">查看全部</a>'
         '</div>'
     )
 
@@ -862,7 +811,7 @@ def _subpage_html(title: str, body: str, head_right: str = "") -> str:
 </head>
 <body>
 <main>
-<p class="back"><a href="/">← 看板</a></p>
+<p class="back">{_back_button_html()}</p>
 <div class="page-head"><h1>{html.escape(title)}</h1>{right}</div>
 {body}
 </main>
