@@ -115,7 +115,7 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
         f'<div class="body">{recent_body}</div></section>'
         '</div>'
     )
-    return _subpage_html("PR", body, head_right, crumb=True,
+    return _subpage_html("PR", body, head_right, active="prs", conn=conn,
                          main_class="prs-main")
 
 

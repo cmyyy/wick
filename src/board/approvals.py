@@ -72,7 +72,7 @@ def _approvals_page_html(conn: sqlite3.Connection | None) -> str:
         f'<div class="body">{recent_body}</div></section>'
         '</div>'
     )
-    return _subpage_html("审批", body)
+    return _subpage_html("审批", body, active="approvals", conn=conn)
 
 
 def render_approvals_page(db_path: Path | str) -> str:

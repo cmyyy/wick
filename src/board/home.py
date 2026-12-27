@@ -11,14 +11,13 @@ from .widgets import (
     _alarm_html,
     _decisions_html,
     _failures_html,
-    _heartbeat_pill_html,
     _merge_tile_html,
     _now_html,
-    _poll_pill_html,
     _pr_heatmap_html,
     _progress_html,
     _progress_total,
     _spend_tile_html,
+    _topbar_html,
 )
 
 def render_page(db_path: Path | str, month: str | None = None,
@@ -27,8 +26,8 @@ def render_page(db_path: Path | str, month: str | None = None,
     today_local = today or datetime.now().astimezone().date()
     conn = connect_ro(path)
     try:
-        heartbeat = _heartbeat_pill_html(conn)
-        poll = _poll_pill_html(conn)
+        rendered_at = datetime.now().strftime("%H:%M")
+        topbar = _topbar_html("home", conn, rendered_at)
         now = _now_html(conn)
         alarm_banner = _alarm_banner_html(conn)
         spend = _spend_tile_html(conn)
@@ -42,7 +41,6 @@ def render_page(db_path: Path | str, month: str | None = None,
     finally:
         if conn is not None:
             conn.close()
-    rendered_at = datetime.now().strftime("%H:%M:%S")
     decisions_panel = (
         '<section class="panel" id="decisions">\n'
         f'<h2>最近决定 · 近 {DECISION_DAYS} 天</h2>\n'
@@ -74,13 +72,7 @@ def render_page(db_path: Path | str, month: str | None = None,
 <style>{_CSS}</style>
 </head>
 <body>
-<header id="hdr">
-<span class="brand">wick</span>
-{heartbeat}
-<span class="sep">/</span>
-{poll}
-<span class="right">实时更新 · 更新于 {rendered_at}</span>
-</header>
+{topbar}
 <main id="main">
 {alarm_banner}
 {now}

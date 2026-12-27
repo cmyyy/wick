@@ -182,7 +182,7 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         f'<div class="body">{top_body}</div></section>'
         '</div>'
     )
-    return _subpage_html("花费", body, crumb=True)
+    return _subpage_html("花费", body, active="spend", conn=conn)
 
 
 def render_spend_page(db_path: Path | str, days: int = 30) -> str:

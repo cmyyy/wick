@@ -226,12 +226,12 @@ def _selftest() -> int:
             assert digest(data) == data_before, "有数据渲染改动了数据库文件"
 
             for marker in (
-                "实时更新 · 更新于",
-                '<span class="brand">wick</span>',
+                'class="updated">更新于 ',
+                'class="brand"><span class="brand-dot"></span>wick</span>',
                 "最近活动 · 最近 5 条", "今日花费", "最近决定 · 近 30 天",
                 "最近失败 · 近 30 天", "告警",
                 'new EventSource("/events")',
-                "worker alive", "心跳", "poll ok ·", "秒前",
+                "worker alive", "心跳",
                 "issue #10", "issue #11",
                 "补上只读看板", "等待批准的 PR 标题",
                 "失败的活", "正在跑", "排队的活",
@@ -272,19 +272,19 @@ def _selftest() -> int:
             assert "只读 · 数据变化即刷新" not in data_html
             assert 'class="foot"' not in data_html
 
-            assert data_html.count('href="/approvals"') == 1, data_html
-            assert data_html.count('href="/prs"') == 1
-            assert data_html.count('href="/spend"') == 1
+            # 顶部 tab + 面板入口各一份。
+            assert data_html.count('href="/approvals"') == 2, data_html
+            assert data_html.count('href="/prs"') == 2
+            assert data_html.count('href="/spend"') == 2
             assert data_html.count('href="/events?st=failed"') == 1
             assert 'class="tile-link" href="/spend"' in data_html
             assert data_html.count(">查看全部<") == 3
             assert "查看明细" in data_html
-            assert "--blue:#58a6ff" in _CSS
-            assert ".t-spend{background:rgba(113,112,255,.10)" in _CSS
-            assert "border-color:rgba(113,112,255,.28)" in _CSS
-            assert ".t-merge{background:rgba(88,166,255,.09)" in _CSS
-            assert "border-color:rgba(88,166,255,.25)" in _CSS
-            assert "box-shadow:inset 0 2px 0 var(--blue)" in _CSS
+            assert "--blue:#2563eb" in _CSS
+            assert ".t-spend{background:linear-gradient(135deg, rgba(91,91,214,.06), transparent 60%)" in _CSS
+            assert "border-left:3px solid var(--accent)" in _CSS
+            assert ".t-merge{background:linear-gradient(135deg, rgba(37,99,235,.06), transparent 60%)" in _CSS
+            assert "border-left:3px solid var(--blue)" in _CSS
             assert ".t-merge .v{color:var(--blue)}" in _CSS
             assert ".t-spend .v{color:var(--accent)}" in _CSS
             assert '.tile-link{' in _CSS
@@ -296,9 +296,15 @@ def _selftest() -> int:
             assert "等待你批准" not in data_html
             assert 'id="approve"' not in data_html
             assert data_html.count('<svg') == 1, "面积图应在"
-            assert "--bg:#08090a" in _CSS
+            assert "html{color-scheme:light}" in _CSS
+            assert "--bg:#f6f7f9" in _CSS
+            assert "--panel:#ffffff" in _CSS
+            assert "--accent-soft:#eef0ff" in _CSS
+            for gone in ("#08090a", "#0f1011", "#191a1b", "#28282c",
+                         "rgba(255,255,255,", "color-scheme:dark"):
+                assert gone not in _CSS, gone
             assert "repeat(2,minmax(0,1fr))" in _CSS
-            assert "--accent:#7170ff" in _CSS
+            assert "--accent:#5b5bd6" in _CSS
             assert "max-width:1360px" in _CSS
             assert "@keyframes pulse" in _CSS
             assert "@keyframes update-flash" in _CSS
@@ -343,15 +349,15 @@ def _selftest() -> int:
             assert not re.search(r"<b>\d{2}-\d{2} \d{2}:\d{2}</b>", data_html)
             assert re.search(r'<time class="when"[^>]*data-rel[^>]*>[^<]+</time>',
                              data_html), "进度行时间应只显示相对时间"
-            # 徽章按深色底重新配色：.pr（琥珀）与 .merged（灰蓝）不共用一套。
-            assert ".badge.pr{color:var(--warn)" in _CSS
-            assert "background:rgba(198,144,38,.12)" in _CSS
-            assert ".badge.merged{color:#b0b6c3" in _CSS
-            assert "background:rgba(176,182,195,.10)" in _CSS
-            assert "height:20px" in _CSS and "min-width:58px" in _CSS
+            # 徽章浅色底配色：pr/wait 琥珀、merged 灰、fail 红、run 紫。
+            assert ".badge.pr{color:#92400e;background:#fef3c7" in _CSS
+            assert ".badge.wait{color:#92400e;background:#fef3c7" in _CSS
+            assert ".badge.merged{color:#475569;background:#f1f5f9" in _CSS
+            assert ".badge.fail{color:#b91c1c;background:#fee2e2" in _CSS
+            assert ".badge.run{color:#4f46e5;background:#eef0ff" in _CSS
+            assert "height:20px" in _CSS and "min-width:64px" in _CSS
             assert ".row .badge{width:100%}" in _CSS
             assert re.search(r'data-beat="[^"]+">[^<]*秒<', data_html), data_html
-            assert re.search(r'data-ok-age="[^"]+">[^<]*秒前<', data_html), data_html
             for js_unit in ('" 秒"', '" 分钟"', '" 小时"', '" 秒前"',
                             '" 分钟前"', '" 小时前"'):
                 assert js_unit in data_html, (js_unit, data_html)
@@ -406,11 +412,11 @@ def _selftest() -> int:
             assert '<span style="grid-row:1">一</span>' in heat_block, heat_block
             assert '<span style="grid-row:3">三</span>' in heat_block, heat_block
             assert '<span style="grid-row:5">五</span>' in heat_block, heat_block
-            assert ".heat-cell.lv0{background:#161b22}" in _CSS
-            assert ".heat-cell.lv1{background:#0e4429}" in _CSS
-            assert ".heat-cell.lv2{background:#006d32}" in _CSS
-            assert ".heat-cell.lv3{background:#26a641}" in _CSS
-            assert ".heat-cell.lv4{background:#39d353}" in _CSS
+            assert ".heat-cell.lv0{background:#ebedf0}" in _CSS
+            assert ".heat-cell.lv1{background:#9be9a8}" in _CSS
+            assert ".heat-cell.lv2{background:#40c463}" in _CSS
+            assert ".heat-cell.lv3{background:#30a14e}" in _CSS
+            assert ".heat-cell.lv4{background:#216e39}" in _CSS
             assert "grid-auto-flow:column" in _CSS
             assert "grid-template-rows:repeat(7,minmax(0,1fr))" in _CSS
             assert "grid-auto-columns:minmax(0,1fr)" in _CSS
@@ -523,12 +529,13 @@ def _selftest() -> int:
             open_aside = open_page.split("<aside>", 1)[1]
             assert open_aside.index('id="alarm"') < open_aside.index('id="decisions"'), \
                 "未恢复告警应排在右栏第一"
-            assert ".alarm.open{background:rgba(229,83,75,.10)" in _CSS
+            assert ".alarm.open{background:var(--bad-soft)" in _CSS
 
             detail_html = render_event_page(data, e_pr)
             assert detail_html is not None
             for marker in (
-                'class="btn" href="/">看板</a>', 'href="/"',
+                'class="tab" aria-current="page" href="/events">活动</a>',
+                'href="/"',
                 "#10 有 PR 那条", ">已提 PR<",
                 'href="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242</a>",
@@ -667,7 +674,7 @@ def _selftest() -> int:
             # #232: GET /approvals 列出等待中（带 approve 命令）与最近已决.
             approvals_html = render_approvals_page(data)
             for marker in ("<h1>审批</h1>", 'href="/"',
-                           'class="btn" href="/">看板</a>',
+                           'class="tab" aria-current="page" href="/approvals">审批</a>',
                            "等待中的", "最近的",
                            "近 30 天决定占比", 'class="dec-bar"',
                            'class="dec-seg auto"', 'class="dec-seg human"',
@@ -684,9 +691,8 @@ def _selftest() -> int:
 
             # #232: GET /prs 列出开着（锚 PR url）与最近合并/关闭.
             prs_html = render_prs_page(data)
-            for marker in ("<h1>PR</h1>", 'class="crumbs"',
-                           '<a href="/">看板</a>',
-                           'class="sep">/</span><span>PR</span>',
+            for marker in ("<h1>PR</h1>",
+                           'class="tab" aria-current="page" href="/prs">PR</a>',
                            "PR 状态更新于", "开着的（待你合）",
                            "最近合并 / 关闭",
                            "PR #4242 · #10 有 PR 那条 · 待你合",
@@ -704,8 +710,8 @@ def _selftest() -> int:
             # 逐日表格；人民币换算可调。
             spend_html = render_spend_page(data)
             today_spend = datetime.now().astimezone().date()
-            for marker in ("<h1>花费</h1>", 'class="crumbs"',
-                           '<a href="/">看板</a>',
+            for marker in ("<h1>花费</h1>",
+                           'class="tab" aria-current="page" href="/spend">花费</a>',
                            f"{(today_spend - timedelta(days=29)):%m-%d} ~ "
                            f"{today_spend:%m-%d}",
                            'class="spend-range"',
@@ -734,7 +740,7 @@ def _selftest() -> int:
             spent_block = spend_html.split("最贵 10 个事件", 1)[1]
             assert "≈ $" not in spent_block, spent_block
             assert "<td>{}</td>".format(today_spend.strftime("%m-%d")) in spend_html
-            assert "2026-" not in spend_html, spend_html
+            assert "2026-" not in spend_html.split("<main", 1)[1], spend_html
             assert "汇总" not in spend_html, spend_html
             assert "id=\"spend-summary\"" not in spend_html, spend_html
             assert '<div class="spend-yaxis">' in spend_html, spend_html
@@ -917,8 +923,8 @@ def _selftest() -> int:
             assert "刚刚" in data_html and "天前" in data_html, "缺少相对时间"
             assert re.search(r'<time[^>]*\bdata-rel\b[^>]*>', data_html), \
                 "相对时间元素缺少 data-rel 属性"
-            assert 'data-beat="' in data_html and 'data-ok-age="' in data_html, \
-                "心跳/poll 时间缺少可重算的绝对时间属性"
+            assert 'data-beat="' in data_html, \
+                "心跳时间缺少可重算的绝对时间属性"
             low = data_html.lower()
             assert "http-equiv=\"refresh\"" not in low, "页面不该再有 meta refresh"
             assert "30 秒" not in data_html, "文案里不该残留「30 秒」"
@@ -1007,7 +1013,7 @@ def _selftest() -> int:
                 for marker in ("#10 有 PR 那条", "判定 auto", "只读了看板代码",
                                "12/12", 'href="https://github.com/cmyyy/wick/pull/4242"',
                                "PR #4242", "第一行摘要", 'class="diff-bar"',
-                               'class="btn" href="/">看板</a>'):
+                               'class="tab" aria-current="page" href="/events">活动</a>'):
                     assert marker in detail_body, (marker, detail_body)
                 hc.request("GET", "/approvals")
                 approvals_resp = hc.getresponse()
@@ -1015,7 +1021,7 @@ def _selftest() -> int:
                 assert approvals_resp.status == 200, approvals_resp.status
                 assert approvals_resp.getheader("Content-Type", "").startswith("text/html")
                 for marker in ("审批", "等待中的", "最近的",
-                               'class="btn" href="/">看板</a>',
+                               'class="tab" aria-current="page" href="/approvals">审批</a>',
                                f"#{aid_wait} · 提 PR · 等待批准的标题",
                                f"python src/cli.py approve {aid_wait}"):
                     assert marker in approvals_body, (marker, approvals_body)
@@ -1025,7 +1031,7 @@ def _selftest() -> int:
                 assert prs_resp.status == 200, prs_resp.status
                 assert prs_resp.getheader("Content-Type", "").startswith("text/html")
                 for marker in ("PR", "没有待合的 PR", "最近合并 / 关闭",
-                               'class="crumbs"'):
+                               'class="tab" aria-current="page" href="/prs">PR</a>'):
                     assert marker in prs_body, (marker, prs_body)
                 hc.request("GET", "/spend")
                 spend_resp = hc.getresponse()
@@ -1033,7 +1039,7 @@ def _selftest() -> int:
                 assert spend_resp.status == 200, spend_resp.status
                 assert spend_resp.getheader("Content-Type", "").startswith("text/html")
                 for marker in ("花费", "每日花费 · 近 30 天", "最贵 10 个事件",
-                               "¥", 'class="crumbs"',
+                               "¥", 'class="tab" aria-current="page" href="/spend">花费</a>',
                                'class="spend-chart"', 'class="spend-yaxis"',
                                'class="spend-table"'):
                     assert marker in spend_body, (marker, spend_body)
@@ -1065,7 +1071,8 @@ def _selftest() -> int:
                 ev_body = ev_resp.read().decode("utf-8")
                 assert ev_resp.status == 200, ev_resp.status
                 assert ev_resp.getheader("Content-Type", "").startswith("text/html")
-                for marker in ("<h1>活动</h1>", 'class="btn" href="/">看板</a>',
+                for marker in ("<h1>活动</h1>",
+                               'class="tab" aria-current="page" href="/events">活动</a>',
                                "失败的活",
                                '<a class="on" href="/events?st=failed">失败 4</a>',
                                "共 4 条 · 第 1 / 1 页"):
@@ -1223,6 +1230,20 @@ def _selftest() -> int:
             events_empty = render_events_page(data, "waiting", 1)
             assert "没有符合条件的记录" in events_empty, events_empty
             assert "共 0 条 · 第 1 / 1 页" in events_empty
+
+            # #266: six pages share the topbar; each highlights its own tab
+            # with aria-current="page", and the old back/crumb chrome is gone.
+            for name, page, href, label in (
+                ("home", data_html, "/", "总览"),
+                ("events", events_p1, "/events", "活动"),
+                ("event", detail_html, "/events", "活动"),
+                ("spend", spend_html, "/spend", "花费"),
+                ("prs", prs_html, "/prs", "PR"),
+                ("approvals", approvals_html, "/approvals", "审批"),
+            ):
+                assert f'aria-current="page" href="{href}">{label}</a>' in page, name
+                assert 'class="crumbs"' not in page, name
+                assert 'class="btn" href="/">看板</a>' not in page, name
 
             # No arrow glyphs anywhere in rendered HTML; navigation uses buttons.
             for name, page in (("missing", missing_html), ("empty", empty_html),
