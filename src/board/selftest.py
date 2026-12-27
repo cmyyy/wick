@@ -122,6 +122,8 @@ def _selftest() -> int:
             conn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
                          (dbmod.now(), did_sent))
             dbmod.add_delivery(conn, e_pr, "长" * 250)
+            dbmod.add_delivery(conn, e_pr, "额外投递一")
+            dbmod.add_delivery(conn, e_pr, "额外投递二")
             conn.commit()
 
             e_wait, _ = dbmod.enqueue(conn, "github_issue", "cmyyy/wick#11",
@@ -494,23 +496,36 @@ def _selftest() -> int:
                 "#10 有 PR 那条", ">已提 PR<",
                 'href="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242</a>",
-                "基本", "判定与审批", "改动", "摘要", "投递", "原文",
-                f"#{e_pr}", "来源类型", "GitHub issue", "来源", "cmyyy/wick#10",
-                "状态", "已完成", "尝试次数", "创建", "更新",
-                "0.12", "2 次调用", "1234 tokens",
-                f"#{aid_pr}", "动作", "提 PR", "已批准",
-                "判定", "auto · 改动小而可逆",
-                "复核", "只读了看板代码",
-                "自检", "12/12", "决定于", "执行于",
-                "文件", "src/board.py", "README.md", "改动", "+12/-3",
-                "提交", "abc123", "PR 标题", "补上只读看板",
-                "分支", "wick/issue-10", "链接",
-                "第一行摘要", "第二行摘要",
+                # #253: 数字条 + chips，不再有「基本」kv 块。
+                'class="ev-stats"', "花费", "¥0.86", "≈ $0.12",
+                "调用", ">2<", "tokens", "1.2k", "耗时",
+                'class="chips ev-chips"', 'class="chip"',
+                "来源 GitHub issue", f"#{e_pr}", "尝试 1 次", "创建 ", "更新 ",
+                # 判定 chips + 折叠的复核理由全文。
+                "判定 auto", 'title="改动小而可逆"',
+                "复核 auto", 'title="只读了看板代码"', "自检 12/12",
+                "<details", "<summary>复核理由</summary>",
+                "<p>只读了看板代码</p>",
+                # GitHub 风格 diff bar + 文件 + commit/branch。
+                'class="diff-bar"', 'class="diff-seg add"',
+                'class="diff-seg del"', ">+12<", ">-3<",
+                'aria-label="改动 +12/-3"',
+                "src/board.py", "README.md",
+                "提交", "abc123", "分支", "wick/issue-10",
+                # 摘要默认折叠，summary 显示首行。
+                "<summary>第一行摘要</summary>", "第二行摘要",
                 'class="dump"',
+                # 投递：最多 3 条 + 其余进 details；原文是链接 chip。
                 "已提 PR #4242", "sent",
+                "<summary>其余 1 条投递</summary>",
+                'class="chip link-chip"', ">GitHub issue</a>",
                 "https://github.com/cmyyy/wick/issues/10",
             ):
                 assert marker in detail_html, (marker, detail_html)
+            assert "基本" not in detail_html, "详情页不该再有「基本」kv 块"
+            assert 'class="kv"' not in detail_html
+            assert '<section class="panel"' not in detail_html, "详情页不该满屏卡片"
+            assert "<details open" not in detail_html, "details 默认收起"
             assert "长" * 201 not in detail_html, "投递 body 应截到 200 字"
             assert "长" * 200 in detail_html
             for raw in (">source_type<", ">source_id<", ">status<", ">attempts<",
@@ -909,9 +924,9 @@ def _selftest() -> int:
                 detail_body = detail_resp.read().decode("utf-8")
                 assert detail_resp.status == 200, detail_resp.status
                 assert detail_resp.getheader("Content-Type", "").startswith("text/html")
-                for marker in ("#10 有 PR 那条", "判定与审批", "只读了看板代码",
+                for marker in ("#10 有 PR 那条", "判定 auto", "只读了看板代码",
                                "12/12", 'href="https://github.com/cmyyy/wick/pull/4242"',
-                               "PR #4242", "第一行摘要",
+                               "PR #4242", "第一行摘要", 'class="diff-bar"',
                                'class="btn" href="/">看板</a>'):
                     assert marker in detail_body, (marker, detail_body)
                 hc.request("GET", "/approvals")

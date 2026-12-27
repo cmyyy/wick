@@ -260,21 +260,66 @@ a.row:hover{text-decoration:none}
 a.list-row{display:block;color:inherit;text-decoration:none}
 a.list-row:hover{background:rgba(255,255,255,.03);text-decoration:none}
 .list-row .row-main{overflow-wrap:anywhere}
-.ev-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px}
-.ev-head h1{margin:0;font-size:18px;font-weight:650}
+.ev-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 14px}
+.ev-head h1{margin:0;font-size:20px;font-weight:650}
 .stack{display:flex;flex-direction:column;gap:16px}
-.kv{display:grid;grid-template-columns:96px minmax(0,1fr);gap:10px;
-  padding:5px 0;font-size:13px;align-items:baseline}
-.kv .k{color:var(--muted)}
-.kv .v{overflow-wrap:anywhere;min-width:0}
+.chip{display:inline-flex;align-items:center;gap:4px;font-size:12.5px;
+  padding:2px 9px;border-radius:999px;border:1px solid var(--line);
+  background:rgba(255,255,255,.02);color:var(--ink2);white-space:nowrap}
+a.chip{text-decoration:none}
+a.chip:hover{border-color:rgba(113,112,255,.45);color:var(--ink);text-decoration:none}
+.chip.pr-chip{color:var(--accent);border-color:rgba(113,112,255,.35)}
+.code-chip{display:inline-block;font-family:var(--mono);font-size:12px;
+  padding:1px 6px;border-radius:4px;border:1px solid var(--line);
+  background:rgba(255,255,255,.04);color:var(--ink2)}
+.ev-stats{display:flex;flex-wrap:wrap;align-items:stretch;gap:0;
+  border-top:1px solid var(--line);border-bottom:1px solid var(--line);
+  padding:12px 0}
+.ev-stat{padding:0 24px;border-left:1px solid var(--line);min-width:110px}
+.ev-stat:first-child{border-left:0;padding-left:0}
+.ev-stat .k{font-size:12px;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--muted);font-weight:600}
+.ev-stat .v{font-size:24px;font-weight:700;line-height:1.2;
+  font-family:var(--mono);margin-top:2px}
+.ev-stat .u{font-size:12px;font-weight:500;color:var(--muted);
+  font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+.ev-chips{display:flex;flex-wrap:wrap;gap:6px;padding:10px 0 2px}
+.chips.ev-chips{padding:10px 0 2px}
+.ev-sections{display:flex;flex-direction:column;gap:0}
+.ev-sec{border-top:1px solid var(--line);padding:14px 0 16px}
+.ev-sec h2{margin:0 0 8px;font-size:12px;letter-spacing:.12em;
+  text-transform:uppercase;font-weight:600;color:var(--muted)}
+.ev-sec-body{font-size:13px}
+.fold{margin:8px 0 0;font-size:12.5px;color:var(--ink2)}
+.fold summary{cursor:pointer;color:var(--muted);font-size:12.5px}
+.fold summary:hover{color:var(--ink)}
+.fold-body{margin-top:8px}
+.fold-body p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+.diff-wrap{display:flex;align-items:center;gap:10px;margin:2px 0 10px}
+.diff-bar{display:flex;height:9px;border-radius:4px;overflow:hidden;
+  background:rgba(255,255,255,.06);flex:1;min-width:80px}
+.diff-seg{display:block;height:100%;min-width:4px}
+.diff-seg.add{background:var(--ok)}
+.diff-seg.del{background:var(--bad)}
+.diff-counts{display:flex;gap:8px;font-family:var(--mono);font-size:12px;
+  font-weight:600;white-space:nowrap}
+.diff-add{color:var(--ok)}
+.diff-del{color:var(--bad)}
 .dump{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;
   font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
-.files{margin:0;padding-left:18px;font-family:var(--mono);font-size:12px;
-  overflow-wrap:anywhere}
-.delivery{padding:8px 0;border-top:1px solid var(--line);font-size:12.5px}
-.delivery:first-child{border-top:0}
-.delivery .dmeta{color:var(--muted);font-size:12px;margin-bottom:2px}
-.delivery .dbody{white-space:pre-wrap;overflow-wrap:anywhere}
+.files{margin:0 0 8px;padding-left:16px;font-family:var(--mono);font-size:12px;
+  color:var(--ink2);overflow-wrap:anywhere;line-height:1.6}
+.file-line{font-family:var(--mono);font-size:12px;color:var(--ink2);
+  margin:0 0 8px;overflow-wrap:anywhere}
+.change-meta-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;
+  font-size:12.5px;color:var(--muted)}
+.branch{font-family:var(--mono);font-size:12px;color:var(--dim)}
+.delivery-line{display:grid;grid-template-columns:84px 52px minmax(0,1fr);
+  gap:8px;align-items:baseline;padding:5px 0;font-size:12.5px}
+.delivery-line .dtime{color:var(--dim);font-family:var(--mono);font-size:12px}
+.delivery-line .dstatus{color:var(--muted);font-size:12px}
+.delivery-line .dtext{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  min-width:0;color:var(--ink2)}
 
 @keyframes update-flash{
   0%{background-color:rgba(113,112,255,.08)}
