@@ -233,6 +233,29 @@ def _clip(text: str, limit: int) -> str:
     return flat[: limit - 1] + "…"
 
 
+DEFAULT_USD_CNY = 7.2
+
+
+def _usd_cny_rate() -> float:
+    """USD→CNY display rate from WICK_USD_CNY; invalid values fall back to 7.2."""
+    raw = os.environ.get("WICK_USD_CNY")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_USD_CNY
+    try:
+        rate = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_USD_CNY
+    if not math.isfinite(rate) or rate <= 0:
+        return DEFAULT_USD_CNY
+    return rate
+
+
+def _cny(usd: float, rate: float | None = None) -> str:
+    if rate is None:
+        rate = _usd_cny_rate()
+    return f"¥{float(usd or 0) * rate:.2f}"
+
+
 def _split_label(line: str) -> tuple[str, str]:
     parts = line.split(None, 1)
     if len(parts) == 2:
@@ -767,12 +790,15 @@ def _acceptance_tile_html(conn: sqlite3.Connection | None,
 def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
     if conn is None:
         return ('<div class="tile t-spend" id="spend">'
+                '<a class="tile-link" href="/spend" aria-label="查看花费历史"></a>'
                 '<div class="k">今日花费</div>'
-                '<p class="empty">（数据库不存在或无法只读打开）</p></div>')
+                '<p class="empty">（数据库不存在或无法只读打开）</p>'
+                '<div class="s muted more">查看历史 →</div></div>')
     import cli
     import db
     import worker
 
+    rate = _usd_cny_rate()
     today = db.spend_since(conn, db.day_cutoff())
     week_cutoff = ((datetime.now(timezone.utc) - timedelta(days=7))
                    .isoformat(timespec="seconds"))
@@ -784,7 +810,7 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
     if state is not None:
         spent = float(state["spent"])
         cap = float(state["budget"])
-        cap_text = cli._fmt_cap(state["amount"], state["currency"])
+        cap_text = f"¥{cap * rate:.2f}"
     else:
         spent = float(today["cost"] or 0)
         cap = 0.0
@@ -839,13 +865,16 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
     )
     return (
         '<div class="tile t-spend" id="spend">\n'
+        '<a class="tile-link" href="/spend" aria-label="查看花费历史"></a>\n'
         '<div class="k">今日花费</div>\n'
-        f'<div class="v">${spent:.2f} '
+        f'<div class="v">¥{spent * rate:.2f} '
+        f'<span class="u">≈ ${spent:.2f}</span> '
         f'<span class="u">/ {html.escape(cap_text)} 上限</span></div>\n'
         f'<div class="progress"><i style="width:{pct:.1f}%"></i></div>\n'
         f'<div class="s">{calls} 次调用 · {html.escape(tokens)} tokens · '
-        f'近 7 天 ${week_cost:.2f}</div>\n'
+        f'近 7 天 ¥{week_cost * rate:.2f}</div>\n'
         f'{svg}\n'
+        '<div class="s muted more">查看历史 →</div>\n'
         '</div>'
     )
 
@@ -1092,7 +1121,8 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
     ]
     cost_bits = []
     if row["cost_usd"] is not None:
-        cost_bits.append(f"${float(row['cost_usd']):.2f}")
+        usd = float(row["cost_usd"])
+        cost_bits.append(f"{_cny(usd)}（≈ ${usd:.2f}）")
     if row["api_calls"] is not None:
         cost_bits.append(f"{int(row['api_calls'])} 次调用")
     if row["total_tokens"] is not None:
@@ -1421,6 +1451,120 @@ def render_prs_page(db_path: Path | str) -> str:
             conn.close()
 
 
+def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
+    if days not in (7, 30, 90):
+        days = 30
+    import db
+    rate = _usd_cny_rate()
+    now = datetime.now(timezone.utc)
+
+    def window(cutoff: str):
+        if conn is None:
+            return {"cost": 0.0, "calls": 0, "tokens": 0, "runs": 0}
+        try:
+            return db.spend_since(conn, cutoff)
+        except sqlite3.Error:
+            return {"cost": 0.0, "calls": 0, "tokens": 0, "runs": 0}
+
+    today = window(db.day_cutoff())
+    week = window((now - timedelta(days=7)).isoformat(timespec="seconds"))
+    month = window((now - timedelta(days=30)).isoformat(timespec="seconds"))
+    total = window("")
+
+    def summary_line(label: str, row) -> str:
+        usd = float(row["cost"] or 0)
+        return (f'<div class="list-row"><span class="row-main">'
+                f'{html.escape(label)} · {_cny(usd, rate)} '
+                f'<span class="u">≈ ${usd:.2f}</span></span></div>')
+
+    summary_body = "\n".join((
+        summary_line("今日", today),
+        summary_line("近 7 天", week),
+        summary_line("近 30 天", month),
+        summary_line("累计", total),
+    ))
+
+    daily_cutoff = (now - timedelta(days=days)).isoformat(timespec="seconds")
+    daily_rows = []
+    if conn is not None:
+        rows = _query(
+            conn,
+            "SELECT id, updated_at, cost_usd, api_calls, total_tokens FROM events "
+            "WHERE status IN ('done','failed') AND updated_at >= ? "
+            "ORDER BY updated_at DESC, id DESC",
+            (daily_cutoff,),
+        )
+        by_day: dict[str, dict] = {}
+        for row in rows:
+            ts = _parse_ts(row["updated_at"])
+            if ts is None:
+                continue
+            day = ts.astimezone().date().isoformat()
+            bucket = by_day.setdefault(day, {"cost": 0.0, "calls": 0, "tokens": 0})
+            bucket["cost"] += float(row["cost_usd"] or 0)
+            bucket["calls"] += int(row["api_calls"] or 0)
+            bucket["tokens"] += int(row["total_tokens"] or 0)
+        for day in sorted(by_day, reverse=True):
+            bucket = by_day[day]
+            if bucket["cost"] <= 0:
+                continue
+            daily_rows.append(
+                f'<div class="list-row">{day} · {_cny(bucket["cost"], rate)} · '
+                f'{bucket["calls"]} 次调用 · {bucket["tokens"]} tokens</div>')
+    daily_body = "\n".join(daily_rows) if daily_rows else \
+        '<p class="empty">（最近窗口内暂无花费）</p>'
+
+    top_rows = _query(
+        conn,
+        "SELECT id, source_id, payload, cost_usd FROM events "
+        "WHERE status IN ('done','failed') AND cost_usd IS NOT NULL AND cost_usd > 0 "
+        "ORDER BY cost_usd DESC, id DESC LIMIT 10",
+    )
+    top_html = []
+    for row in top_rows:
+        usd = float(row["cost_usd"] or 0)
+        payload = _detail(row["payload"])
+        number = payload.get("number")
+        label = f"#{number}" if number is not None else f"#{row['id']}"
+        title = str(payload.get("title") or row["source_id"] or "（无标题）").strip()
+        title = _clip(title, 40)
+        inner = (
+            f'<span class="row-main">{_cny(usd, rate)} '
+            f'<span class="u">≈ ${usd:.2f}</span> · '
+            f'{html.escape(label)} · {html.escape(title)}</span>')
+        top_html.append(
+            f'<a class="list-row" href="/event?id={row["id"]}">{inner}</a>')
+    top_body = "\n".join(top_html) if top_html else \
+        '<p class="empty">（暂无花费记录）</p>'
+
+    body = (
+        '<div class="stack">'
+        '<p class="back">窗口：'
+        '<a href="/spend?days=7">7 天</a> · '
+        '<a href="/spend?days=30">30 天</a> · '
+        '<a href="/spend?days=90">90 天</a></p>'
+        '<section class="panel"><h2>汇总</h2>'
+        f'<div class="body">{summary_body}</div></section>'
+        f'<section class="panel"><h2>逐日 · 最近 {days} 天</h2>'
+        f'<div class="body">{daily_body}</div></section>'
+        '<section class="panel"><h2>最贵 10 个事件</h2>'
+        f'<div class="body">{top_body}</div></section>'
+        '</div>'
+    )
+    return _subpage_html("花费", body, f"窗口 {days} 天")
+
+
+def render_spend_page(db_path: Path | str, days: int = 30) -> str:
+    if days not in (7, 30, 90):
+        days = 30
+    conn = connect_ro(Path(db_path))
+    try:
+        return _spend_page_html(conn, days)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 _CSS = """
 :root{
   --bg:#090d12; --panel:#101722; --panel2:#0d131c; --line:#1d2836; --line2:#253344;
@@ -1500,6 +1644,7 @@ main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24p
   box-shadow:0 0 12px rgba(88,166,255,.55)}
 .t-target{box-shadow:inset 0 2px 0 rgba(227,179,65,.7), 0 0 24px rgba(227,179,65,.05)}
 .t-target .v{color:var(--amber)}
+.t-spend{box-shadow:inset 0 2px 0 rgba(88,166,255,.7), 0 0 24px rgba(88,166,255,.05)}
 .t-spend .v{color:var(--blue)}
 .t-approve{box-shadow:inset 0 2px 0 rgba(63,185,80,.7), 0 0 24px rgba(63,185,80,.05)}
 .t-approve .v{color:var(--green)}
@@ -1822,6 +1967,19 @@ class BoardHandler(BaseHTTPRequestHandler):
             page = render_prs_page(getattr(self.server, "db_path", DEFAULT_DB))
             self._send_html(page)
             return
+        if path == "/spend":
+            params = parse_qs(parts.query)
+            raw_days = (params.get("days") or ["30"])[0]
+            try:
+                days = int(raw_days)
+            except (TypeError, ValueError):
+                days = 30
+            if days not in (7, 30, 90):
+                days = 30
+            page = render_spend_page(
+                getattr(self.server, "db_path", DEFAULT_DB), days)
+            self._send_html(page)
+            return
         if path not in ("/", ""):
             self.send_error(404, "not found")
             return
@@ -1907,7 +2065,9 @@ def _selftest() -> int:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
     original_daily = os.environ.get("WICK_DAILY_BUDGET")
+    original_usd_cny = os.environ.get("WICK_USD_CNY")
     os.environ["WICK_DAILY_BUDGET"] = "5"
+    os.environ.pop("WICK_USD_CNY", None)
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td)
@@ -2168,9 +2328,10 @@ def _selftest() -> int:
                 f"python src/cli.py approve {aid_wait}",
                 "python src/cli.py approve &lt;id&gt;",
                 # Spend tile: bar, calls/tokens/week, 7-day SVG area chart.
-                '<div class="v">$0.12 <span class="u">/ $5.00 上限</span></div>',
-                "/ $5.00 上限",
-                "2 次调用 · 1.2k tokens · 近 7 天 $0.62",
+                '<div class="v">¥0.86 <span class="u">≈ $0.12</span> '
+                '<span class="u">/ ¥36.00 上限</span></div>',
+                "/ ¥36.00 上限",
+                "2 次调用 · 1.2k tokens · 近 7 天 ¥4.46",
                 'style="width:2.4%"',
                 '<svg class="spark"',
                 '<linearGradient id="sg"',
@@ -2196,7 +2357,11 @@ def _selftest() -> int:
 
             assert data_html.count('href="/approvals"') == 1
             assert data_html.count('href="/prs"') == 1
+            assert data_html.count('href="/spend"') == 1
+            assert 'class="tile-link" href="/spend"' in data_html
             assert data_html.count("查看全部 →") == 2
+            assert "查看历史 →" in data_html
+            assert ".t-spend{box-shadow:inset 0 2px 0 rgba(88,166,255,.7)" in _CSS
             assert '.tile-link{' in _CSS
             assert data_html.count('<div class="tile t-target"') == 1
             assert data_html.count('<div class="tile t-spend"') == 1
@@ -2325,6 +2490,60 @@ def _selftest() -> int:
                            "PR #205 · 已合并", "PR #214 · 已关闭"):
                 assert marker in prs_html, (marker, prs_html)
             assert "没有 —— PR 都合了" not in prs_html
+            # #234: GET /spend 汇总 / 逐日 / 最贵事件，人民币换算可调。
+            spend_html = render_spend_page(data)
+            for marker in ("<h1>花费</h1>", 'href="/"', "← 看板",
+                           "窗口 30 天", "汇总", "今日", "近 7 天",
+                           "近 30 天", "累计", "逐日 · 最近 30 天",
+                           "最贵 10 个事件", "¥0.86", "≈ $0.12",
+                           "¥4.46", "1234 tokens", "2 次调用",
+                           f'href="/event?id={e_pr}"', "#10 · 有 PR 那条"):
+                assert marker in spend_html, (marker, spend_html)
+            assert "<form" not in spend_html.lower()
+            assert "<button" not in spend_html.lower()
+
+            # WICK_USD_CNY changes both the spend page and the tile; invalid
+            # values fall back to 7.2.
+            os.environ["WICK_USD_CNY"] = "10"
+            spend_rate = render_spend_page(data)
+            assert "¥1.20" in spend_rate and "≈ $0.12" in spend_rate, spend_rate
+            rate_tile = render_page(data)
+            assert "¥1.20" in rate_tile and "/ ¥50.00 上限" in rate_tile, rate_tile
+            os.environ["WICK_USD_CNY"] = "not-a-number"
+            spend_fallback = render_spend_page(data)
+            assert "¥0.86" in spend_fallback, spend_fallback
+            os.environ.pop("WICK_USD_CNY", None)
+
+            # ?days=7 drops the 10-day-old row; unsupported values fall back
+            # to the 30-day window (7 / 30 / 90 are the allowed values).
+            spend_days_db = root / "spend-days.db"
+            sconn = dbmod.connect(spend_days_db)
+            ten_days_ago = datetime.now(timezone.utc) - timedelta(days=10)
+            stamp10 = ten_days_ago.isoformat(timespec="seconds")
+            sconn.execute(
+                "INSERT INTO events (dedupe_key, source_type, source_id, payload, "
+                "status, created_at, updated_at, cost_usd, api_calls, total_tokens) "
+                "VALUES ('spend-10d', 'manual', '十天前', '{}', 'done', ?, ?, 1.0, 3, 100)",
+                (stamp10, stamp10),
+            )
+            today_stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            sconn.execute(
+                "INSERT INTO events (dedupe_key, source_type, source_id, payload, "
+                "status, created_at, updated_at, cost_usd, api_calls, total_tokens) "
+                "VALUES ('spend-today', 'manual', '今天', '{}', 'done', ?, ?, 0.12, 1, 50)",
+                (today_stamp, today_stamp),
+            )
+            sconn.commit()
+            sconn.close()
+            day10 = ten_days_ago.astimezone().date().isoformat()
+            spend7 = render_spend_page(spend_days_db, 7)
+            spend30 = render_spend_page(spend_days_db, 30)
+            assert "窗口 7 天" in spend7 and "逐日 · 最近 7 天" in spend7, spend7
+            assert day10 not in spend7, spend7
+            assert day10 in spend30, spend30
+            spend_bad = render_spend_page(spend_days_db, 2)
+            assert "窗口 30 天" in spend_bad, spend_bad
+            assert "窗口 90 天" in render_spend_page(spend_days_db, 90)
             open_detail = render_event_page(data, e_pr)
             assert open_detail is not None and ">PR 开着<" in open_detail
             assert _event_badge("done", [("approved", {
@@ -2525,6 +2744,28 @@ def _selftest() -> int:
                 for marker in ("PR", "开着的（待你合）", "最近合并 / 关闭",
                                "← 看板"):
                     assert marker in prs_body, (marker, prs_body)
+                hc.request("GET", "/spend")
+                spend_resp = hc.getresponse()
+                spend_body = spend_resp.read().decode("utf-8")
+                assert spend_resp.status == 200, spend_resp.status
+                assert spend_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("花费", "汇总", "逐日", "最贵 10 个事件",
+                               "¥", "← 看板"):
+                    assert marker in spend_body, (marker, spend_body)
+                hc.request("GET", "/spend?days=7")
+                days_resp = hc.getresponse()
+                days_body = days_resp.read().decode("utf-8")
+                assert days_resp.status == 200 and "窗口 7 天" in days_body, days_body
+                hc.request("GET", "/spend?days=2")
+                bad_days_resp = hc.getresponse()
+                bad_days_body = bad_days_resp.read().decode("utf-8")
+                assert bad_days_resp.status == 200 and "窗口 30 天" in bad_days_body, \
+                    bad_days_body
+                hc.request("GET", "/spend?days=abc")
+                bad_days_resp2 = hc.getresponse()
+                bad_days_body2 = bad_days_resp2.read().decode("utf-8")
+                assert bad_days_resp2.status == 200 and "窗口 30 天" in bad_days_body2, \
+                    bad_days_body2
                 for bad in ("/event?id=999999", "/event?id=abc", "/event", "/event?id="):
                     hc.request("GET", bad)
                     bad_resp = hc.getresponse()
@@ -2692,9 +2933,14 @@ def _selftest() -> int:
             os.environ.pop("WICK_DAILY_BUDGET", None)
         else:
             os.environ["WICK_DAILY_BUDGET"] = original_daily
+        if original_usd_cny is None:
+            os.environ.pop("WICK_USD_CNY", None)
+        else:
+            os.environ["WICK_USD_CNY"] = original_usd_cny
 
     print("board.py selftest OK: 深色 KPI 四宫格（验收目标+环形图、花费+面积图、"
           "待批准、待合 PR）/ 进度 12 条与 self_alarm 过滤 / 侧栏最近决定、失败、告警 / "
+          "/spend 人民币汇总、逐日、最贵事件 / "
           "只绑 127.0.0.1 / 只读不写库 / SSE 改库推送 data: reload + 更新闪烁 / "
           "prefers-reduced-motion")
     return 0
