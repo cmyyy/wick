@@ -40,8 +40,33 @@ def _ghost_button_html(label: str, href: str | None = None, title: str = "") -> 
             f'{safe_title}>{safe_label}</a>')
 
 
-def _back_button_html() -> str:
-    return _ghost_button_html("看板", "/")
+_NAV_TABS = (
+    ("home", "总览", "/"),
+    ("events", "活动", "/events"),
+    ("spend", "花费", "/spend"),
+    ("prs", "PR", "/prs"),
+    ("approvals", "审批", "/approvals"),
+)
+
+
+def _topbar_html(active: str, conn=None,
+                 rendered_at: str | None = None) -> str:
+    """Shared sticky topbar: wordmark, page tabs, heartbeat and update time."""
+    tabs = []
+    for key, label, href in _NAV_TABS:
+        current = ' aria-current="page"' if key == active else ""
+        tabs.append(f'<a class="tab"{current} href="{href}">{label}</a>')
+    updated = rendered_at or datetime.now().strftime("%H:%M")
+    beat = _heartbeat_pill_html(conn)
+    return (
+        '<header id="hdr" class="topbar">'
+        '<span class="brand"><span class="brand-dot"></span>wick</span>'
+        f'<nav class="tabs" aria-label="主导航">{"".join(tabs)}</nav>'
+        '<span class="right">'
+        f'{beat}<span class="updated">更新于 {html.escape(updated)}</span>'
+        '</span>'
+        '</header>'
+    )
 
 
 def _heartbeat_pill_html(conn: sqlite3.Connection | None) -> str:
@@ -549,12 +574,12 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
     svg = (
         '<svg class="spark" viewBox="0 0 260 40" preserveAspectRatio="none">'
         '<defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">'
-        '<stop offset="0" stop-color="#7170ff" stop-opacity=".38"/>'
-        '<stop offset="1" stop-color="#7170ff" stop-opacity="0"/>'
+        '<stop offset="0" stop-color="#5b5bd6" stop-opacity=".15"/>'
+        '<stop offset="1" stop-color="#5b5bd6" stop-opacity="0"/>'
         '</linearGradient></defs>'
         f'<path d="{area_d}" fill="url(#sg)"/>'
-        f'<path d="{line_d}" fill="none" stroke="#7170ff" stroke-width="1.6"/>'
-        f'<circle cx="260" cy="{last_y:.1f}" r="3" fill="#7170ff"/>'
+        f'<path d="{line_d}" fill="none" stroke="#5b5bd6" stroke-width="1.6"/>'
+        f'<circle cx="260" cy="{last_y:.1f}" r="3" fill="#5b5bd6"/>'
         '</svg>'
     )
     return (
@@ -739,14 +764,14 @@ def _alarm_banner_html(conn: sqlite3.Connection | None) -> str:
 
 
 def _subpage_html(title: str, body: str, head_right: str = "",
-                  crumb: bool = False, main_class: str = "") -> str:
+                  crumb: bool = False, main_class: str = "",
+                  active: str = "", conn=None) -> str:
     right = f'<span class="s">{head_right}</span>' if head_right else ""
     main_attr = f' class="{main_class}"' if main_class else ""
-    if crumb:
-        nav = (f'<p class="crumbs"><a href="/">看板</a>'
-               f'<span class="sep">/</span><span>{html.escape(title)}</span></p>')
-    else:
-        nav = f'<p class="back">{_back_button_html()}</p>'
+    if not active:
+        active = {"活动": "events", "花费": "spend",
+                  "PR": "prs", "审批": "approvals"}.get(title, "")
+    topbar = _topbar_html(active, conn)
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -756,8 +781,8 @@ def _subpage_html(title: str, body: str, head_right: str = "",
 <style>{_CSS}</style>
 </head>
 <body>
+{topbar}
 <main{main_attr}>
-{nav}
 <div class="page-head"><h1>{html.escape(title)}</h1>{right}</div>
 {body}
 </main>
