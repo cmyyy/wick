@@ -131,13 +131,14 @@ def _note_gate_streak(conn, event_id: int | None, salvaged: bool) -> int:
 
 
 def risk(changes: dict, checks: dict | None = None) -> tuple[str, str]:
-    """Does this approval need a human? Returns (level, why).
+    """How risky is this change? Returns (level, why).
 
     `auto` is not "no gate": the work still lands on a branch and an unmerged PR,
-    and a bad one is closed or reverted. `ask` is for the two things a revert
+    and a bad one is closed or reverted. `ask` marks the two things a revert
     cannot reach -- agent behaviour (prompts, AGENTS.md) and schema that old
     databases will not migrate past -- plus the case where nothing was verified
-    at all.
+    at all. Since #252 the level is recorded in approval detail, not a gate:
+    opening a PR always auto-approves, merging is the human decision.
 
     The upstream checks already guarantee `checks['all_ok']`, `not blocked` and
     `changes['file_count']` before we get here, so re-testing them would only
@@ -853,11 +854,12 @@ def handle_issue_fix(conn, event) -> str:
 
 
 def handle_issue_fix_batch(conn, events) -> str:
-    """D4/D5 path: edit inside a worktree, verify locally, then ask for approval.
+    """D4/D5 path: edit inside a worktree, verify locally, then request a PR.
 
     A green suite is evidence, not permission: this never commits, pushes or opens
-    a PR. On success it writes a `waiting` approval row and returns a report
-    telling the user how to approve it.
+    a PR. On success it writes an approval row and immediately auto-approves it
+    (`mark_auto_approved`): the PR is unmerged and discardable, and the merge is
+    the human gate. risk()/reviewer decisions are recorded in detail for audit.
 
     One batch is one run in one worktree: all rows share the result, the checks
     and the approval. `manual` never gets here as a batch (claim_batch claims it
@@ -1044,8 +1046,6 @@ def _handle_issue_fix(conn, events) -> str:
     if level == "auto" and os.environ.get("WICK_REVIEWER") == "1":
         review = review_change(payload, changes, checks)
         detail["reviewer"] = review
-        if review["decision"] != "auto":
-            level = "ask"
     approval_id = dbmod.request_approval(conn, event["id"], _ACTION_LABEL, detail,
                                          worker_id=event["worker_id"],
                                          attempts=event["attempts"])
@@ -1053,15 +1053,15 @@ def _handle_issue_fix(conn, events) -> str:
         # The lease was reclaimed while we worked: some other attempt owns the
         # event now. Queue nothing -- the worker drops the whole result.
         raise RuntimeError("事件已被回收并转交，本次结果作废（不写审批、不投递）")
-    if level == "auto":
-        # Granted here instead of by the human: the gate is now the branch plus
-        # the unmerged PR. `_result_kind` sees no `waiting` row for this event,
-        # so the notice rides the daily digest instead of pinging (#147).
-        dbmod.mark_auto_approved(conn, approval_id, why)
+    # Opening an unmerged PR is always discardable; the human gate is the merge.
+    # risk()/reviewer() are still recorded in detail as a description of the
+    # change, never as a reason to wait. `_result_kind` sees no `waiting` row
+    # for this event, so the notice rides the daily digest instead of pinging.
+    dbmod.mark_auto_approved(conn, approval_id, why)
     # #69: the chat gets four lines; the whole report stays in the approval
     # detail (summary) and the PR body (_pr_body still renders it in full).
     return compose_fix_notice(text, checks, changes, event["id"],
-                              approval_id=approval_id, auto=(level == "auto"))
+                              approval_id=approval_id, auto=True)
 
 
 # ---------------------------------------------------------------- selftest
@@ -1620,12 +1620,16 @@ def _selftest() -> int:
                 raise AssertionError(
                     f"目标不是本仓库时仍然用自检失败挡下了审批：{str(exc)[:400]}") from exc
             assert seen_target_flags == [False], seen_target_flags
-            assert "待批准" in report, report[:400]
+            assert "已自动批准" in report, report[:400]
+            assert "待批准" not in report, report[:400]
             assert "未跑" in report and "0/0" not in report, report[:400]
-            row56 = fconn.execute("SELECT detail FROM approvals WHERE event_id=?",
+            row56 = fconn.execute("SELECT detail, status FROM approvals WHERE event_id=?",
                                   (other_diff_event["id"],)).fetchone()
             assert row56 is not None, "目标是别的仓库时没写审批"
+            assert row56["status"] == "approved", row56["status"]
             detail56 = json.loads(row56["detail"])
+            assert detail56["risk"] == "ask", detail56["risk"]
+            assert detail56["auto_approved_because"], detail56
             assert "未跑" in detail56["checks"], detail56["checks"]
             assert "0/0" not in detail56["checks"], detail56["checks"]
             assert detail56["checks_skipped"] is True, detail56["checks_skipped"]
@@ -1958,46 +1962,51 @@ def _selftest() -> int:
                     assert banned not in rp_text, \
                         f"reviewer 输入里混进了实现 agent 的自述：{banned}"
 
-                # 3) Reviewer ask: approval stays waiting for a human.
+                # 3) Reviewer ask: recorded, but the PR still opens without a human.
                 review_reply["text"] = "判定：ask\n理由：改了投递顺序，想让人看一眼"
                 calls_before = len(review_prompts)
                 ev_ask = review_event("ask", "reviewer 要人批")
                 ask_report = handle_issue_fix(fconn, ev_ask)
-                assert "待批准" in ask_report and "已自动批准" not in ask_report, ask_report[:300]
+                assert "已自动批准" in ask_report and "待批准" not in ask_report, ask_report[:300]
                 ask_row = review_row(ev_ask)
-                assert ask_row["status"] == "waiting", ask_row["status"]
+                assert ask_row["status"] == "approved", ask_row["status"]
                 ask_detail = json.loads(ask_row["detail"])
+                assert ask_detail["risk"] == "auto", ask_detail["risk"]
+                assert ask_detail["auto_approved_because"], ask_detail
                 assert ask_detail["reviewer"]["decision"] == "ask", ask_detail["reviewer"]
                 assert "想让人看一眼" in ask_detail["reviewer"]["reason"], ask_detail["reviewer"]
                 assert len(review_prompts) == calls_before + 1
 
-                # 4) Unparseable output -> ask (fail closed).
+                # 4) Unparseable output -> reviewer decision ask (still recorded).
                 review_reply["text"] = "我觉得这条可以放行"
                 ev_bad = review_event("bad", "reviewer 输出乱七八糟")
                 bad_report = handle_issue_fix(fconn, ev_bad)
-                assert "待批准" in bad_report, bad_report[:300]
+                assert "已自动批准" in bad_report and "待批准" not in bad_report, bad_report[:300]
                 bad_row = review_row(ev_bad)
-                assert bad_row["status"] == "waiting", bad_row["status"]
+                assert bad_row["status"] == "approved", bad_row["status"]
                 bad_detail = json.loads(bad_row["detail"])
+                assert bad_detail["auto_approved_because"], bad_detail
                 assert bad_detail["reviewer"]["decision"] == "ask", bad_detail["reviewer"]
                 assert "解析不出" in bad_detail["reviewer"]["reason"], bad_detail["reviewer"]
 
-                # 5) Timeout and non-zero exit -> ask (fail closed).
+                # 5) Timeout and non-zero exit -> reviewer decision ask (recorded).
                 for label, exc in (
                         ("timeout", RuntimeError("reviewer 运行超时（180s）")),
                         ("nonzero", RuntimeError("reviewer 退出码 1: boom"))):
                     review_error["exc"] = exc
                     ev_err = review_event(label, f"reviewer {label}")
                     err_report = handle_issue_fix(fconn, ev_err)
-                    assert "待批准" in err_report, err_report[:300]
+                    assert "已自动批准" in err_report and "待批准" not in err_report, err_report[:300]
                     err_row = review_row(ev_err)
-                    assert err_row["status"] == "waiting", (label, err_row["status"])
+                    assert err_row["status"] == "approved", (label, err_row["status"])
                     err_detail = json.loads(err_row["detail"])
+                    assert err_detail["auto_approved_because"], (label, err_detail)
                     assert err_detail["reviewer"]["decision"] == "ask", (label, err_detail["reviewer"])
                     assert err_detail["reviewer"]["reason"], err_detail["reviewer"]
                 review_error["exc"] = None
 
-                # 6) A hard-rule ask never calls the reviewer at all.
+                # 6) A hard-rule ask never calls the reviewer at all, and is
+                # still recorded as risk=ask while auto-approved.
                 def guarded_diff(repo, worktree, base="HEAD"):
                     return {"file_count": 1, "files": ["src/prompts/issue_fix.md"],
                             "lines_added": 3, "lines_removed": 0, "patch_lines": 1,
@@ -2007,13 +2016,42 @@ def _selftest() -> int:
                 review_prompts.clear()
                 ev_guard = review_event("guarded", "改提示词")
                 guard_report = handle_issue_fix(fconn, ev_guard)
-                assert "待批准" in guard_report, guard_report[:300]
+                assert "已自动批准" in guard_report and "待批准" not in guard_report, guard_report[:300]
                 assert review_prompts == [], "risk() 硬规则判 ask 时不该调用 reviewer"
                 guard_row = review_row(ev_guard)
-                assert guard_row["status"] == "waiting", guard_row["status"]
+                assert guard_row["status"] == "approved", guard_row["status"]
                 guard_detail = json.loads(guard_row["detail"])
                 assert guard_detail["risk"] == "ask", guard_detail["risk"]
+                assert guard_detail["auto_approved_because"], guard_detail
                 assert "reviewer" not in guard_detail, guard_detail.get("reviewer")
+
+                # 6b) Schema DDL and net deletion: risk=ask is still recorded,
+                # the approval row is auto-approved and no waiting row appears.
+                def schema_diff(repo, worktree, base="HEAD"):
+                    return {"file_count": 1, "files": ["src/db.py"],
+                            "lines_added": 30, "lines_removed": 0, "patch_lines": 2,
+                            "patch": "+CREATE TABLE IF NOT EXISTS nope (id INTEGER)\n"}
+
+                def net_delete_diff(repo, worktree, base="HEAD"):
+                    return {"file_count": 1, "files": ["src/outbox.py"],
+                            "lines_added": 3, "lines_removed": 40, "patch_lines": 2,
+                            "patch": "-旧逻辑\n"}
+
+                for label, fake in (("schema", schema_diff), ("delete", net_delete_diff)):
+                    sandbox.diff = fake
+                    ev_risk = review_event(label, f"risk ask: {label}")
+                    risk_report = handle_issue_fix(fconn, ev_risk)
+                    assert "已自动批准" in risk_report and "待批准" not in risk_report, \
+                        (label, risk_report[:300])
+                    risk_row = review_row(ev_risk)
+                    assert risk_row["status"] == "approved", (label, risk_row["status"])
+                    risk_detail = json.loads(risk_row["detail"])
+                    assert risk_detail["risk"] == "ask", (label, risk_detail["risk"])
+                    assert risk_detail["auto_approved_because"], (label, risk_detail)
+
+                waiting = fconn.execute(
+                    "SELECT COUNT(*) c FROM approvals WHERE status='waiting'").fetchone()["c"]
+                assert waiting == 0, f"提 PR 路径还留着 {waiting} 条 waiting 审批"
 
                 # 7) The real adapter.review builds `hermes -p wick-reviewer -z`.
                 sandbox.diff = fake_diff
@@ -2369,8 +2407,8 @@ def _selftest() -> int:
         assert child_env.get("DEEPSEEK_API_KEY") == "probe-value", \
             "provider key 被一起剥掉了，宿主会因为缺 key 起不来"
 
-    # risk(): the four things a revert cannot reach ask for a human, everything
-    # else is a branch + an unmerged PR and rides through. The `auto` case uses
+    # risk(): the four things a revert cannot reach are flagged ask, everything
+    # else is a branch + an unmerged PR. The `auto` case uses
     # a real approval from this repo (ev#149: 2 files, +44/-1, 13/13 green).
     assert risk({"files": ["src/worker.py"], "lines_added": 44,
                  "lines_removed": 1}, {"all_ok": True})[0] == "auto", "净增的小改动该自动放行"
@@ -2410,7 +2448,7 @@ def _selftest() -> int:
           "payload 的 repo_dir 真被传给了 sandbox.create / "
           "审批 detail 的 repo 回退与短 pr_title / "
           "完成通知四行以内且 approval summary 仍是完整报告 / "
-          "reviewer 开关默认关·auto/ask/解析失败/超时/非零都按 ask·硬规则旁路·输入无自述 / "
+          "reviewer 开关默认关·auto/ask/解析失败/超时/非零都如实记录·硬规则旁路·输入无自述 / "
           "run_checks 自己给子进程设 PYTHONIOENCODING=utf-8 / "
           "宿主与自检子进程都不带 wick 的凭据、但仍带 provider key")
     if saved_reviewer_env is not None:
