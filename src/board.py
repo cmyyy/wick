@@ -424,6 +424,7 @@ def _approve_tile_html(conn: sqlite3.Connection | None) -> str:
     cls = "v waiting" if waiting else "v"
     out = [
         '<div class="tile t-approve" id="approve">',
+        '<a class="tile-link" href="/approvals" aria-label="查看全部审批"></a>',
         '<div class="k">等待你批准</div>',
         f'<div class="{cls}">{count}</div>',
     ]
@@ -451,6 +452,7 @@ def _approve_tile_html(conn: sqlite3.Connection | None) -> str:
             '<code>python src/cli.py approve &lt;id&gt;</code>　拒绝：'
             '<code>python src/cli.py reject &lt;id&gt;</code></div>'
         )
+    out.append('<div class="s muted more">查看全部 →</div>')
     out.append('</div>')
     return "\n".join(out)
 
@@ -558,40 +560,10 @@ def _progress_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
-def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
-    """「待你合 PR」KPI tile: PRs still open per meta `github:pr_states`."""
-    pr_states, fetched_at = _pr_state_data(conn)
-    if fetched_at is None and not pr_states:
-        return ('<div class="tile t-merge" id="merge">'
-                '<div class="k">待你合 PR</div>'
-                '<div class="v">0</div>'
-                '<p class="empty">还没有 PR 状态（等下次 poll）</p></div>')
-
-    age_html = ""
-    age_text = ""
-    stale = False
-    safe_fetched = ""
-    if fetched_at is not None:
-        age = max(0.0, (datetime.now(timezone.utc) - fetched_at).total_seconds())
-        stale = age > PR_STATES_STALE.total_seconds()
-        age_text = _relative_time(fetched_at) + (" · 可能已旧" if stale else "")
-        cls = "pr-age stale" if stale else "pr-age"
-        safe_fetched = html.escape(fetched_at.isoformat(), quote=True)
-        age_html = (f'<div class="s muted {cls}" data-fetched="{safe_fetched}">'
-                    f'PR 状态更新于 <span class="pr-age-text">'
-                    f'{html.escape(age_text)}</span></div>')
-
-    open_nums = sorted(
-        (int(n) for n, s in pr_states.items() if s == "open" and n.isdigit()),
-        reverse=True,
-    )
-    merged_nums = sorted(
-        (int(n) for n, s in pr_states.items() if s == "merged" and n.isdigit()),
-        reverse=True,
-    )
-
+def _pr_inventory(conn: sqlite3.Connection | None):
+    """PR number -> url / issue number / title from approvals (newest wins)."""
     known: dict[int, dict] = {}
-    merged_at: dict[int, datetime] = {}
+    decided_at: dict[int, datetime] = {}
     rows = _query(
         conn,
         "SELECT a.detail AS adetail, a.decided_at AS decided_at, "
@@ -618,8 +590,8 @@ def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
             continue
         number = int(match.group(1))
         ts = _parse_ts(row["decided_at"] or row["executed_at"])
-        if ts is not None and number not in merged_at:
-            merged_at[number] = ts
+        if ts is not None and number not in decided_at:
+            decided_at[number] = ts
         if number in known:
             continue
         issue_number = detail.get("number")
@@ -628,6 +600,44 @@ def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
         title = str(payload.get("title") or detail.get("title")
                     or detail.get("pr_title") or "").strip()
         known[number] = {"url": url, "number": issue_number, "title": title}
+    return repo, known, decided_at
+
+
+def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
+    """「待你合 PR」KPI tile: PRs still open per meta `github:pr_states`."""
+    pr_states, fetched_at = _pr_state_data(conn)
+    if fetched_at is None and not pr_states:
+        return ('<div class="tile t-merge" id="merge">'
+                '<a class="tile-link" href="/prs" aria-label="查看全部 PR"></a>'
+                '<div class="k">待你合 PR</div>'
+                '<div class="v">0</div>'
+                '<p class="empty">还没有 PR 状态（等下次 poll）</p>'
+                '<div class="s muted more">查看全部 →</div></div>')
+
+    age_html = ""
+    age_text = ""
+    stale = False
+    safe_fetched = ""
+    if fetched_at is not None:
+        age = max(0.0, (datetime.now(timezone.utc) - fetched_at).total_seconds())
+        stale = age > PR_STATES_STALE.total_seconds()
+        age_text = _relative_time(fetched_at) + (" · 可能已旧" if stale else "")
+        cls = "pr-age stale" if stale else "pr-age"
+        safe_fetched = html.escape(fetched_at.isoformat(), quote=True)
+        age_html = (f'<div class="s muted {cls}" data-fetched="{safe_fetched}">'
+                    f'PR 状态更新于 <span class="pr-age-text">'
+                    f'{html.escape(age_text)}</span></div>')
+
+    open_nums = sorted(
+        (int(n) for n, s in pr_states.items() if s == "open" and n.isdigit()),
+        reverse=True,
+    )
+    merged_nums = sorted(
+        (int(n) for n, s in pr_states.items() if s == "merged" and n.isdigit()),
+        reverse=True,
+    )
+
+    repo, known, merged_at = _pr_inventory(conn)
 
     lines = []
     for number in open_nums:
@@ -669,19 +679,22 @@ def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
     if open_nums:
         return (
             '<div class="tile t-merge" id="merge">\n'
+            '<a class="tile-link" href="/prs" aria-label="查看全部 PR"></a>\n'
             '<div class="k">待你合 PR</div>\n'
             f'<div class="v">{len(open_nums)}</div>\n'
             f'{age_html}\n'
             + "\n".join(lines) + "\n" + latest_merged +
-            '\n</div>'
+            '\n<div class="s muted more">查看全部 →</div>\n</div>'
         )
     return (
         '<div class="tile t-merge" id="merge">\n'
+        '<a class="tile-link" href="/prs" aria-label="查看全部 PR"></a>\n'
         '<div class="k">待你合 PR</div>\n'
         '<div class="v">0</div>\n'
         '<div class="s">PR 都合了</div>\n'
         f'{age_html}\n'
         f'{latest_merged}\n'
+        '<div class="s muted more">查看全部 →</div>\n'
         '</div>'
     )
 
@@ -1220,6 +1233,194 @@ def render_event_page(db_path: Path | str, event_id: int) -> str | None:
         if conn is not None:
             conn.close()
 
+
+def _subpage_html(title: str, body: str, head_right: str = "") -> str:
+    right = f'<span class="s">{head_right}</span>' if head_right else ""
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wick · {html.escape(title)}</title>
+<style>{_CSS}</style>
+</head>
+<body>
+<main>
+<p class="back"><a href="/">← 看板</a></p>
+<div class="page-head"><h1>{html.escape(title)}</h1>{right}</div>
+{body}
+</main>
+</body>
+</html>
+"""
+
+
+def _approvals_page_html(conn: sqlite3.Connection | None) -> str:
+    waiting = _query(
+        conn,
+        "SELECT id, action, detail FROM approvals WHERE status='waiting' ORDER BY id",
+    )
+    if waiting:
+        rows = []
+        for row in waiting:
+            detail = _detail(row["detail"])
+            title = str(detail.get("title") or detail.get("pr_title") or "（无标题）")
+            aid = row["id"]
+            rows.append(
+                '<div class="list-row">'
+                f'<div class="row-main">#{html.escape(str(aid))} · '
+                f'{html.escape(str(row["action"]))} · {html.escape(title)}</div>'
+                '<div class="need-hint">批准：'
+                f'<code>python src/cli.py approve {html.escape(str(aid))}</code>'
+                '</div></div>'
+            )
+        waiting_body = "\n".join(rows)
+    else:
+        waiting_body = '<p class="empty">没有等待中的审批</p>'
+
+    recent = _query(
+        conn,
+        "SELECT id, event_id, status, detail, decided_at FROM approvals "
+        "WHERE status IN ('approved','rejected') AND decided_at IS NOT NULL "
+        "ORDER BY decided_at DESC, id DESC LIMIT 30",
+    )
+    if recent:
+        rows = []
+        for row in recent:
+            detail = _detail(row["detail"])
+            if detail.get("auto_approved_because"):
+                label = "自动"
+            elif str(row["status"]) == "approved":
+                label = "已批"
+            else:
+                label = "已拒"
+            title = str(detail.get("title") or detail.get("pr_title") or "（无标题）")
+            ts = _parse_ts(row["decided_at"])
+            when = _short_local(ts) if ts is not None else str(row["decided_at"] or "")
+            text = (f"#{row['id']} · {label} · {title} · {when}")
+            inner = f'<span class="row-main">{html.escape(text)}</span>'
+            if row["event_id"] is not None:
+                rows.append(
+                    f'<a class="list-row" href="/event?id={row["event_id"]}">{inner}</a>')
+            else:
+                rows.append(f'<div class="list-row">{inner}</div>')
+        recent_body = "\n".join(rows)
+    else:
+        recent_body = '<p class="empty">（暂无决定）</p>'
+
+    body = (
+        '<div class="stack">'
+        '<section class="panel"><h2>等待中的</h2>'
+        f'<div class="body">{waiting_body}</div></section>'
+        '<section class="panel"><h2>最近的</h2>'
+        f'<div class="body">{recent_body}</div></section>'
+        '</div>'
+    )
+    return _subpage_html("审批", body)
+
+
+def render_approvals_page(db_path: Path | str) -> str:
+    conn = connect_ro(Path(db_path))
+    try:
+        return _approvals_page_html(conn)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _prs_page_html(conn: sqlite3.Connection | None) -> str:
+    pr_states, fetched_at = _pr_state_data(conn)
+    repo, known, decided_at = _pr_inventory(conn)
+
+    if fetched_at is not None:
+        age = _relative_time(fetched_at)
+        stale = (datetime.now(timezone.utc) - fetched_at).total_seconds() > \
+            PR_STATES_STALE.total_seconds()
+        if stale:
+            age += " · 可能已旧"
+        head_right = f"PR 状态更新于 {html.escape(age)}"
+    else:
+        head_right = "PR 状态更新于 未知"
+
+    def _url_for(number: int, info: dict) -> str | None:
+        url = info.get("url")
+        if not url and repo:
+            url = f"https://github.com/{repo}/pull/{number}"
+        return str(url) if url and _HTTP_URL.match(str(url)) else None
+
+    open_nums = sorted(
+        (int(n) for n, s in pr_states.items() if s == "open" and n.isdigit()),
+        reverse=True,
+    )
+    if open_nums:
+        rows = []
+        for number in open_nums:
+            info = known.get(number, {})
+            issue_number = info.get("number")
+            title = info.get("title") or ""
+            what = f"#{issue_number} {title}".strip() if issue_number is not None else title
+            what = what or "（无标题）"
+            text = f"PR #{number} · {what} · 待你合"
+            inner = f'<span class="row-main">{html.escape(text)}</span>'
+            url = _url_for(number, info)
+            if url:
+                rows.append(
+                    f'<a class="list-row" href="{html.escape(url, quote=True)}" '
+                    f'target="_blank" rel="noopener">{inner}</a>')
+            else:
+                rows.append(f'<div class="list-row">{inner}</div>')
+        open_body = "\n".join(rows)
+    elif pr_states:
+        open_body = '<p class="empty">没有 —— PR 都合了</p>'
+    else:
+        open_body = '<p class="empty">还没有 PR 状态（等下次 poll）</p>'
+
+    recent_nums = [int(n) for n, s in pr_states.items()
+                   if s in ("merged", "closed") and n.isdigit()]
+    recent_nums.sort(
+        key=lambda n: (decided_at.get(n) or datetime.min.replace(tzinfo=timezone.utc), n),
+        reverse=True,
+    )
+    recent_nums = recent_nums[:20]
+    if recent_nums:
+        rows = []
+        for number in recent_nums:
+            info = known.get(number, {})
+            label = "已合并" if pr_states.get(str(number)) == "merged" else "已关闭"
+            title = info.get("title") or "（无标题）"
+            text = f"PR #{number} · {label} · {title}"
+            inner = f'<span class="row-main">{html.escape(text)}</span>'
+            url = _url_for(number, info)
+            if url:
+                rows.append(
+                    f'<a class="list-row" href="{html.escape(url, quote=True)}" '
+                    f'target="_blank" rel="noopener">{inner}</a>')
+            else:
+                rows.append(f'<div class="list-row">{inner}</div>')
+        recent_body = "\n".join(rows)
+    else:
+        recent_body = '<p class="empty">（暂无合并 / 关闭）</p>'
+
+    body = (
+        '<div class="stack">'
+        '<section class="panel"><h2>开着的（待你合）</h2>'
+        f'<div class="body">{open_body}</div></section>'
+        '<section class="panel"><h2>最近合并 / 关闭</h2>'
+        f'<div class="body">{recent_body}</div></section>'
+        '</div>'
+    )
+    return _subpage_html("PR", body, head_right)
+
+
+def render_prs_page(db_path: Path | str) -> str:
+    conn = connect_ro(Path(db_path))
+    try:
+        return _prs_page_html(conn)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 _CSS = """
 :root{
   --bg:#090d12; --panel:#101722; --panel2:#0d131c; --line:#1d2836; --line2:#253344;
@@ -1280,6 +1481,10 @@ main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24p
   transition:box-shadow .25s ease, border-color .25s ease}
 .tile:hover{border-color:rgba(79,209,197,.35);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.05), 0 0 26px rgba(79,209,197,.14)}
+.tile-link{position:absolute;inset:0;border-radius:12px;z-index:1}
+.tile-link:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.tile .more{text-align:right;color:var(--dim);margin-top:6px}
+.tile .merge-row{position:relative;z-index:2}
 .tile .k{font-size:12px;letter-spacing:.1em;font-weight:600;color:var(--muted)}
 .tile .v{font-size:31px;font-weight:700;line-height:1.15;letter-spacing:-.01em;
   margin-top:3px;font-family:var(--mono)}
@@ -1387,6 +1592,16 @@ a.row:hover,a.dec:hover,a.fail:hover{text-decoration:none}
   font-size:12px;color:var(--cyan)}
 
 .back{margin:0 0 14px;font-size:13px}
+.page-head{display:flex;align-items:baseline;justify-content:space-between;
+  gap:12px;flex-wrap:wrap;margin:0 0 16px}
+.page-head h1{margin:0;font-size:20px;font-weight:650}
+.page-head .s{font-size:12.5px;color:var(--dim)}
+.list-row{padding:9px 0;border-top:1px solid var(--line);font-size:13px;
+  color:#dce6f0}
+.list-row:first-child{border-top:0}
+a.list-row{display:block;color:inherit;text-decoration:none}
+a.list-row:hover{background:rgba(255,255,255,.03);text-decoration:none}
+.list-row .row-main{overflow-wrap:anywhere}
 .ev-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px}
 .ev-head h1{margin:0;font-size:18px;font-weight:650}
 .stack{display:flex;flex-direction:column;gap:16px}
@@ -1596,6 +1811,15 @@ class BoardHandler(BaseHTTPRequestHandler):
             if page is None:
                 self.send_error(404, "not found")
                 return
+            self._send_html(page)
+            return
+        if path == "/approvals":
+            page = render_approvals_page(
+                getattr(self.server, "db_path", DEFAULT_DB))
+            self._send_html(page)
+            return
+        if path == "/prs":
+            page = render_prs_page(getattr(self.server, "db_path", DEFAULT_DB))
             self._send_html(page)
             return
         if path not in ("/", ""):
@@ -1965,9 +2189,15 @@ def _selftest() -> int:
                 "第一行错误", "失败的活 ·",
                 # Footer
                 "只读 · 数据变化即刷新 · 批准走",
+                # #232: 两卡整卡入口 + 「查看全部 →」.
+                'href="/approvals"', 'href="/prs"', "查看全部 →",
             ):
                 assert marker in data_html, (marker, data_html)
 
+            assert data_html.count('href="/approvals"') == 1
+            assert data_html.count('href="/prs"') == 1
+            assert data_html.count("查看全部 →") == 2
+            assert '.tile-link{' in _CSS
             assert data_html.count('<div class="tile t-target"') == 1
             assert data_html.count('<div class="tile t-spend"') == 1
             assert data_html.count('<div class="tile t-approve"') == 1
@@ -2070,8 +2300,31 @@ def _selftest() -> int:
             pr_open_html = render_page(data)
             for marker in ("待你合 PR", "PR 状态更新于", "PR #4242",
                            'href="https://github.com/cmyyy/wick/pull/4242"',
-                           "#10 有 PR 那条", "等你合", ">PR 开着<"):
+                           "#10 有 PR 那条", "等你合", ">PR 开着<",
+                           'href="/prs"', "查看全部 →"):
                 assert marker in pr_open_html, (marker, pr_open_html)
+
+            # #232: GET /approvals 列出等待中（带 approve 命令）与最近已决.
+            approvals_html = render_approvals_page(data)
+            for marker in ("<h1>审批</h1>", 'href="/"', "← 看板",
+                           "等待中的", "最近的",
+                           f"#{aid_wait} · 提 PR · 等待批准的标题",
+                           f"python src/cli.py approve {aid_wait}",
+                           "已批", "已拒", "自动",
+                           f'href="/event?id={e_pr}"'):
+                assert marker in approvals_html, (marker, approvals_html)
+            assert "没有等待中的审批" not in approvals_html
+
+            # #232: GET /prs 列出开着（锚 PR url）与最近合并/关闭.
+            prs_html = render_prs_page(data)
+            for marker in ("<h1>PR</h1>", 'href="/"', "← 看板",
+                           "PR 状态更新于", "开着的（待你合）",
+                           "最近合并 / 关闭",
+                           "PR #4242 · #10 有 PR 那条 · 待你合",
+                           'href="https://github.com/cmyyy/wick/pull/4242"',
+                           "PR #205 · 已合并", "PR #214 · 已关闭"):
+                assert marker in prs_html, (marker, prs_html)
+            assert "没有 —— PR 都合了" not in prs_html
             open_detail = render_event_page(data, e_pr)
             assert open_detail is not None and ">PR 开着<" in open_detail
             assert _event_badge("done", [("approved", {
@@ -2102,6 +2355,11 @@ def _selftest() -> int:
             merge_block = merged_html.split('id="merge"', 1)[1].split(
                 "</section>", 1)[0]
             assert 'class="merge-row"' not in merge_block, merge_block
+            merged_prs_html = render_prs_page(data)
+            assert "没有 —— PR 都合了" in merged_prs_html, merged_prs_html
+            assert "PR #4242 · 已合并" in merged_prs_html, merged_prs_html
+            assert "待你合" not in merged_prs_html.split(
+                "开着的（待你合）", 1)[1].split("</section>", 1)[0]
 
             conn = dbmod.connect(data)
             dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
@@ -2236,7 +2494,8 @@ def _selftest() -> int:
                 assert resp.getheader("Content-Type", "").startswith("text/html"), \
                     resp.getheader("Content-Type")
                 for marker in ("进度 · 最近 12 件", "今日花费", "最近决定",
-                               "最近失败", "告警"):
+                               "最近失败", "告警",
+                               'href="/approvals"', 'href="/prs"'):
                     assert marker in body, marker
                 assert "https://github.com/cmyyy/wick/pull/4242" in body
                 assert 'href="/event?id=' in body
@@ -2249,6 +2508,23 @@ def _selftest() -> int:
                                "12/12", 'href="https://github.com/cmyyy/wick/pull/4242"',
                                "PR #4242", "第一行摘要", "← 看板"):
                     assert marker in detail_body, (marker, detail_body)
+                hc.request("GET", "/approvals")
+                approvals_resp = hc.getresponse()
+                approvals_body = approvals_resp.read().decode("utf-8")
+                assert approvals_resp.status == 200, approvals_resp.status
+                assert approvals_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("审批", "等待中的", "最近的", "← 看板",
+                               f"#{aid_wait} · 提 PR · 等待批准的标题",
+                               f"python src/cli.py approve {aid_wait}"):
+                    assert marker in approvals_body, (marker, approvals_body)
+                hc.request("GET", "/prs")
+                prs_resp = hc.getresponse()
+                prs_body = prs_resp.read().decode("utf-8")
+                assert prs_resp.status == 200, prs_resp.status
+                assert prs_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("PR", "开着的（待你合）", "最近合并 / 关闭",
+                               "← 看板"):
+                    assert marker in prs_body, (marker, prs_body)
                 for bad in ("/event?id=999999", "/event?id=abc", "/event", "/event?id="):
                     hc.request("GET", bad)
                     bad_resp = hc.getresponse()
