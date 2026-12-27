@@ -145,9 +145,7 @@ main.ev-main{max-width:980px}
 .heat-cell.future{background:transparent;border:1px dashed var(--line);
   box-sizing:border-box}
 .heat-cell[title]:not([title=""]):hover{box-shadow:0 0 0 1px rgba(48,161,78,.65)}
-.heat-since{font-size:11px;color:var(--dim);line-height:1}
 .heat-side{display:flex;flex-direction:column;align-items:flex-end;gap:8px;flex:none}
-.heat-summary{font-size:12px;color:var(--muted);white-space:nowrap}
 .heat-legend{display:flex;align-items:center;gap:4px;font-size:12px;
   color:var(--dim);white-space:nowrap}
 .heat-legend .heat-cell{display:inline-block}
@@ -303,6 +301,30 @@ a.merge-row:hover{background:#f8fafc}
 .now{display:flex;align-items:center;gap:12px;padding:11px 16px;
   margin-bottom:16px;border:1px solid var(--line);border-radius:10px;
   background:var(--panel);box-shadow:var(--shadow);font-size:13.5px}
+#flow{margin-bottom:18px}
+.flow-head{align-items:center}
+.flow-meta{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.flow-body{padding:14px 18px 16px}
+.flow-track{display:flex;align-items:flex-start;justify-content:space-between}
+.flow-step{display:flex;flex-direction:column;align-items:center;gap:6px;
+  flex:none;min-width:42px}
+.flow-dot{width:12px;height:12px;border-radius:50%;background:var(--panel);
+  border:2px solid var(--dim);box-sizing:border-box;flex:none}
+.flow-step.done .flow-dot{background:var(--ok);border-color:var(--ok)}
+.flow-step.current .flow-dot{background:var(--accent);border-color:var(--accent);
+  box-shadow:0 0 0 4px rgba(91,91,214,.18);
+  animation:flow-pulse 2s ease-out infinite}
+.flow-label{font-size:12.5px;color:var(--muted);line-height:1;
+  white-space:nowrap}
+.flow-step.current .flow-label{color:var(--ink);font-weight:700}
+.flow-line{flex:1;height:2px;margin-top:5px;background:var(--line);
+  border-radius:1px;min-width:12px}
+.flow-line.done{background:var(--ok)}
+@keyframes flow-pulse{
+  0%{box-shadow:0 0 0 4px rgba(91,91,214,.18),0 0 0 0 rgba(91,91,214,.30)}
+  70%{box-shadow:0 0 0 4px rgba(91,91,214,.18),0 0 0 8px rgba(91,91,214,0)}
+  100%{box-shadow:0 0 0 4px rgba(91,91,214,.18),0 0 0 0 rgba(91,91,214,0)}
+}
 .need-hint{font-size:12px;color:var(--dim);margin-top:4px}
 .need-hint code,.foot code{font-family:var(--mono);
   font-size:12px;color:var(--accent)}

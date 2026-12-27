@@ -11,6 +11,7 @@ from .widgets import (
     _alarm_html,
     _decisions_html,
     _failures_html,
+    _flow_html,
     _merge_tile_html,
     _now_html,
     _pr_heatmap_html,
@@ -32,6 +33,7 @@ def render_page(db_path: Path | str, month: str | None = None,
         alarm_banner = _alarm_banner_html(conn)
         spend = _spend_tile_html(conn)
         merge = _merge_tile_html(conn)
+        flow = _flow_html(conn)
         progress = _progress_html(conn)
         progress_total = _progress_total(conn)
         heatmap = _pr_heatmap_html(conn, today=today_local)
@@ -80,6 +82,7 @@ def render_page(db_path: Path | str, month: str | None = None,
 {spend}
 {merge}
 </section>
+{flow}
 <section class="panel" id="heatmap">
 <div class="panel-head heat-head">
 <h2>每日 PR · 近一年</h2>
