@@ -2,27 +2,13 @@
 from __future__ import annotations
 
 import html
+import re
 from pathlib import Path
 
 from .data import _PR_NUMBER, _detail, _pr_state_data, _pr_url, _query, connect_ro
-from .fmt import _cny, _http_url, _local_time, _parse_ts
+from .fmt import _cny, _http_url, _parse_ts
 from .theme import _CSS
 from .widgets import _back_button_html, _event_badge
-
-def _kv_html(label: str, value_html: str) -> str:
-    if not value_html:
-        return ""
-    return (f'<div class="kv"><span class="k">{html.escape(label)}</span>'
-            f'<span class="v">{value_html}</span></div>')
-
-
-def _kv(label: str, value) -> str:
-    if value is None:
-        return ""
-    text = str(value).strip()
-    if not text:
-        return ""
-    return _kv_html(label, html.escape(text))
 
 
 _SOURCE_TYPE_LABELS = {
@@ -30,17 +16,6 @@ _SOURCE_TYPE_LABELS = {
     "manual": "手动",
     "self_alarm": "自检告警",
     "followup": "跟进",
-}
-_EVENT_STATUS_LABELS = {
-    "done": "已完成",
-    "failed": "失败",
-    "running": "进行中",
-    "pending": "待处理",
-}
-_APPROVAL_STATUS_LABELS = {
-    "approved": "已批准",
-    "rejected": "已驳回",
-    "waiting": "等你批",
 }
 
 
@@ -52,8 +27,122 @@ def _label(mapping: dict, value) -> str:
 def _detail_section(title: str, body: str) -> str:
     if not body:
         return ""
-    return (f'<section class="panel"><h2>{html.escape(title)}</h2>'
-            f'<div class="body">{body}</div></section>')
+    return (f'<section class="ev-sec"><h2>{html.escape(title)}</h2>'
+            f'<div class="ev-sec-body">{body}</div></section>')
+
+
+def _short_clock(raw) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    ts = _parse_ts(text)
+    if ts is None:
+        return text
+    return ts.astimezone().strftime("%H:%M")
+
+
+def _delivery_time(raw) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    ts = _parse_ts(text)
+    if ts is None:
+        return text
+    return ts.astimezone().strftime("%m-%d %H:%M")
+
+
+def _duration_text(start_raw, end_raw) -> str:
+    start = _parse_ts(start_raw)
+    end = _parse_ts(end_raw)
+    if start is None or end is None:
+        return ""
+    seconds = max(0.0, (end - start).total_seconds())
+    if seconds < 60:
+        return f"{seconds:.0f} 秒"
+    if seconds < 3600:
+        return f"{seconds / 60:.1f} 分钟"
+    return f"{seconds / 3600:.1f} 小时"
+
+
+def _tokens_text(raw) -> str:
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return str(raw or "").strip()
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    if n >= 1_000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    return str(n)
+
+
+_DIFF_PLUS = re.compile(r"\+\s*(\d[\d,]*)")
+_DIFF_MINUS = re.compile(r"-\s*(\d[\d,]*)")
+
+
+def _diff_counts(raw) -> tuple[int, int] | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    plus = _DIFF_PLUS.search(text)
+    minus = _DIFF_MINUS.search(text)
+    if not plus and not minus:
+        return None
+    added = int(plus.group(1).replace(",", "")) if plus else 0
+    removed = int(minus.group(1).replace(",", "")) if minus else 0
+    return added, removed
+
+
+def _diff_bar_html(raw) -> str:
+    counts = _diff_counts(raw)
+    if counts is None:
+        return html.escape(str(raw))
+    added, removed = counts
+    total = added + removed
+    segments = []
+    if total > 0 and added > 0:
+        segments.append(
+            f'<span class="diff-seg add" '
+            f'style="width:{added * 100.0 / total:.2f}%"></span>')
+    if total > 0 and removed > 0:
+        segments.append(
+            f'<span class="diff-seg del" '
+            f'style="width:{removed * 100.0 / total:.2f}%"></span>')
+    label = f"+{added}/-{removed}"
+    return (
+        '<div class="diff-wrap">'
+        f'<div class="diff-bar" role="img" aria-label="改动 {label}">'
+        f'{"".join(segments)}</div>'
+        '<span class="diff-counts">'
+        f'<span class="diff-add">+{added}</span>'
+        f'<span class="diff-del">-{removed}</span></span>'
+        '</div>'
+    )
+
+
+def _details_html(summary: str, body_html: str) -> str:
+    return (
+        '<details class="fold">'
+        f'<summary>{html.escape(summary)}</summary>'
+        f'<div class="fold-body">{body_html}</div>'
+        '</details>'
+    )
+
+
+def _delivery_line_html(row) -> str:
+    body = str(row["body"] or "")
+    flat = " ".join(body.split())
+    if len(flat) > 200:
+        flat = flat[:200] + "…"
+    when = _delivery_time(row["sent_at"] or row["created_at"])
+    status = str(row["status"] or "").strip()
+    return (
+        '<div class="delivery-line">'
+        f'<span class="dtime">{html.escape(when)}</span>'
+        f'<span class="dstatus">{html.escape(status)}</span>'
+        f'<span class="dtext" title="{html.escape(flat, quote=True)}">'
+        f'{html.escape(flat)}</span></div>'
+    )
 
 
 def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | None:
@@ -88,7 +177,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         match = _PR_NUMBER.search(pr_url)
         label = f"PR #{match.group(1)}" if match else "PR"
         safe = html.escape(pr_url, quote=True)
-        pr_link = (f'<a class="pr" href="{safe}" title="{safe}" '
+        pr_link = (f'<a class="chip pr-chip" href="{safe}" title="{safe}" '
                    f'rel="noopener">{html.escape(label)}</a>')
     head = (
         '<div class="ev-head">'
@@ -97,84 +186,133 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         f'{pr_link}</div>'
     )
 
-    basic = [
-        _kv("事件", f"#{row['id']}"),
-        _kv("来源类型", _label(_SOURCE_TYPE_LABELS, row["source_type"])),
-        _kv("来源", row["source_id"]),
-        _kv("状态", _label(_EVENT_STATUS_LABELS, row["status"])),
-        _kv("尝试次数", row["attempts"]),
-        _kv("创建", _local_time(row["created_at"])),
-        _kv("更新", _local_time(row["updated_at"])),
-    ]
-    cost_bits = []
+    stats = []
     if row["cost_usd"] is not None:
         usd = float(row["cost_usd"])
-        cost_bits.append(f"{_cny(usd)}（≈ ${usd:.2f}）")
+        stats.append(
+            '<div class="ev-stat"><div class="k">花费</div>'
+            f'<div class="v">{html.escape(_cny(usd))} '
+            f'<span class="u">≈ ${usd:.2f}</span></div></div>'
+        )
     if row["api_calls"] is not None:
-        cost_bits.append(f"{int(row['api_calls'])} 次调用")
+        stats.append(
+            '<div class="ev-stat"><div class="k">调用</div>'
+            f'<div class="v">{int(row["api_calls"])}</div></div>'
+        )
     if row["total_tokens"] is not None:
-        cost_bits.append(f"{int(row['total_tokens'])} tokens")
-    if cost_bits:
-        basic.append(_kv_html("花费 / 用量", html.escape(" · ".join(cost_bits))))
-    basic_section = _detail_section("基本", "\n".join(x for x in basic if x))
+        stats.append(
+            '<div class="ev-stat"><div class="k">tokens</div>'
+            f'<div class="v">{html.escape(_tokens_text(row["total_tokens"]))}'
+            '</div></div>'
+        )
+    duration = _duration_text(row["created_at"], row["updated_at"])
+    if duration:
+        stats.append(
+            '<div class="ev-stat"><div class="k">耗时</div>'
+            f'<div class="v">{html.escape(duration)}</div></div>'
+        )
+    stats_html = f'<div class="ev-stats">{"".join(stats)}</div>' if stats else ""
 
-    approval_body = ""
+    source_label = _label(_SOURCE_TYPE_LABELS, row["source_type"])
+    source_text = f"来源 {source_label}".strip()
+    source_id = str(row["source_id"] or "").strip()
+    chips = [
+        f'<span class="chip" title="{html.escape(source_id, quote=True)}">'
+        f'{html.escape(source_text)}</span>',
+        f'<span class="chip" title="事件">#{row["id"]}</span>',
+        f'<span class="chip">尝试 {int(row["attempts"] or 0)} 次</span>',
+    ]
+    created_clock = _short_clock(row["created_at"])
+    if created_clock:
+        chips.append(f'<span class="chip">创建 {html.escape(created_clock)}</span>')
+    updated_clock = _short_clock(row["updated_at"])
+    if updated_clock:
+        chips.append(f'<span class="chip">更新 {html.escape(updated_clock)}</span>')
+    chips_html = f'<div class="chips ev-chips">{"".join(chips)}</div>'
+
+    judge_items = []
+    judge_folds = []
     if latest is not None:
-        a_items = [
-            _kv("审批", f"#{latest['id']}"),
-            _kv("动作", latest["action"]),
-            _kv("状态", _label(_APPROVAL_STATUS_LABELS, latest["status"])),
-        ]
         risk = str(adetail.get("risk") or "").strip()
         risk_reason = str(adetail.get("risk_reason") or "").strip()
-        risk_text = " · ".join(x for x in (risk, risk_reason) if x)
-        if risk_text:
-            a_items.append(_kv("判定", risk_text))
+        if risk or risk_reason:
+            label = f"判定 {risk}".strip()
+            title_attr = (f' title="{html.escape(risk_reason, quote=True)}"'
+                          if risk_reason else "")
+            judge_items.append(
+                f'<span class="chip"{title_attr}>{html.escape(label)}</span>')
         reviewer = adetail.get("reviewer")
+        review_decision = ""
+        review_reason = ""
         if isinstance(reviewer, dict):
-            review_text = " · ".join(
-                str(x).strip() for x in
-                (reviewer.get("decision"), reviewer.get("reason"))
-                if x is not None and str(x).strip()
-            )
-            if review_text:
-                a_items.append(_kv("复核", review_text))
-        elif reviewer:
-            a_items.append(_kv("复核", reviewer))
-        a_items.append(_kv("自检", adetail.get("checks")))
-        a_items.append(_kv("决定于", _local_time(latest["decided_at"])))
-        a_items.append(_kv("执行于", _local_time(latest["executed_at"])))
-        approval_body = _detail_section(
-            "判定与审批", "\n".join(x for x in a_items if x))
+            review_decision = str(reviewer.get("decision") or "").strip()
+            review_reason = str(reviewer.get("reason") or "").strip()
+        elif reviewer is not None:
+            review_decision = str(reviewer).strip()
+        if review_decision or review_reason:
+            label = f"复核 {review_decision}".strip()
+            title_attr = (f' title="{html.escape(review_reason, quote=True)}"'
+                          if review_reason else "")
+            judge_items.append(
+                f'<span class="chip"{title_attr}>{html.escape(label)}</span>')
+        if review_reason:
+            judge_folds.append(
+                _details_html("复核理由", f"<p>{html.escape(review_reason)}</p>"))
+        checks = adetail.get("checks")
+        checks_text = str(checks).strip() if checks is not None else ""
+        if checks_text:
+            judge_items.append(
+                f'<span class="chip">自检 {html.escape(checks_text)}</span>')
+    approval_body = ""
+    if judge_items or judge_folds:
+        approval_parts = []
+        if judge_items:
+            approval_parts.append(
+                f'<div class="chips ev-chips">{"".join(judge_items)}</div>')
+        approval_parts.extend(judge_folds)
+        approval_body = _detail_section("判定", "".join(approval_parts))
 
-    change_items = []
+    change_parts = []
+    diff_raw = adetail.get("diff")
+    if str(diff_raw or "").strip():
+        change_parts.append(_diff_bar_html(diff_raw))
     files = adetail.get("files")
     if isinstance(files, (list, tuple)) and files:
         lis = "".join(f"<li>{html.escape(str(f))}</li>" for f in files)
-        change_items.append(_kv_html("文件", f'<ul class="files">{lis}</ul>'))
+        change_parts.append(f'<ul class="files">{lis}</ul>')
     elif files:
-        change_items.append(_kv("文件", files))
-    for key, label in (("diff", "改动"), ("commit", "提交"),
-                       ("pr_title", "PR 标题"), ("branch", "分支")):
-        change_items.append(_kv(label, adetail.get(key)))
-    url = adetail.get("url")
-    if url:
-        http = _http_url(url)
-        if http:
-            safe = html.escape(http, quote=True)
-            change_items.append(_kv_html(
-                "链接", f'<a href="{safe}" rel="noopener">{html.escape(http)}</a>'))
-        else:
-            change_items.append(_kv("链接", url))
-    change_section = _detail_section(
-        "改动", "\n".join(x for x in change_items if x))
+        change_parts.append(
+            f'<div class="file-line">{html.escape(str(files))}</div>')
+    meta_bits = []
+    commit = adetail.get("commit")
+    if commit:
+        meta_bits.append(
+            '<span class="change-meta">提交 '
+            f'<code class="code-chip">{html.escape(str(commit))}</code></span>')
+    branch = adetail.get("branch")
+    if branch:
+        meta_bits.append(
+            f'<span class="branch">分支 {html.escape(str(branch))}</span>')
+    if meta_bits:
+        change_parts.append(
+            f'<div class="change-meta-row">{"".join(meta_bits)}</div>')
+    change_section = _detail_section("改动", "".join(change_parts))
 
     summary = adetail.get("summary")
     summary_text = str(summary or "").strip()
-    summary_section = _detail_section(
-        "摘要",
-        f'<pre class="dump">{html.escape(str(summary or ""))}</pre>'
-        if summary_text else "")
+    summary_section = ""
+    if summary_text:
+        first_line = next(
+            (line.strip() for line in summary_text.splitlines() if line.strip()),
+            summary_text,
+        )
+        summary_section = _detail_section(
+            "摘要",
+            _details_html(
+                first_line,
+                f'<pre class="dump">{html.escape(str(summary))}</pre>',
+            ),
+        )
 
     deliveries = _query(
         conn,
@@ -182,22 +320,15 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         "WHERE event_id = ? ORDER BY id DESC LIMIT 5",
         (event_id,),
     )
-    delivery_rows = []
-    for d in deliveries:
-        body = str(d["body"] or "")
-        if len(body) > 200:
-            body = body[:200] + "…"
-        when = _local_time(d["sent_at"] or d["created_at"])
-        meta = str(d["status"])
-        if when:
-            meta = f"{meta} · {when}"
-        delivery_rows.append(
-            '<div class="delivery">'
-            f'<div class="dmeta">{html.escape(meta)}</div>'
-            f'<div class="dbody">{html.escape(body)}</div>'
-            "</div>"
-        )
-    delivery_section = _detail_section("投递", "\n".join(delivery_rows))
+    delivery_lines = [_delivery_line_html(d) for d in deliveries]
+    delivery_section = ""
+    if delivery_lines:
+        delivery_body = "".join(delivery_lines[:3])
+        if len(delivery_lines) > 3:
+            rest = "".join(delivery_lines[3:])
+            delivery_body += _details_html(
+                f"其余 {len(delivery_lines) - 3} 条投递", rest)
+        delivery_section = _detail_section("投递", delivery_body)
 
     issue_url = _http_url(payload.get("url"))
     source_section = ""
@@ -205,19 +336,20 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         safe = html.escape(issue_url, quote=True)
         source_section = _detail_section(
             "原文",
-            f'<div class="kv"><span class="v">'
-            f'<a href="{safe}" rel="noopener">{html.escape(issue_url)}</a>'
-            f'</span></div>')
+            f'<a class="chip link-chip" href="{safe}" title="{safe}" '
+            'rel="noopener">GitHub issue</a>',
+        )
 
     error = str(row["error"] or "").strip()
     error_section = _detail_section(
         "错误",
         f'<pre class="dump">{html.escape(str(row["error"]))}</pre>'
-        if error else "")
+        if error else "",
+    )
 
     sections = "\n".join(x for x in (
-        basic_section, approval_body, change_section, summary_section,
-        delivery_section, source_section, error_section,
+        approval_body, change_section, summary_section, delivery_section,
+        source_section, error_section,
     ) if x)
 
     return f"""<!doctype html>
@@ -232,7 +364,9 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
 <main>
 <p class="back">{_back_button_html()}</p>
 {head}
-<div class="stack">
+{stats_html}
+{chips_html}
+<div class="ev-sections">
 {sections}
 </div>
 </main>
