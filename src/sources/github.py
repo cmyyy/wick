@@ -46,10 +46,10 @@ BODY_LIMIT = 4000  # issue bodies can be long; only the head is useful inside a 
 # still inside the next `since`; duplicates are absorbed by source_id dedupe.
 POLL_MARGIN = timedelta(seconds=60)
 # PR states (open/merged/closed) for the board badges. Refreshed alongside the
-# issue poll, but at most once per interval so the 60s poll does not burn API
-# quota on a list that changes rarely.
+# issue poll, at most once per interval so a newly-opened or merged PR shows up
+# within one 60s poll tick instead of staying on 「已提 PR」 for minutes.
 PR_STATES_KEY = "github:pr_states"
-PR_STATES_INTERVAL = timedelta(minutes=10)
+PR_STATES_INTERVAL = timedelta(seconds=60)
 
 
 TRUSTED_ENV = "WICK_TRUSTED_AUTHORS"
@@ -354,8 +354,9 @@ def _selftest() -> int:
         tzinfo=timezone.utc)
     assert captured_dt < before, (captured["since"], before)  # margin > 0
 
-    # --- PR states (#218): 3-state mapping, meta write, 10-minute throttle,
+    # --- PR states (#218): 3-state mapping, meta write, 60s throttle,
     # failure keeps the old value.
+    assert PR_STATES_INTERVAL == timedelta(seconds=60), PR_STATES_INTERVAL
     pr_fixture = [
         {"number": 205, "state": "closed", "merged_at": "2026-12-20T00:00:00Z"},
         {"number": 217, "state": "open", "merged_at": None},
@@ -374,9 +375,9 @@ def _selftest() -> int:
     assert stored["fetched_at"] == "2026-12-27T12:00:00Z", stored
     assert stored["prs"] == {"205": "merged", "217": "open", "214": "closed"}, stored
 
-    r2 = refresh_pr_states(conn, repo, fetch=fake_prs, now=t0 + timedelta(minutes=5))
+    r2 = refresh_pr_states(conn, repo, fetch=fake_prs, now=t0 + timedelta(seconds=30))
     assert r2.get("skipped") is True and len(calls) == 1, (r2, calls)
-    r3 = refresh_pr_states(conn, repo, fetch=fake_prs, now=t0 + timedelta(minutes=11))
+    r3 = refresh_pr_states(conn, repo, fetch=fake_prs, now=t0 + timedelta(seconds=90))
     assert r3["ok"] is True and not r3.get("skipped") and len(calls) == 2, (r3, calls)
 
     old_meta = db.get_meta(conn, PR_STATES_KEY)

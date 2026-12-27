@@ -43,6 +43,28 @@ def render_page(db_path: Path | str, month: str | None = None,
         if conn is not None:
             conn.close()
     rendered_at = datetime.now().strftime("%H:%M:%S")
+    decisions_panel = (
+        '<section class="panel" id="decisions">\n'
+        f'<h2>最近决定 · 近 {DECISION_DAYS} 天</h2>\n'
+        f'<div class="body">\n{decisions}\n</div>\n'
+        '</section>'
+    )
+    failures_panel = (
+        '<section class="panel" id="failures">\n'
+        f'<h2>最近失败 · 近 {DECISION_DAYS} 天</h2>\n'
+        f'<div class="body">\n{failures}\n</div>\n'
+        '</section>'
+    )
+    alarm_panel = (
+        '<section class="panel" id="alarm">\n'
+        '<h2>告警</h2>\n'
+        f'<div class="body">\n{alarm}\n</div>\n'
+        '</section>'
+    )
+    if 'class="alarm open"' in alarm:
+        aside_html = "\n".join((alarm_panel, decisions_panel, failures_panel))
+    else:
+        aside_html = "\n".join((decisions_panel, failures_panel, alarm_panel))
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -85,24 +107,7 @@ def render_page(db_path: Path | str, month: str | None = None,
 </div>
 </section>
 <aside>
-<section class="panel" id="decisions">
-<h2>最近决定 · 近 {DECISION_DAYS} 天</h2>
-<div class="body">
-{decisions}
-</div>
-</section>
-<section class="panel" id="failures">
-<h2>最近失败</h2>
-<div class="body">
-{failures}
-</div>
-</section>
-<section class="panel" id="alarm">
-<h2>告警</h2>
-<div class="body">
-{alarm}
-</div>
-</section>
+{aside_html}
 </aside>
 </div>
 </main>
