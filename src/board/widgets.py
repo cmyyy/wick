@@ -203,45 +203,17 @@ def _flow_elapsed_text(seconds: float) -> str:
     return f"已 {seconds / 3600:.1f} 小时"
 
 
-def _flow_html(conn: sqlite3.Connection | None) -> str:
-    """「流程」card: the five worker phases as a live stepper.
-
-    Reads meta `worker:phase`; idle when the worker is dead, the phase is
-    missing/done-expired, or it aged past `worker.phase_timeout`. Elapsed time
-    is rendered once on the server (no JS needed).
-    """
-    phase_name = None
-    event_id = None
-    elapsed_text = ""
-    if _worker_alive(conn):
-        import worker
-        try:
-            phase = worker.read_phase(conn)
-        except Exception:  # noqa: BLE001 - a bad row must not blank the card
-            phase = None
-        if phase is not None:
-            name = str(phase["phase"])
-            since = phase["since"]
-            age = max(0.0, (datetime.now(timezone.utc) - since).total_seconds())
-            try:
-                expired = age > worker.phase_timeout(name)
-            except Exception:  # noqa: BLE001
-                expired = False
-            if not expired:
-                phase_name = name
-                event_id = phase["event_id"]
-                elapsed_text = _flow_elapsed_text(age)
-
+def _flow_track_html(event_id: int, phase_name: str, since: datetime,
+                     elapsed_text: str) -> str:
+    """One attempt's compact 5-step stepper, with its own header row."""
     all_done = phase_name == "done"
     keys = [key for key, _ in _FLOW_STEPS]
-    current_index = keys.index(phase_name) if phase_name else None
+    current_index = keys.index(phase_name) if phase_name in keys else None
     parts = []
     for index, (_key, label) in enumerate(_FLOW_STEPS):
-        if phase_name is None:
-            cls = "flow-step"
-        elif all_done or index < current_index:
+        if all_done or (current_index is not None and index < current_index):
             cls = "flow-step done"
-        elif index == current_index:
+        elif current_index is not None and index == current_index:
             cls = "flow-step current"
         else:
             cls = "flow-step"
@@ -252,22 +224,84 @@ def _flow_html(conn: sqlite3.Connection | None) -> str:
             f'<span class="flow-label">{html.escape(label)}</span></div>'
         )
         if index < len(_FLOW_STEPS) - 1:
-            if phase_name is not None and (all_done or index < current_index):
+            if all_done or (current_index is not None and index < current_index):
                 line_cls = "flow-line done"
             else:
                 line_cls = "flow-line"
             parts.append(f'<span class="{line_cls}" aria-hidden="true"></span>')
 
-    if phase_name is None:
-        meta = "空闲"
-        track_label = "流程进度：空闲"
-    elif all_done:
-        meta = f"事件 #{event_id} · 完成"
-        track_label = "流程进度：全部完成"
+    safe_since = html.escape(since.isoformat(), quote=True)
+    eid = int(event_id)
+    return (
+        '<div class="flow-attempt" role="listitem">'
+        '<div class="flow-attempt-head">'
+        f'<a class="flow-event" href="/event?id={eid}">事件 #{eid}</a>'
+        f'<span class="flow-elapsed" data-since="{safe_since}" '
+        f'title="{safe_since}">{html.escape(elapsed_text)}</span>'
+        '</div>'
+        f'<div class="flow-track" role="group" aria-label="事件 #{eid} 流程">'
+        + "".join(parts) +
+        '</div></div>'
+    )
+
+
+def _flow_html(conn: sqlite3.Connection | None) -> str:
+    """「流程」card: one live stepper per concurrent attempt (max 3).
+
+    Reads meta `worker:phase` as a list (old single-dict values still parse as
+    one). Attempts missing, done-expired, or older than `worker.phase_timeout`
+    are skipped; when none remain the card keeps the one-line 空闲 state.
+    """
+    valid: list[tuple[dict, float]] = []
+    if _worker_alive(conn):
+        import worker
+        try:
+            phases = worker.read_phases(conn)
+        except Exception:  # noqa: BLE001 - a bad row must not blank the card
+            phases = []
+        for phase in sorted(phases, key=lambda p: p["event_id"]):
+            name = str(phase["phase"])
+            if name not in dict(_FLOW_STEPS):
+                continue
+            since = phase["since"]
+            age = max(0.0, (datetime.now(timezone.utc) - since).total_seconds())
+            try:
+                expired = age > worker.phase_timeout(name)
+            except Exception:  # noqa: BLE001
+                expired = False
+            if not expired:
+                valid.append((phase, age))
+            if len(valid) >= 3:
+                break
+
+    if not valid:
+        return (
+            '<section class="panel" id="flow">\n'
+            '<div class="panel-head flow-head">\n'
+            '<h2>流程</h2>\n'
+            '<span class="flow-meta">空闲</span>\n'
+            '</div>\n'
+            '</section>'
+        )
+
+    tracks = []
+    for phase, age in valid:
+        tracks.append(_flow_track_html(
+            phase["event_id"], str(phase["phase"]), phase["since"],
+            _flow_elapsed_text(age)))
+    if len(valid) == 1:
+        phase, age = valid[0]
+        name = str(phase["phase"])
+        elapsed = _flow_elapsed_text(age)
+        if name == "done":
+            meta = f"事件 #{phase['event_id']} · 完成"
+            track_label = "流程进度：全部完成"
+        else:
+            meta = f"事件 #{phase['event_id']} · {elapsed}"
+            track_label = f"流程进度：当前 {dict(_FLOW_STEPS)[name]}"
     else:
-        meta = f"事件 #{event_id} · {elapsed_text}"
-        current_label = dict(_FLOW_STEPS)[phase_name]
-        track_label = f"流程进度：当前 {current_label}"
+        meta = f"{len(valid)} 个尝试进行中"
+        track_label = f"流程进度：{len(valid)} 个尝试进行中"
     return (
         '<section class="panel" id="flow">\n'
         '<div class="panel-head flow-head">\n'
@@ -275,9 +309,9 @@ def _flow_html(conn: sqlite3.Connection | None) -> str:
         f'<span class="flow-meta">{html.escape(meta)}</span>\n'
         '</div>\n'
         '<div class="body flow-body">\n'
-        '<div class="flow-track" role="list" '
+        '<div class="flow-tracks" role="list" '
         f'aria-label="{html.escape(track_label, quote=True)}">'
-        + "".join(parts) +
+        + "".join(tracks) +
         '</div>\n'
         '</div>\n'
         '</section>'

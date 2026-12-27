@@ -133,18 +133,17 @@ def _worker_alive(conn: sqlite3.Connection | None) -> bool:
 
 
 def _phase_state(conn: sqlite3.Connection | None) -> tuple:
-    """(event_id, phase) for the fingerprint; `since` stays out so a phase's
-    elapsed-time readout does not push SSE by itself."""
+    """((event_id, phase), ...) for the fingerprint; `since` stays out so a
+    phase's elapsed-time readout does not push SSE by itself. Every attempt is
+    listed, so adding/removing/re-phasing any one of them changes the tuple."""
     if conn is None:
-        return (None, None)
+        return ()
     import worker
     try:
-        phase = worker.read_phase(conn)
+        phases = worker.read_phases(conn)
     except Exception:  # noqa: BLE001 - a bad row must not break the stream
-        phase = None
-    if phase is None:
-        return (None, None)
-    return (phase["event_id"], phase["phase"])
+        phases = []
+    return tuple((phase["event_id"], phase["phase"]) for phase in phases)
 
 
 def _state_fingerprint(conn: sqlite3.Connection | None) -> tuple:
