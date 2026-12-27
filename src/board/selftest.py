@@ -402,8 +402,15 @@ def _selftest() -> int:
             assert heat_grid.count('title="2026-12-') == 27, heat_grid
             assert heat_grid.count('class="heat-cell lv0 future"') == 0, heat_grid
             assert "少" in heat_block and "多" in heat_block
-            assert "近一年 " in heat_block and "最高 1 天" in heat_block
-            assert "数据自 " in heat_block and " 起" in heat_block, heat_block
+            assert "近一年 " not in heat_block and "最高 1 天" not in heat_block
+            assert "数据自 " not in heat_block and "heat-since" not in heat_block, \
+                heat_block
+            assert ".heat-since" not in _CSS and ".heat-summary" not in _CSS
+            assert 'id="flow"' in heat_page and ">流程<" in heat_page, heat_page
+            assert ".flow-track{display:flex;align-items:flex-start;" \
+                   "justify-content:space-between}" in _CSS
+            assert "box-shadow:0 0 0 4px rgba(91,91,214,.18)" in _CSS
+            assert "@keyframes flow-pulse" in _CSS
             assert "上一月" not in heat_block and "下一月" not in heat_block
             assert 'href="/?m=' not in heat_block, heat_block
             assert 'class="heat-month"' in heat_block, heat_block
@@ -487,10 +494,54 @@ def _selftest() -> int:
             assert 'data-tip=' in heat_html, heat_html
             assert 'id="tip"' in heat_page, heat_page
             assert "2025-12-22" in heat_html and "2026-12-27" in heat_html
-            assert "近一年 9 个 PR · 最高 1 天 5 个" in heat_html, heat_html
-            assert "数据自 12-23 起" in heat_html, heat_html
+            assert "近一年 " not in heat_html and "最高 1 天" not in heat_html
+            assert "数据自 " not in heat_html and "heat-since" not in heat_html
             assert heat_html.count('class="heat-cell ') == 371 + 5, heat_html
             assert future_html.count('class="heat-cell lv0 future"') == 1, future_html
+
+            # #268: heatmap counts PR creation days from github:pr_states;
+            # legacy plain-string states without created_at fall back to the
+            # approval's executed_at, and a PR with a creation date is not
+            # double-counted via its approval row.
+            heat_pr_db = root / "heat-pr.db"
+            hp = dbmod.connect(heat_pr_db)
+            dbmod.set_meta(hp, PR_STATES_KEY, json.dumps({
+                "fetched_at": local_stamp(2026, 12, 27),
+                "prs": {
+                    "1": {"state": "merged",
+                          "created_at": local_stamp(2026, 11, 20)},
+                    "2": "open",
+                },
+            }))
+            hp.execute(
+                "INSERT INTO approvals (event_id, action, detail, status, "
+                "created_at, executed_at) VALUES (NULL, '提 PR', ?, "
+                "'approved', ?, ?)",
+                (json.dumps({"url": "https://github.com/cmyyy/wick/pull/1"}),
+                 local_stamp(2026, 12, 25), local_stamp(2026, 12, 25)),
+            )
+            hp.execute(
+                "INSERT INTO approvals (event_id, action, detail, status, "
+                "created_at, executed_at) VALUES (NULL, '提 PR', ?, "
+                "'approved', ?, ?)",
+                (json.dumps({"url": "https://github.com/cmyyy/wick/pull/2"}),
+                 local_stamp(2026, 12, 23), local_stamp(2026, 12, 23)),
+            )
+            hp.commit()
+            hp.close()
+            hpro = connect_ro(heat_pr_db)
+            assert hpro is not None
+            try:
+                created_html = _pr_heatmap_html(hpro, today=date(2026, 12, 27))
+            finally:
+                hpro.close()
+            assert 'title="2026-11-20 · 1 个 PR"' in created_html, created_html
+            assert 'title="2026-12-23 · 1 个 PR"' in created_html, created_html
+            assert 'title="2026-12-25 · 0 个 PR"' in created_html, created_html
+            counted_days = re.findall(
+                r'class="heat-cell lv[1-4][^"]*" title="(\d{4}-\d{2}-\d{2})',
+                created_html)
+            assert counted_days and min(counted_days) == "2026-11-20", counted_days
 
             # #258: ?m is accepted but the page no longer switches months.
             nov_page = render_page(heat_db, "2026-11", today=date(2026, 12, 27))
@@ -939,9 +990,17 @@ def _selftest() -> int:
             assert "location.reload" not in data_html, "页面仍会整页 reload"
             assert 'fetch("/"' in data_html, "SSE 收到消息后应 fetch 首页"
             assert "DOMParser" in data_html, "应解析新页面后局部替换"
-            assert "空闲" not in data_html and 'class="now' not in data_html, \
+            assert 'class="now' not in data_html, \
                 "没有 phase 时不渲染 now 行"
             assert "正在处理：" not in data_html, data_html
+            flow_idle = data_html.split(
+                '<section class="panel" id="flow">', 1)[1].split("</section>", 1)[0]
+            assert "<h2>流程</h2>" in flow_idle, flow_idle
+            assert "空闲" in flow_idle, flow_idle
+            assert flow_idle.count('class="flow-step"') == 5, flow_idle
+            assert 'class="flow-step current"' not in flow_idle, flow_idle
+            assert 'class="flow-step done"' not in flow_idle, flow_idle
+            assert 'aria-label="流程进度：空闲"' in flow_idle, flow_idle
 
             # 正在处理 line follows meta worker:phase; the Chinese phase
             # labels render, and phase flips change the SSE fingerprint.
@@ -956,17 +1015,75 @@ def _selftest() -> int:
             worker_mod.set_phase(pconn, e_run, "prompt")
             fp_prompt = _state_fingerprint(pconn)
             assert fp_checks != fp_prompt, "指纹未随 phase 变化"
-            assert "模型处理中" in render_page(data)
-            worker_mod.set_phase(pconn, e_run, "done")
+            prompt_html = render_page(data)
+            assert "模型处理中" in prompt_html
+
+            # #268: the flow stepper highlights the current phase's node for
+            # all five phases, shows the event number, and goes all-green on
+            # done.
+            flow_cases = (
+                ("claim", "领取", 0),
+                ("prompt", "修改", 1),
+                ("checks", "自检", 2),
+                ("approval", "提 PR", 3),
+                ("done", "完成", 5),
+            )
+            for phase_key, label, done_count in flow_cases:
+                worker_mod.set_phase(pconn, e_run, phase_key)
+                phase_html = render_page(data)
+                flow_block = phase_html.split(
+                    '<section class="panel" id="flow">', 1
+                )[1].split("</section>", 1)[0]
+                assert f"事件 #{e_run}" in flow_block, (phase_key, flow_block)
+                assert 'role="list"' in flow_block, flow_block
+                assert 'aria-label="流程进度：' in flow_block, flow_block
+                if phase_key == "done":
+                    assert flow_block.count('class="flow-step done"') == 5, \
+                        flow_block
+                    assert 'class="flow-step current"' not in flow_block, flow_block
+                    assert flow_block.count('class="flow-line done"') == 4, flow_block
+                    assert "完成" in flow_block, flow_block
+                else:
+                    assert flow_block.count('class="flow-step done"') == done_count, \
+                        (phase_key, flow_block)
+                    assert flow_block.count('class="flow-step current"') == 1, \
+                        (phase_key, flow_block)
+                    assert (f'class="flow-step current" aria-current="step">'
+                            f'<span class="flow-dot"></span>'
+                            f'<span class="flow-label">{label}</span></div>'
+                            ) in flow_block, (phase_key, flow_block)
+                    assert flow_block.count('class="flow-line done"') == done_count, \
+                        (phase_key, flow_block)
             done_html = render_page(data)
             assert 'class="now' not in done_html and "正在处理：" not in done_html, \
                 done_html
+
+            # #268: a phase older than phase_timeout renders as idle.
+            expired_since = (datetime.now(timezone.utc)
+                             - timedelta(seconds=120)).isoformat(timespec="seconds")
+            pconn.execute(
+                "UPDATE meta SET value=? WHERE key=?",
+                (json.dumps({"event_id": e_run, "phase": "claim",
+                             "since": expired_since}), worker_mod.PHASE_KEY),
+            )
+            pconn.commit()
+            expired_html = render_page(data)
+            flow_expired = expired_html.split(
+                '<section class="panel" id="flow">', 1
+            )[1].split("</section>", 1)[0]
+            assert "空闲" in flow_expired, flow_expired
+            assert 'class="flow-step current"' not in flow_expired, flow_expired
+
             pconn.execute("DELETE FROM meta WHERE key=?", (worker_mod.PHASE_KEY,))
             pconn.commit()
             pconn.close()
             no_phase_html = render_page(data)
             assert 'class="now' not in no_phase_html and "正在处理：" not in no_phase_html, \
                 no_phase_html
+            flow_no_phase = no_phase_html.split(
+                '<section class="panel" id="flow">', 1
+            )[1].split("</section>", 1)[0]
+            assert "空闲" in flow_no_phase, flow_no_phase
             # The phase fixtures above wrote meta rows themselves; rebaseline
             # before checking the HTTP GET below stays read-only.
             data_before = digest(data)

@@ -118,25 +118,39 @@ def _api_get(path: str, token: str | None, params: dict | None = None) -> tuple[
         raise RuntimeError(f"GitHub API {e.code} {hint}: {path}") from e
 
 
-def fetch_pulls(repo: str, token: str | None = None, per_page: int = 100) -> list[dict]:
-    """Fetch the repo's pull requests newest-updated first (all states)."""
-    data, _headers = _api_get(f"/repos/{repo}/pulls", token, {
-        "state": "all",
-        "sort": "updated",
-        "direction": "desc",
-        "per_page": str(per_page),
-    })
-    if not isinstance(data, list):
-        raise RuntimeError(f"意外的响应类型: {type(data)}")
-    return data
+def fetch_pulls(repo: str, token: str | None = None, per_page: int = 100,
+                max_pages: int = 3) -> list[dict]:
+    """Fetch the repo's pull requests newest-updated first (all states).
+
+    The repo already has 200+ PRs, so `updated desc` page 1 misses the earliest
+    creations. Walk pages until a short page or `max_pages` (3) to cover the
+    first PR for the heatmap.
+    """
+    out: list[dict] = []
+    for page in range(1, max_pages + 1):
+        data, _headers = _api_get(f"/repos/{repo}/pulls", token, {
+            "state": "all",
+            "sort": "updated",
+            "direction": "desc",
+            "per_page": str(per_page),
+            "page": str(page),
+        })
+        if not isinstance(data, list):
+            raise RuntimeError(f"意外的响应类型: {type(data)}")
+        out.extend(data)
+        if len(data) < per_page:
+            break
+    return out
 
 
-def pr_states_from_pulls(pulls: list[dict]) -> dict[str, str]:
-    """Map PR number -> merged / open / closed.
+def pr_states_from_pulls(pulls: list[dict]) -> dict[str, dict]:
+    """Map PR number -> {"state": merged/open/closed, "created_at": ISO}.
 
     `merged_at` wins over `state`: GitHub reports a merged PR as state=closed.
+    `created_at` feeds the board's per-creation-day heatmap; omitted when the
+    payload lacks it.
     """
-    states: dict[str, str] = {}
+    states: dict[str, dict] = {}
     for pr in pulls:
         if not isinstance(pr, dict):
             continue
@@ -149,7 +163,11 @@ def pr_states_from_pulls(pulls: list[dict]) -> dict[str, str]:
             state = "open"
         else:
             state = "closed"
-        states[str(number)] = state
+        entry: dict[str, str] = {"state": state}
+        created_at = pr.get("created_at")
+        if isinstance(created_at, str) and created_at.strip():
+            entry["created_at"] = created_at
+        states[str(number)] = entry
     return states
 
 
@@ -358,9 +376,12 @@ def _selftest() -> int:
     # failure keeps the old value.
     assert PR_STATES_INTERVAL == timedelta(seconds=60), PR_STATES_INTERVAL
     pr_fixture = [
-        {"number": 205, "state": "closed", "merged_at": "2026-12-20T00:00:00Z"},
-        {"number": 217, "state": "open", "merged_at": None},
-        {"number": 214, "state": "closed", "merged_at": None},
+        {"number": 205, "state": "closed", "merged_at": "2026-12-20T00:00:00Z",
+         "created_at": "2026-11-20T03:00:00Z"},
+        {"number": 217, "state": "open", "merged_at": None,
+         "created_at": "2026-12-21T03:00:00Z"},
+        {"number": 214, "state": "closed", "merged_at": None,
+         "created_at": "2026-12-14T03:00:00Z"},
     ]
     calls = []
 
@@ -373,7 +394,11 @@ def _selftest() -> int:
     assert r1["ok"] is True and r1["fetched"] == 3, r1
     stored = json.loads(db.get_meta(conn, PR_STATES_KEY))
     assert stored["fetched_at"] == "2026-12-27T12:00:00Z", stored
-    assert stored["prs"] == {"205": "merged", "217": "open", "214": "closed"}, stored
+    assert stored["prs"] == {
+        "205": {"state": "merged", "created_at": "2026-11-20T03:00:00Z"},
+        "217": {"state": "open", "created_at": "2026-12-21T03:00:00Z"},
+        "214": {"state": "closed", "created_at": "2026-12-14T03:00:00Z"},
+    }, stored
 
     r2 = refresh_pr_states(conn, repo, fetch=fake_prs, now=t0 + timedelta(seconds=30))
     assert r2.get("skipped") is True and len(calls) == 1, (r2, calls)
@@ -392,11 +417,45 @@ def _selftest() -> int:
     # poll 顺带刷新 PR 状态，且失败不影响 poll 本身。
     pconn = db.connect(":memory:")
     ps = poll(pconn, repo, fetch=lambda repo, since: [],
-              fetch_prs=lambda: [{"number": 9, "state": "open", "merged_at": None}])
+              fetch_prs=lambda: [{"number": 9, "state": "open", "merged_at": None,
+                                  "created_at": "2026-12-01T00:00:00Z"}])
     assert ps["pr_states"]["ok"] is True, ps
     pstored = json.loads(db.get_meta(pconn, PR_STATES_KEY))
-    assert pstored["prs"] == {"9": "open"}, pstored
+    assert pstored["prs"] == {
+        "9": {"state": "open", "created_at": "2026-12-01T00:00:00Z"}}, pstored
     pconn.close()
+
+    # fetch_pulls walks pages until a short page or max_pages=3.
+    orig_api_get = _api_get
+    pages: list[str] = []
+
+    def fake_api_get(path, token, params=None):
+        pages.append(str((params or {}).get("page")))
+        if params["page"] == "1":
+            return ([{"number": i} for i in range(100)], {})
+        return ([{"number": 100 + i} for i in range(5)], {})
+
+    globals()["_api_get"] = fake_api_get
+    try:
+        pulls = fetch_pulls(repo)
+    finally:
+        globals()["_api_get"] = orig_api_get
+    assert pages == ["1", "2"], pages  # page 2 is short -> stop, no page 3
+    assert len(pulls) == 105, len(pulls)
+
+    pages.clear()
+
+    def fake_api_get_full(path, token, params=None):
+        pages.append(str((params or {}).get("page")))
+        return ([{"number": 1} for _ in range(100)], {})
+
+    globals()["_api_get"] = fake_api_get_full
+    try:
+        pulls = fetch_pulls(repo)
+    finally:
+        globals()["_api_get"] = orig_api_get
+    assert pages == ["1", "2", "3"], pages  # capped at 3 pages
+    assert len(pulls) == 300, len(pulls)
 
     fconn = db.connect(":memory:")
     bad = poll(fconn, repo, fetch=lambda repo, since: [], fetch_prs=fail_500)

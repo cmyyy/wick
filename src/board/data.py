@@ -49,19 +49,44 @@ def _pr_url(detail: dict) -> str | None:
     return None
 
 
-def _pr_state_data(conn: sqlite3.Connection | None) -> tuple[dict[str, str], datetime | None]:
-    """Read meta `github:pr_states`. Malformed/missing reads as empty."""
+def _pr_state_entries(
+    conn: sqlite3.Connection | None,
+) -> tuple[dict[str, str], dict[str, datetime], datetime | None]:
+    """Read meta `github:pr_states`: (states, created_at per PR, fetched_at).
+
+    Current values are {"state": ..., "created_at": ...}; legacy plain strings
+    still count as the state (with no creation date). Malformed/missing reads
+    as empty.
+    """
     rows = _query(conn, "SELECT value FROM meta WHERE key=?", (PR_STATES_KEY,))
     if not rows:
-        return {}, None
+        return {}, {}, None
     data = _detail(rows[0]["value"])
     raw = data.get("prs")
     states: dict[str, str] = {}
+    created: dict[str, datetime] = {}
     if isinstance(raw, dict):
-        for number, state in raw.items():
-            if state in ("open", "merged", "closed"):
-                states[str(number)] = str(state)
-    return states, _parse_ts(data.get("fetched_at"))
+        for number, entry in raw.items():
+            if isinstance(entry, str):
+                state, stamp = entry, None
+            elif isinstance(entry, dict):
+                state = entry.get("state")
+                stamp = _parse_ts(entry.get("created_at"))
+            else:
+                continue
+            if state not in ("open", "merged", "closed"):
+                continue
+            key = str(number)
+            states[key] = str(state)
+            if stamp is not None:
+                created[key] = stamp
+    return states, created, _parse_ts(data.get("fetched_at"))
+
+
+def _pr_state_data(conn: sqlite3.Connection | None) -> tuple[dict[str, str], datetime | None]:
+    """Read meta `github:pr_states`. Malformed/missing reads as empty."""
+    states, _created, fetched_at = _pr_state_entries(conn)
+    return states, fetched_at
 
 
 def connect_ro(db_path: Path | str) -> sqlite3.Connection | None:

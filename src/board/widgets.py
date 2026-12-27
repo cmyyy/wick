@@ -13,6 +13,7 @@ from .data import (
     _latest_alarm,
     _pr_inventory,
     _pr_state_data,
+    _pr_state_entries,
     _pr_url,
     _query,
     _worker_alive,
@@ -184,6 +185,105 @@ def _now_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
+_FLOW_STEPS = (
+    ("claim", "领取"),
+    ("prompt", "修改"),
+    ("checks", "自检"),
+    ("approval", "提 PR"),
+    ("done", "完成"),
+)
+
+
+def _flow_elapsed_text(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds < 60:
+        return f"已 {int(seconds)} 秒"
+    if seconds < 3600:
+        return f"已 {seconds / 60:.1f} 分钟"
+    return f"已 {seconds / 3600:.1f} 小时"
+
+
+def _flow_html(conn: sqlite3.Connection | None) -> str:
+    """「流程」card: the five worker phases as a live stepper.
+
+    Reads meta `worker:phase`; idle when the worker is dead, the phase is
+    missing/done-expired, or it aged past `worker.phase_timeout`. Elapsed time
+    is rendered once on the server (no JS needed).
+    """
+    phase_name = None
+    event_id = None
+    elapsed_text = ""
+    if _worker_alive(conn):
+        import worker
+        try:
+            phase = worker.read_phase(conn)
+        except Exception:  # noqa: BLE001 - a bad row must not blank the card
+            phase = None
+        if phase is not None:
+            name = str(phase["phase"])
+            since = phase["since"]
+            age = max(0.0, (datetime.now(timezone.utc) - since).total_seconds())
+            try:
+                expired = age > worker.phase_timeout(name)
+            except Exception:  # noqa: BLE001
+                expired = False
+            if not expired:
+                phase_name = name
+                event_id = phase["event_id"]
+                elapsed_text = _flow_elapsed_text(age)
+
+    all_done = phase_name == "done"
+    keys = [key for key, _ in _FLOW_STEPS]
+    current_index = keys.index(phase_name) if phase_name else None
+    parts = []
+    for index, (_key, label) in enumerate(_FLOW_STEPS):
+        if phase_name is None:
+            cls = "flow-step"
+        elif all_done or index < current_index:
+            cls = "flow-step done"
+        elif index == current_index:
+            cls = "flow-step current"
+        else:
+            cls = "flow-step"
+        current_attr = ' aria-current="step"' if cls == "flow-step current" else ""
+        parts.append(
+            f'<div class="{cls}"{current_attr}>'
+            '<span class="flow-dot"></span>'
+            f'<span class="flow-label">{html.escape(label)}</span></div>'
+        )
+        if index < len(_FLOW_STEPS) - 1:
+            if phase_name is not None and (all_done or index < current_index):
+                line_cls = "flow-line done"
+            else:
+                line_cls = "flow-line"
+            parts.append(f'<span class="{line_cls}" aria-hidden="true"></span>')
+
+    if phase_name is None:
+        meta = "空闲"
+        track_label = "流程进度：空闲"
+    elif all_done:
+        meta = f"事件 #{event_id} · 完成"
+        track_label = "流程进度：全部完成"
+    else:
+        meta = f"事件 #{event_id} · {elapsed_text}"
+        current_label = dict(_FLOW_STEPS)[phase_name]
+        track_label = f"流程进度：当前 {current_label}"
+    return (
+        '<section class="panel" id="flow">\n'
+        '<div class="panel-head flow-head">\n'
+        '<h2>流程</h2>\n'
+        f'<span class="flow-meta">{html.escape(meta)}</span>\n'
+        '</div>\n'
+        '<div class="body flow-body">\n'
+        '<div class="flow-track" role="list" '
+        f'aria-label="{html.escape(track_label, quote=True)}">'
+        + "".join(parts) +
+        '</div>\n'
+        '</div>\n'
+        '</section>'
+    )
+
+
 def _event_badge(status: str, approvals: list[tuple[str, dict]],
                  pr_states: dict[str, str] | None = None) -> tuple[str, str]:
     """Status badge text and CSS class, checked in the order the issue fixes."""
@@ -324,7 +424,14 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
     grid_start = grid_end - timedelta(days=weeks * 7 - 1)
 
     counts: dict[date, int] = {}
-    seen: set[tuple[date, str]] = set()
+    seen: set[str] = set()
+    _states, created, _fetched = _pr_state_entries(conn)
+    for number, ts in created.items():
+        seen.add(number)
+        day = ts.astimezone().date()
+        if day < grid_start or day > today_local:
+            continue
+        counts[day] = counts.get(day, 0) + 1
     rows = _query(
         conn,
         "SELECT detail, executed_at FROM approvals "
@@ -341,7 +448,7 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         if day < grid_start or day > today_local:
             continue
         match = _PR_NUMBER.search(url)
-        key = (day, match.group(1) if match else url)
+        key = match.group(1) if match else url
         if key in seen:
             continue
         seen.add(key)
@@ -382,19 +489,11 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         f'<span style="grid-row:{index + 1}">{label}</span>'
         for index, label in ((0, "一"), (2, "三"), (4, "五"))
     )
-    total = sum(counts.values())
-    peak = max(counts.values()) if counts else 0
-    summary = f"近一年 {total} 个 PR · 最高 1 天 {peak} 个"
-    since_html = ""
-    if counts:
-        earliest = min(counts)
-        since_html = f'<div class="heat-since">数据自 {earliest:%m-%d} 起</div>'
     legend_cells = "".join(
         f'<span class="heat-cell lv{i}"></span>' for i in range(5)
     )
     return (
         '<div class="heat-wrap">'
-        f'{since_html}'
         f'<div class="heat-cal" style="--weeks:{weeks}">'
         f'<div class="heat-months" aria-hidden="true">{"".join(month_labels)}</div>'
         '<div class="heat-body-row">'
@@ -404,7 +503,6 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         '</div>'
         '</div>'
         '<div class="heat-side">'
-        f'<div class="heat-summary">{summary}</div>'
         f'<div class="heat-legend">少 {legend_cells} 多</div>'
         '</div>'
     )
