@@ -56,7 +56,7 @@ header .right{margin-left:auto;font-size:12.5px;color:var(--dim)}
 main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24px 40px}
 main.ev-main{max-width:980px}
 
-.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:18px}
+.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:18px}
 .tile{position:relative;background:rgba(255,255,255,.03);
   border:1px solid var(--line);border-radius:12px;padding:14px 16px 13px;
   display:flex;flex-direction:column;
@@ -81,12 +81,6 @@ main.ev-main{max-width:980px}
 .t-spend{background:rgba(113,112,255,.10);border-color:rgba(113,112,255,.28);
   box-shadow:inset 0 2px 0 var(--accent)}
 .t-spend .v{color:var(--accent)}
-.t-approve{background:rgba(16,185,129,.09);border-color:rgba(16,185,129,.25);
-  box-shadow:inset 0 2px 0 var(--ok)}
-.t-approve.waiting{background:rgba(198,144,38,.10);
-  border-color:rgba(198,144,38,.30);box-shadow:inset 0 2px 0 var(--warn)}
-.t-approve .v{color:var(--ok)}
-.t-approve .v.waiting{color:var(--warn)}
 .t-merge{background:rgba(88,166,255,.09);border-color:rgba(88,166,255,.25);
   box-shadow:inset 0 2px 0 var(--blue)}
 .t-merge.waiting{background:rgba(198,144,38,.10);
@@ -258,9 +252,8 @@ a.row:hover{text-decoration:none}
 .now{display:flex;align-items:center;gap:12px;padding:11px 16px;
   margin-bottom:16px;border:1px solid var(--line);border-radius:10px;
   background:var(--panel);font-size:13.5px}
-.need-line{font-size:12px;overflow-wrap:anywhere;margin-top:4px}
 .need-hint{font-size:12px;color:var(--dim);margin-top:4px}
-.need-line code,.need-hint code,.foot code{font-family:var(--mono);
+.need-hint code,.foot code{font-family:var(--mono);
   font-size:12px;color:var(--accent)}
 
 .back{margin:0 0 14px;font-size:13px}

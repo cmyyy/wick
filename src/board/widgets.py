@@ -9,7 +9,6 @@ from .data import (
     PROGRESS_LIMIT,
     PR_STATES_STALE,
     _PR_NUMBER,
-    _approval_counts,
     _detail,
     _latest_alarm,
     _pr_inventory,
@@ -158,80 +157,6 @@ def _now_html(conn: sqlite3.Connection | None) -> str:
         f'<span data-since="{safe_since}" title="{safe_since}">'
         f'{html.escape(_elapsed_text(elapsed))}</span></div>'
     )
-
-
-def _latest_release_html(conn: sqlite3.Connection | None) -> str:
-    """「最近放行」: newest approved approval (auto or human) for the KPI tile."""
-    rows = _query(
-        conn,
-        "SELECT detail, decided_at FROM approvals "
-        "WHERE status='approved' AND decided_at IS NOT NULL "
-        "ORDER BY decided_at DESC, id DESC LIMIT 1",
-    )
-    if not rows:
-        return ""
-    detail = _detail(rows[0]["detail"])
-    label = "自动" if detail.get("auto_approved_because") else "人批"
-    number = detail.get("number")
-    if number is not None:
-        what = f"#{number}"
-    else:
-        title = str(detail.get("title") or detail.get("pr_title") or "").strip()
-        what = _clip(title, 18) or "（无标题）"
-    ts = _parse_ts(rows[0]["decided_at"])
-    if ts is not None:
-        local = ts.astimezone()
-        today_local = datetime.now().astimezone().date()
-        when = (local.strftime("%H:%M") if local.date() == today_local
-                else local.strftime("%m-%d"))
-        tail = f" · {when}"
-    else:
-        tail = f" · {html.escape(str(rows[0]['decided_at'] or ''))}"
-    return (f'<div class="s muted">最近放行：{label} '
-            f'{html.escape(what)}{tail}</div>')
-
-
-def _approve_tile_html(conn: sqlite3.Connection | None) -> str:
-    waiting = _query(
-        conn,
-        "SELECT id, action, detail FROM approvals WHERE status='waiting' ORDER BY id",
-    )
-    approved, rejected = _approval_counts(conn)
-    count = len(waiting)
-    cls = "v waiting" if waiting else "v"
-    out = [
-        f'<div class="tile t-approve{" waiting" if waiting else ""}" id="approve">',
-        '<a class="tile-link" href="/approvals" aria-label="查看全部审批"></a>',
-        '<div class="k">等待你批准</div>',
-        f'<div class="{cls}">{count}</div>',
-    ]
-    if not waiting:
-        out.append('<div class="s">没有等待中的审批</div>')
-        out.append(f'<div class="s muted">已批 {approved} · 已拒 {rejected}</div>')
-        release = _latest_release_html(conn)
-        if release:
-            out.append(release)
-    else:
-        out.append(f'<div class="s muted">已批 {approved} · 已拒 {rejected}</div>')
-        for row in waiting:
-            detail = _detail(row["detail"])
-            title = detail.get("title") or detail.get("pr_title") or "（无标题）"
-            aid = row["id"]
-            out.append(
-                '<div class="need-line">'
-                f'#{html.escape(str(aid))} · {html.escape(str(row["action"]))} · '
-                f'{html.escape(str(title))}　'
-                f'<code>python src/cli.py approve {html.escape(str(aid))}</code>'
-                '</div>'
-            )
-        out.append(
-            '<div class="need-hint">批准：'
-            '<code>python src/cli.py approve &lt;id&gt;</code>　拒绝：'
-            '<code>python src/cli.py reject &lt;id&gt;</code></div>'
-        )
-    out.append('<div class="s muted more">查看全部</div>')
-    out.append('</div>')
-    return "\n".join(out)
 
 
 def _event_badge(status: str, approvals: list[tuple[str, dict]],

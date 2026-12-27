@@ -169,16 +169,6 @@ def _state_fingerprint(conn: sqlite3.Connection | None) -> tuple:
             pr_states)
 
 
-def _approval_counts(conn: sqlite3.Connection | None) -> tuple[int, int]:
-    rows = _query(
-        conn,
-        "SELECT status, COUNT(*) c FROM approvals "
-        "WHERE status IN ('approved','rejected') GROUP BY status",
-    )
-    counts = {str(row["status"]): int(row["c"]) for row in rows}
-    return counts.get("approved", 0), counts.get("rejected", 0)
-
-
 def _events_with_approvals(conn: sqlite3.Connection | None):
     """All business events, newest first, with their approvals grouped."""
     rows = _query(
