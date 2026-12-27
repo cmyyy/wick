@@ -33,10 +33,9 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
     def tile_html(label: str, row) -> str:
         usd = float(row["cost"] or 0)
         return (
-            '<div class="tile t-spend">'
+            f'<div class="tile t-spend" title="≈ ${usd:.2f}">'
             f'<div class="k">{html.escape(label)}</div>'
             f'<div class="v">{_cny(usd, rate)}</div>'
-            f'<div class="s muted">≈ ${usd:.2f}</div>'
             '</div>')
 
     daily_avg = {"cost": float(month["cost"] or 0) / 30}
@@ -73,6 +72,7 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
     day_costs = [float(by_day.get(day.isoformat(), {}).get("cost", 0.0))
                  for day in day_list]
     max_cost = max(day_costs) if day_costs else 0.0
+    peak_idx = day_costs.index(max_cost) if max_cost > 0 else -1
     bars = []
     ticks = []
     tick_step = max(1, days // 6)
@@ -89,15 +89,28 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             cls = f"spend-bar zero{today_cls}"
             style = "height:2px"
         tip = f"{day:%m-%d} · {_cny(cost, rate)} · {calls} 次调用"
+        peak_html = ""
+        if idx == peak_idx and max_cost > 0:
+            peak_html = (f'<span class="spend-peak">'
+                         f'{html.escape(_cny(max_cost, rate))}</span>')
         bars.append(
             f'<div class="spend-day" title="{html.escape(tip, quote=True)}">'
+            f'{peak_html}'
             f'<span class="{cls}" style="{style}"></span></div>')
-        tick = f"{day:%m-%d}" if idx % tick_step == 0 else ""
+        tick = (f"{day:%m-%d}"
+                if idx % tick_step == 0 or idx == len(day_list) - 1 else "")
         ticks.append(f'<span class="spend-tick">{tick}</span>')
     chart_html = (
         '<div class="spend-chart">'
+        '<div class="spend-plot">'
+        f'<div class="spend-yaxis"><span class="spend-ymax">'
+        f'{html.escape(_cny(max_cost, rate))}</span>'
+        '<span class="spend-yunit">元</span></div>'
+        '<div class="spend-bars-wrap">'
         f'<div class="spend-bars">{"".join(bars)}</div>'
         f'<div class="spend-axis">{"".join(ticks)}</div>'
+        '</div>'
+        '</div>'
         '</div>')
 
     daily_rows = []
@@ -107,7 +120,7 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             continue
         daily_rows.append(
             '<tr>'
-            f'<td>{day}</td>'
+            f'<td>{day[5:]}</td>'
             f'<td class="num">{_cny(bucket["cost"], rate)}</td>'
             f'<td class="num">{bucket["calls"]:,}</td>'
             f'<td class="num" title="{bucket["tokens"]:,}">'
@@ -119,7 +132,8 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             '<thead><tr><th>日期</th><th class="num">花费</th>'
             '<th class="num">调用</th><th class="num">Tokens</th></tr></thead>'
             f'<tbody>{"".join(daily_rows)}</tbody>'
-            '</table>')
+            '</table>'
+            f'<p class="spend-note">仅显示有花费的 {len(daily_rows)} 天</p>')
     else:
         daily_body = '<p class="empty">（最近窗口内暂无花费）</p>'
 
@@ -130,19 +144,25 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         "ORDER BY cost_usd DESC, id DESC LIMIT 10",
     )
     top_html = []
-    for row in top_rows:
+    for rank, row in enumerate(top_rows, 1):
         usd = float(row["cost_usd"] or 0)
         payload = _detail(row["payload"])
         number = payload.get("number")
-        label = f"#{number}" if number is not None else f"#{row['id']}"
+        label = f"#{number}" if number is not None else (
+            f"#{row['id']}" if row["id"] is not None else "—")
         title = str(payload.get("title") or row["source_id"] or "（无标题）").strip()
         title = _clip(title, 40)
-        inner = (
-            f'<span class="row-main">{_cny(usd, rate)} '
-            f'<span class="u">≈ ${usd:.2f}</span> · '
-            f'{html.escape(label)} · {html.escape(title)}</span>')
-        top_html.append(
-            f'<a class="list-row" href="/event?id={row["id"]}">{inner}</a>')
+        cells = (
+            f'<span class="spend-rank">{rank}</span>'
+            f'<span class="spend-top-cost">{_cny(usd, rate)}</span>'
+            f'<span class="spend-top-issue">{html.escape(label)}</span>'
+            f'<span class="spend-top-title" title="{html.escape(title, quote=True)}">'
+            f'{html.escape(title)}</span>')
+        if row["id"] is not None:
+            top_html.append(
+                f'<a class="spend-top-row" href="/event?id={row["id"]}">{cells}</a>')
+        else:
+            top_html.append(f'<div class="spend-top-row">{cells}</div>')
     top_body = "\n".join(top_html) if top_html else \
         '<p class="empty">（暂无花费记录）</p>'
 
@@ -150,21 +170,19 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         '<a' + (' class="on"' if d == days else '')
         + f' href="/spend?days={d}">{d} 天</a>'
         for d in (7, 30, 90))
+    range_text = f"{day_list[0]:%m-%d} ~ {day_list[-1]:%m-%d}"
     body = (
         '<div class="stack">'
-        f'<div class="chips spend-chips">{chips}</div>'
-        '<section class="panel" id="spend-summary"><h2>汇总</h2>'
-        f'<div class="body"><div class="tiles spend-tiles">{summary_body}</div></div></section>'
-        f'<section class="panel"><h2>每日花费 · 最近 {days} 天</h2>'
-        f'<div class="body">{chart_html}</div></section>'
-        f'<section class="panel"><h2>逐日 · 最近 {days} 天</h2>'
-        f'<div class="body">{daily_body}</div></section>'
+        f'<div class="spend-top"><div class="chips spend-chips">{chips}</div>'
+        f'<span class="spend-range">{range_text}</span></div>'
+        f'<div class="tiles spend-tiles">{summary_body}</div>'
+        f'<section class="panel"><h2>每日花费 · 近 {days} 天</h2>'
+        f'<div class="body">{chart_html}{daily_body}</div></section>'
         '<section class="panel"><h2>最贵 10 个事件</h2>'
         f'<div class="body">{top_body}</div></section>'
         '</div>'
     )
-    return _subpage_html(
-        "花费", body, f"{day_list[0]:%m-%d} ~ {day_list[-1]:%m-%d}")
+    return _subpage_html("花费", body, crumb=True)
 
 
 def render_spend_page(db_path: Path | str, days: int = 30) -> str:

@@ -229,7 +229,13 @@ def _pr_inventory(conn: sqlite3.Connection | None):
             issue_number = source_id.rsplit("#", 1)[-1]
         title = str(payload.get("title") or detail.get("title")
                     or detail.get("pr_title") or "").strip()
-        known[number] = {"url": url, "number": issue_number, "title": title}
+        entry = {"url": url, "number": issue_number, "title": title}
+        for key in ("merged_at", "closed_at", "mergedAt", "closedAt"):
+            ts_when = _parse_ts(detail.get(key))
+            if ts_when is not None:
+                entry["when"] = ts_when
+                break
+        known[number] = entry
     return repo, known, decided_at
 
 

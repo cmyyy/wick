@@ -335,6 +335,8 @@ def _selftest() -> int:
             assert "background:rgba(198,144,38,.12)" in _CSS
             assert ".badge.merged{color:#b0b6c3" in _CSS
             assert "background:rgba(176,182,195,.10)" in _CSS
+            assert "height:20px" in _CSS and "min-width:58px" in _CSS
+            assert ".row .badge{width:100%}" in _CSS
             assert re.search(r'data-beat="[^"]+">[^<]*秒<', data_html), data_html
             assert re.search(r'data-ok-age="[^"]+">[^<]*秒前<', data_html), data_html
             for js_unit in ('" 秒"', '" 分钟"', '" 小时"', '" 秒前"',
@@ -445,15 +447,22 @@ def _selftest() -> int:
             finally:
                 hro.close()
             assert ('<span class="heat-cell lv4" '
-                    'title="2026-12-27 · 5 个 PR"></span>') in heat_html, heat_html
+                    'title="2026-12-27 · 5 个 PR" '
+                    'data-tip="2026-12-27 · 5 个 PR"></span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv3" '
-                    'title="2026-12-25 · 3 个 PR"></span>') in heat_html, heat_html
+                    'title="2026-12-25 · 3 个 PR" '
+                    'data-tip="2026-12-25 · 3 个 PR"></span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv1" '
-                    'title="2026-12-23 · 1 个 PR"></span>') in heat_html, heat_html
+                    'title="2026-12-23 · 1 个 PR" '
+                    'data-tip="2026-12-23 · 1 个 PR"></span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv0" '
-                    'title="2026-12-22 · 0 个 PR"></span>') in heat_html, heat_html
+                    'title="2026-12-22 · 0 个 PR" '
+                    'data-tip="2026-12-22 · 0 个 PR"></span>') in heat_html, heat_html
             assert ('<span class="heat-cell lv0 future" '
-                    'title="2026-12-27 · 0 个 PR"></span>') in future_html, future_html
+                    'title="2026-12-27 · 0 个 PR" '
+                    'data-tip="2026-12-27 · 0 个 PR"></span>') in future_html, future_html
+            assert 'data-tip=' in heat_html, heat_html
+            assert 'id="tip"' in heat_page, heat_page
             assert "2025-12-22" in heat_html and "2026-12-27" in heat_html
             assert "近一年 9 个 PR · 最高 1 天 5 个" in heat_html, heat_html
             assert heat_html.count('class="heat-cell ') == 371 + 5, heat_html
@@ -649,26 +658,34 @@ def _selftest() -> int:
 
             # #232: GET /prs 列出开着（锚 PR url）与最近合并/关闭.
             prs_html = render_prs_page(data)
-            for marker in ("<h1>PR</h1>", 'href="/"',
-                           'class="btn" href="/">看板</a>',
+            for marker in ("<h1>PR</h1>", 'class="crumbs"',
+                           '<a href="/">看板</a>',
+                           'class="sep">/</span><span>PR</span>',
                            "PR 状态更新于", "开着的（待你合）",
                            "最近合并 / 关闭",
                            "PR #4242 · #10 有 PR 那条 · 待你合",
                            'href="https://github.com/cmyyy/wick/pull/4242"',
-                           "PR #205 · 已合并", "PR #214 · 已关闭"):
+                           ">PR #205<", ">PR #214<",
+                           '<span class="badge closed">已关闭</span>',
+                           "显示最近 20 条"):
                 assert marker in prs_html, (marker, prs_html)
             assert "没有 —— PR 都合了" not in prs_html
+            assert 'main class="prs-main"' in prs_html, prs_html
+            assert "main.prs-main{max-width:1080px}" in _CSS
+            prs_recent = prs_html.split("最近合并 / 关闭", 1)[1]
+            assert "已合并" not in prs_recent, prs_recent
             # #234 / #242: GET /spend 4 个数字 tile、每日柱图、窗口 chips、
             # 逐日表格；人民币换算可调。
             spend_html = render_spend_page(data)
             today_spend = datetime.now().astimezone().date()
-            for marker in ("<h1>花费</h1>", 'href="/"',
-                           'class="btn" href="/">看板</a>',
+            for marker in ("<h1>花费</h1>", 'class="crumbs"',
+                           '<a href="/">看板</a>',
                            f"{(today_spend - timedelta(days=29)):%m-%d} ~ "
                            f"{today_spend:%m-%d}",
-                           "汇总", "今日", "近 7 天",
-                           "近 30 天", "日均", "逐日 · 最近 30 天",
-                           "每日花费 · 最近 30 天", 'class="spend-chart"',
+                           'class="spend-range"',
+                           "今日", "近 7 天",
+                           "近 30 天", "日均",
+                           "每日花费 · 近 30 天", 'class="spend-chart"',
                            'class="spend-bars"', 'class="spend-axis"',
                            'class="spend-tick"', 'class="spend-table"',
                            "<th>日期</th>", '<th class="num">花费</th>',
@@ -680,11 +697,26 @@ def _selftest() -> int:
                            'class="spend-bar today"', 'title="1,234"',
                            "最贵 10 个事件", "¥0.86", "≈ $0.12",
                            "¥4.46",
-                           f'href="/event?id={e_pr}"', "#10 · 有 PR 那条"):
+                           f'href="/event?id={e_pr}"',
+                           'class="spend-top-row"',
+                           '<span class="spend-top-issue">#10</span>',
+                           ">有 PR 那条</span>"):
                 assert marker in spend_html, (marker, spend_html)
             assert spend_html.count('class="tile t-spend"') == 4, spend_html
             assert spend_html.count('class="spend-day"') == 30, spend_html
             assert "窗口" not in spend_html, spend_html
+            spent_block = spend_html.split("最贵 10 个事件", 1)[1]
+            assert "≈ $" not in spent_block, spent_block
+            assert "<td>{}</td>".format(today_spend.strftime("%m-%d")) in spend_html
+            assert "2026-" not in spend_html, spend_html
+            assert "汇总" not in spend_html, spend_html
+            assert "id=\"spend-summary\"" not in spend_html, spend_html
+            assert '<div class="spend-yaxis">' in spend_html, spend_html
+            assert '<span class="spend-ymax">¥3.60</span>' in spend_html, spend_html
+            assert '<span class="spend-peak">¥3.60</span>' in spend_html, spend_html
+            assert (f'<span class="spend-tick">{today_spend:%m-%d}</span>'
+                    in spend_html), spend_html
+            assert "仅显示有花费的 2 天" in spend_html, spend_html
             assert "grid-template-columns:repeat(4,minmax(0,1fr))" in _CSS
             assert "grid-template-columns:repeat(4,minmax(0,1fr))" in spend_html
             assert "<form" not in spend_html.lower()
@@ -730,16 +762,17 @@ def _selftest() -> int:
                       f"{today_spend:%m-%d}")
             range30 = (f"{(today_spend - timedelta(days=29)):%m-%d} ~ "
                        f"{today_spend:%m-%d}")
-            assert range7 in spend7 and "逐日 · 最近 7 天" in spend7, spend7
-            assert "每日花费 · 最近 7 天" in spend7, spend7
+            assert range7 in spend7 and "每日花费 · 近 7 天" in spend7, spend7
+            assert "每日花费 · 近 30 天" in spend30, spend30
             assert spend7.count('class="spend-day"') == 7, spend7
             assert spend30.count('class="spend-day"') == 30, spend30
             assert spend7.count("<tr><td>") == 1, spend7
             assert spend30.count("<tr><td>") == 2, spend30
             assert '<a class="on" href="/spend?days=7">7 天</a>' in spend7, spend7
             assert '<a class="on" href="/spend?days=30">30 天</a>' in spend30, spend30
-            assert day10 not in spend7, spend7
-            assert day10 in spend30, spend30
+            assert f"<td>{day10[5:]}</td>" not in spend7, spend7
+            assert f"<td>{day10[5:]}</td>" in spend30, spend30
+            assert "仅显示有花费的 2 天" in spend30, spend30
             spend_bad = render_spend_page(spend_days_db, 2)
             assert range30 in spend_bad and "窗口" not in spend_bad, spend_bad
             spend90 = render_spend_page(spend_days_db, 90)
@@ -777,10 +810,12 @@ def _selftest() -> int:
                 "</section>", 1)[0]
             assert 'class="merge-row"' not in merge_block, merge_block
             merged_prs_html = render_prs_page(data)
-            assert "没有 —— PR 都合了" in merged_prs_html, merged_prs_html
-            assert "PR #4242 · 已合并" in merged_prs_html, merged_prs_html
-            assert "待你合" not in merged_prs_html.split(
-                "开着的（待你合）", 1)[1].split("</section>", 1)[0]
+            assert "✓ 没有待合的 PR" in merged_prs_html, merged_prs_html
+            assert "没有 —— PR 都合了" not in merged_prs_html, merged_prs_html
+            assert ">PR #4242<" in merged_prs_html, merged_prs_html
+            assert "开着的（待你合）" not in merged_prs_html, merged_prs_html
+            merged_recent = merged_prs_html.split("最近合并 / 关闭", 1)[1]
+            assert "已合并" not in merged_recent, merged_recent
 
             conn = dbmod.connect(data)
             dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
@@ -960,19 +995,20 @@ def _selftest() -> int:
                 prs_body = prs_resp.read().decode("utf-8")
                 assert prs_resp.status == 200, prs_resp.status
                 assert prs_resp.getheader("Content-Type", "").startswith("text/html")
-                for marker in ("PR", "开着的（待你合）", "最近合并 / 关闭",
-                               'class="btn" href="/">看板</a>'):
+                for marker in ("PR", "没有待合的 PR", "最近合并 / 关闭",
+                               'class="crumbs"'):
                     assert marker in prs_body, (marker, prs_body)
                 hc.request("GET", "/spend")
                 spend_resp = hc.getresponse()
                 spend_body = spend_resp.read().decode("utf-8")
                 assert spend_resp.status == 200, spend_resp.status
                 assert spend_resp.getheader("Content-Type", "").startswith("text/html")
-                for marker in ("花费", "汇总", "逐日", "最贵 10 个事件",
-                               "¥", 'class="btn" href="/">看板</a>',
-                               'class="spend-chart"',
+                for marker in ("花费", "每日花费 · 近 30 天", "最贵 10 个事件",
+                               "¥", 'class="crumbs"',
+                               'class="spend-chart"', 'class="spend-yaxis"',
                                'class="spend-table"'):
                     assert marker in spend_body, (marker, spend_body)
+                assert "汇总" not in spend_body, spend_body
                 assert spend_body.count('class="spend-day"') == 30, spend_body
                 hc.request("GET", "/spend?days=7")
                 days_resp = hc.getresponse()
