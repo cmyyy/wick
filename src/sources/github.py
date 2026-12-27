@@ -45,6 +45,11 @@ BODY_LIMIT = 4000  # issue bodies can be long; only the head is useful inside a 
 # watermark off by this much so an item that becomes visible one poll late is
 # still inside the next `since`; duplicates are absorbed by source_id dedupe.
 POLL_MARGIN = timedelta(seconds=60)
+# PR states (open/merged/closed) for the board badges. Refreshed alongside the
+# issue poll, but at most once per interval so the 60s poll does not burn API
+# quota on a list that changes rarely.
+PR_STATES_KEY = "github:pr_states"
+PR_STATES_INTERVAL = timedelta(minutes=10)
 
 
 TRUSTED_ENV = "WICK_TRUSTED_AUTHORS"
@@ -113,6 +118,75 @@ def _api_get(path: str, token: str | None, params: dict | None = None) -> tuple[
         raise RuntimeError(f"GitHub API {e.code} {hint}: {path}") from e
 
 
+def fetch_pulls(repo: str, token: str | None = None, per_page: int = 100) -> list[dict]:
+    """Fetch the repo's pull requests newest-updated first (all states)."""
+    data, _headers = _api_get(f"/repos/{repo}/pulls", token, {
+        "state": "all",
+        "sort": "updated",
+        "direction": "desc",
+        "per_page": str(per_page),
+    })
+    if not isinstance(data, list):
+        raise RuntimeError(f"意外的响应类型: {type(data)}")
+    return data
+
+
+def pr_states_from_pulls(pulls: list[dict]) -> dict[str, str]:
+    """Map PR number -> merged / open / closed.
+
+    `merged_at` wins over `state`: GitHub reports a merged PR as state=closed.
+    """
+    states: dict[str, str] = {}
+    for pr in pulls:
+        if not isinstance(pr, dict):
+            continue
+        number = pr.get("number")
+        if number is None:
+            continue
+        if pr.get("merged_at"):
+            state = "merged"
+        elif pr.get("state") == "open":
+            state = "open"
+        else:
+            state = "closed"
+        states[str(number)] = state
+    return states
+
+
+def refresh_pr_states(conn, repo: str, token: str | None = None, fetch=None,
+                      now: datetime | None = None) -> dict:
+    """Refresh meta `github:pr_states` at most once per PR_STATES_INTERVAL.
+
+    `fetch` is injectable (no args) for the self-check. A failed fetch leaves
+    the previous value untouched and returns ok=False; callers must not let it
+    break the issue poll.
+    """
+    now = now or _now()
+    raw = db.get_meta(conn, PR_STATES_KEY)
+    if raw:
+        try:
+            old = json.loads(raw)
+            fetched_at = datetime.fromisoformat(str(old.get("fetched_at", "")))
+        except (TypeError, ValueError):
+            fetched_at = None
+        if fetched_at is not None:
+            if fetched_at.tzinfo is None:
+                fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+            if now - fetched_at < PR_STATES_INTERVAL:
+                return {"ok": True, "skipped": True, "fetched": 0}
+
+    if fetch is None:
+        fetch = lambda: fetch_pulls(repo, token=token)  # noqa: E731
+    try:
+        pulls = fetch()
+        prs = pr_states_from_pulls(pulls)
+    except Exception as exc:  # noqa: BLE001 - keep the old states, never fail poll
+        return {"ok": False, "fetched": 0, "error": str(exc)}
+    db.set_meta(conn, PR_STATES_KEY, json.dumps(
+        {"fetched_at": _iso(now), "prs": prs}, ensure_ascii=False))
+    return {"ok": True, "skipped": False, "fetched": len(prs)}
+
+
 def fetch_issues(repo: str, since: str | None = None, token: str | None = None,
                  per_page: int = 100, max_pages: int = 10) -> list[dict]:
     """Fetch issues (PRs included by the API, filtered by the caller), oldest update first."""
@@ -155,10 +229,12 @@ def summarize(issue: dict, repo: str) -> dict:
 
 
 def poll(conn, repo: str, fetch=None, token: str | None = None,
-         lookback_days: int = 7) -> dict:
+         lookback_days: int = 7, fetch_prs=None) -> dict:
     """Run one incremental poll and enqueue new issues. Returns stats.
 
-    `fetch` is injectable so the self-check never hits the network.
+    `fetch` and `fetch_prs` are injectable so the self-check never hits the
+    network. PR state refresh is skipped when `fetch` is injected without
+    `fetch_prs` (old tests stay offline).
     """
     started = _now()
     watermark = started - POLL_MARGIN  # overlap window for GitHub list-index lag
@@ -170,6 +246,8 @@ def poll(conn, repo: str, fetch=None, token: str | None = None,
     if fetch is None:
         token = token if token is not None else resolve_token()
         fetch = lambda **kw: fetch_issues(token=token, **kw)  # noqa: E731
+        if fetch_prs is None:
+            fetch_prs = lambda: fetch_pulls(repo, token=token)  # noqa: E731
 
     raw = fetch(repo=repo, since=since)
     stats = {"fetched": len(raw), "skipped_pr": 0, "skipped_closed": 0,
@@ -197,6 +275,11 @@ def poll(conn, repo: str, fetch=None, token: str | None = None,
         stats["created" if created else "duplicate"] += 1
 
     db.set_meta(conn, meta_key, _iso(watermark))
+    if fetch_prs is not None:
+        try:
+            stats["pr_states"] = refresh_pr_states(conn, repo, fetch=fetch_prs)
+        except Exception as exc:  # noqa: BLE001 - PR states must not break the poll
+            stats["pr_states"] = {"ok": False, "error": str(exc)}
     stats["since"] = since
     stats["next_since"] = _iso(watermark)
     return stats
@@ -271,8 +354,58 @@ def _selftest() -> int:
         tzinfo=timezone.utc)
     assert captured_dt < before, (captured["since"], before)  # margin > 0
 
+    # --- PR states (#218): 3-state mapping, meta write, 10-minute throttle,
+    # failure keeps the old value.
+    pr_fixture = [
+        {"number": 205, "state": "closed", "merged_at": "2026-12-20T00:00:00Z"},
+        {"number": 217, "state": "open", "merged_at": None},
+        {"number": 214, "state": "closed", "merged_at": None},
+    ]
+    calls = []
+
+    def fake_prs():
+        calls.append(1)
+        return pr_fixture
+
+    t0 = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+    r1 = refresh_pr_states(conn, repo, fetch=fake_prs, now=t0)
+    assert r1["ok"] is True and r1["fetched"] == 3, r1
+    stored = json.loads(db.get_meta(conn, PR_STATES_KEY))
+    assert stored["fetched_at"] == "2026-12-27T12:00:00Z", stored
+    assert stored["prs"] == {"205": "merged", "217": "open", "214": "closed"}, stored
+
+    r2 = refresh_pr_states(conn, repo, fetch=fake_prs, now=t0 + timedelta(minutes=5))
+    assert r2.get("skipped") is True and len(calls) == 1, (r2, calls)
+    r3 = refresh_pr_states(conn, repo, fetch=fake_prs, now=t0 + timedelta(minutes=11))
+    assert r3["ok"] is True and not r3.get("skipped") and len(calls) == 2, (r3, calls)
+
+    old_meta = db.get_meta(conn, PR_STATES_KEY)
+
+    def fail_500():
+        raise RuntimeError("GitHub API 500 : /repos/cmyyy/wick/pulls")
+
+    r4 = refresh_pr_states(conn, repo, fetch=fail_500, now=t0 + timedelta(minutes=22))
+    assert r4["ok"] is False, r4
+    assert db.get_meta(conn, PR_STATES_KEY) == old_meta, "失败必须保留旧值"
+
+    # poll 顺带刷新 PR 状态，且失败不影响 poll 本身。
+    pconn = db.connect(":memory:")
+    ps = poll(pconn, repo, fetch=lambda repo, since: [],
+              fetch_prs=lambda: [{"number": 9, "state": "open", "merged_at": None}])
+    assert ps["pr_states"]["ok"] is True, ps
+    pstored = json.loads(db.get_meta(pconn, PR_STATES_KEY))
+    assert pstored["prs"] == {"9": "open"}, pstored
+    pconn.close()
+
+    fconn = db.connect(":memory:")
+    bad = poll(fconn, repo, fetch=lambda repo, since: [], fetch_prs=fail_500)
+    assert bad["fetched"] == 0 and bad["pr_states"]["ok"] is False, bad
+    assert db.get_meta(fconn, PR_STATES_KEY) is None
+    fconn.close()
+
     conn.close()
-    print("github.py selftest OK: PR 过滤 / 关闭过滤 / 去重 / 水位推进 / 正文截断")
+    print("github.py selftest OK: PR 过滤 / 关闭过滤 / 去重 / 水位推进 / 正文截断 / "
+          "PR 状态三态与节流 / 失败保留旧值")
     return 0
 
 

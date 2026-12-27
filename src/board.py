@@ -46,6 +46,10 @@ BIND_HOST = "127.0.0.1"
 SSE_POLL_SECONDS = 1
 SSE_HEARTBEAT_SECONDS = 15
 PROGRESS_LIMIT = 12
+PR_STATES_KEY = "github:pr_states"
+# The worker refreshes PR states every 10 minutes; a stamp older than this is
+# shown as stale on the board.
+PR_STATES_STALE = timedelta(minutes=15)
 
 # Only a real http(s) PR URL becomes a link. The approval detail stores the
 # URL the worker got back from `gh pr create` in `url`.
@@ -69,6 +73,21 @@ def _pr_url(detail: dict) -> str | None:
     if url and _PR_URL.match(url):
         return url
     return None
+
+
+def _pr_state_data(conn: sqlite3.Connection | None) -> tuple[dict[str, str], datetime | None]:
+    """Read meta `github:pr_states`. Malformed/missing reads as empty."""
+    rows = _query(conn, "SELECT value FROM meta WHERE key=?", (PR_STATES_KEY,))
+    if not rows:
+        return {}, None
+    data = _detail(rows[0]["value"])
+    raw = data.get("prs")
+    states: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for number, state in raw.items():
+            if state in ("open", "merged", "closed"):
+                states[str(number)] = str(state)
+    return states, _parse_ts(data.get("fetched_at"))
 
 
 def connect_ro(db_path: Path | str) -> sqlite3.Connection | None:
@@ -170,7 +189,10 @@ def _state_fingerprint(conn: sqlite3.Connection | None) -> tuple:
         spend = float(db.spend_since(conn, db.day_cutoff())["cost"] or 0)
     except sqlite3.Error:
         spend = None
-    return (business, alarm, ap, spend, _worker_alive(conn), _phase_state(conn))
+    pr_rows = _query(conn, "SELECT value FROM meta WHERE key=?", (PR_STATES_KEY,))
+    pr_states = pr_rows[0]["value"] if pr_rows else None
+    return (business, alarm, ap, spend, _worker_alive(conn), _phase_state(conn),
+            pr_states)
 
 
 def _parse_ts(raw) -> datetime | None:
@@ -396,11 +418,24 @@ def _need_html(conn: sqlite3.Connection | None) -> str:
 
 # ----------------------------------------------------------------- progress
 
-def _event_badge(status: str, approvals: list[tuple[str, dict]]) -> tuple[str, str]:
+def _event_badge(status: str, approvals: list[tuple[str, dict]],
+                 pr_states: dict[str, str] | None = None) -> tuple[str, str]:
     """Status badge text and CSS class, checked in the order the issue fixes."""
     if any(a_status == "waiting" for a_status, _ in approvals):
         return "待批准", "wait"
-    if any(_pr_url(detail) for _, detail in approvals):
+    pr_url = next((u for _, d in approvals if (u := _pr_url(d))), None)
+    if pr_url:
+        state = None
+        if pr_states:
+            match = _PR_NUMBER.search(pr_url)
+            if match:
+                state = pr_states.get(match.group(1))
+        if state == "open":
+            return "PR 开着", "pr"
+        if state == "merged":
+            return "已合并", "merged"
+        if state == "closed":
+            return "已关闭", "closed"
         return "已提 PR", "pr"
     if status == "failed":
         return "失败", "fail"
@@ -411,11 +446,12 @@ def _event_badge(status: str, approvals: list[tuple[str, dict]]) -> tuple[str, s
     return "完成", "done"
 
 
-def _progress_row_html(row, approvals: list[tuple[str, dict]]) -> str:
+def _progress_row_html(row, approvals: list[tuple[str, dict]],
+                       pr_states: dict[str, str] | None = None) -> str:
     source_id = str(row["source_id"])
     payload = _detail(row["payload"])
     title = str(payload.get("title") or "").strip() or source_id
-    badge_text, badge_cls = _event_badge(str(row["status"]), approvals)
+    badge_text, badge_cls = _event_badge(str(row["status"]), approvals, pr_states)
 
     url = None
     for _, detail in approvals:
@@ -477,9 +513,95 @@ def _progress_html(conn: sqlite3.Connection | None) -> str:
         by_event.setdefault(row["event_id"], []).append(
             (str(row["status"]), _detail(row["detail"]))
         )
+    pr_states, _fetched_at = _pr_state_data(conn)
     return "\n".join(
-        _progress_row_html(row, by_event.get(row["id"], [])) for row in rows
+        _progress_row_html(row, by_event.get(row["id"], []), pr_states) for row in rows
     )
+
+
+def _merge_html(conn: sqlite3.Connection | None) -> str:
+    """「待你合 PR」: PRs still open according to meta `github:pr_states`.
+
+    State comes from the poll meta; title/issue number/url come from the
+    matching local approval so each line can anchor to the PR URL.
+    """
+    pr_states, fetched_at = _pr_state_data(conn)
+    age_html = ""
+    if fetched_at is not None:
+        age = max(0.0, (datetime.now(timezone.utc) - fetched_at).total_seconds())
+        stale = age > PR_STATES_STALE.total_seconds()
+        age_text = _relative_time(fetched_at) + (" · 可能已旧" if stale else "")
+        cls = "pr-age stale" if stale else "pr-age"
+        safe_fetched = html.escape(fetched_at.isoformat(), quote=True)
+        age_html = (f'<div class="{cls}" data-fetched="{safe_fetched}">'
+                    f'PR 状态更新于 <span class="pr-age-text">'
+                    f'{html.escape(age_text)}</span></div>')
+
+    if fetched_at is None and not pr_states:
+        return '<p class="empty">还没有 PR 状态（等下次 poll）</p>'
+
+    open_nums = sorted(
+        (int(n) for n, s in pr_states.items() if s == "open" and n.isdigit()),
+        reverse=True,
+    )
+    if not open_nums:
+        return age_html + '<p class="empty">没有 —— PR 都合了</p>'
+
+    known: dict[int, dict] = {}
+    rows = _query(
+        conn,
+        "SELECT a.detail AS adetail, e.payload AS epayload, e.source_id AS source_id "
+        "FROM approvals a LEFT JOIN events e ON e.id = a.event_id "
+        "ORDER BY a.id DESC",
+    )
+    repo = None
+    for row in rows:
+        detail = _detail(row["adetail"])
+        payload = _detail(row["epayload"])
+        source_id = str(row["source_id"] or "")
+        if repo is None:
+            if detail.get("repo"):
+                repo = str(detail.get("repo"))
+            elif "#" in source_id:
+                repo = source_id.split("#", 1)[0]
+        url = _pr_url(detail)
+        if not url:
+            continue
+        match = _PR_NUMBER.search(url)
+        if not match:
+            continue
+        number = int(match.group(1))
+        if number in known:
+            continue
+        issue_number = detail.get("number")
+        if issue_number is None and "#" in source_id:
+            issue_number = source_id.rsplit("#", 1)[-1]
+        title = str(payload.get("title") or detail.get("title")
+                    or detail.get("pr_title") or "").strip()
+        known[number] = {"url": url, "number": issue_number, "title": title}
+
+    lines = []
+    for number in open_nums:
+        info = known.get(number, {})
+        url = info.get("url")
+        if not url and repo:
+            url = f"https://github.com/{repo}/pull/{number}"
+        issue_number = info.get("number")
+        title = info.get("title") or ""
+        what = f"#{issue_number} {title}".strip() if issue_number is not None else title
+        inner = (
+            f'<span class="pr">PR #{number}</span>'
+            + (f'<span class="what"> · {html.escape(what)} · </span>'
+               if what else '<span class="what"> · </span>')
+            + '<span class="wait">等你合</span>'
+        )
+        if url and _HTTP_URL.match(str(url)):
+            lines.append(
+                f'<a class="merge-row" href="{html.escape(str(url), quote=True)}" '
+                f'target="_blank" rel="noopener">{inner}</a>')
+        else:
+            lines.append(f'<div class="merge-row">{inner}</div>')
+    return age_html + "\n".join(lines)
 
 
 # ----------------------------------------------------------------- sidebar
@@ -704,7 +826,8 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         (event_id,),
     )
     appr_pairs = [(str(a["status"]), _detail(a["detail"])) for a in approvals]
-    badge_text, badge_cls = _event_badge(str(row["status"]), appr_pairs)
+    pr_states, _fetched_at = _pr_state_data(conn)
+    badge_text, badge_cls = _event_badge(str(row["status"]), appr_pairs, pr_states)
     latest = approvals[0] if approvals else None
     adetail = _detail(latest["detail"]) if latest is not None else {}
 
@@ -948,6 +1071,8 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .badge{display:inline-block;padding:1px 7px;border-radius:3px;font-size:11.5px;
   font-weight:600;white-space:nowrap;text-align:center}
 .badge.pr{color:var(--ok);background:#e5f3ea;border:1px solid #c3dfcc}
+.badge.merged{color:var(--ok);background:#e5f3ea;border:1px solid #c3dfcc}
+.badge.closed{color:var(--muted);background:#eff0f1;border:1px solid #dcdfe2}
 .badge.done{color:#4d5359;background:#eff0f1;border:1px solid #dcdfe2}
 .badge.fail{color:var(--bad);background:#f7e8e8;border:1px solid #e6c4c4}
 .badge.wait{color:var(--warn);background:#fbf0d9;border:1px solid #e8d3a2}
@@ -983,6 +1108,13 @@ a.row:hover,a.dec:hover,a.fail:hover{background:#f7f7f5;text-decoration:none}
 .fail .who{color:var(--muted);font-size:12px}
 .alarm{font-size:12.5px;padding:4px 0}
 .alarm .t{color:var(--muted);font-size:11.5px}
+.pr-age{font-size:11.5px;color:var(--muted);padding:2px 0 6px}
+.pr-age.stale{color:var(--warn)}
+.merge-row{display:flex;gap:4px;align-items:baseline;padding:7px 0;
+  border-top:1px solid var(--line);font-size:12.5px;color:inherit;
+  text-decoration:none;overflow-wrap:anywhere}
+.merge-row .what{color:var(--muted)}
+.merge-row .wait{white-space:nowrap;font-weight:600;color:var(--warn)}
 .empty{color:var(--muted);font-size:12.5px}
 .foot{margin-top:20px;font-size:12px;color:var(--muted)}
 """
@@ -1030,6 +1162,14 @@ _SCRIPT = """<script>
         : ss < 3600 ? "已 " + Math.floor(ss / 60) + " 分钟"
         : "已 " + Math.floor(ss / 3600) + " 小时";
     }
+    var fets = document.querySelectorAll("[data-fetched]");
+    for (var p = 0; p < fets.length; p++) {
+      var fs = secs(fets[p].getAttribute("data-fetched"));
+      if (fs === null) continue;
+      var el = fets[p].querySelector(".pr-age-text");
+      if (el) el.textContent = relText(fs) + (fs > 900 ? " · 可能已旧" : "");
+      fets[p].classList.toggle("stale", fs > 900);
+    }
   }
   tick();
   setInterval(tick, 1000);
@@ -1060,6 +1200,7 @@ def render_page(db_path: Path | str) -> str:
         now = _now_html(conn)
         need = _need_html(conn)
         progress = _progress_html(conn)
+        merge = _merge_html(conn)
         spend = _spend_html(conn)
         decisions = _decisions_html(conn)
         failures = _failures_html(conn)
@@ -1097,6 +1238,12 @@ def render_page(db_path: Path | str) -> str:
 </div>
 </section>
 <aside style="display:flex;flex-direction:column;gap:16px">
+<section class="panel" id="merge">
+<h2>待你合 PR</h2>
+<div class="body">
+{merge}
+</div>
+</section>
 <section class="panel" id="spend">
 <h2>今日花费</h2>
 <div class="body">
@@ -1250,7 +1397,8 @@ def _selftest() -> int:
             missing_html = render_page(missing)
             assert not missing.exists(), "看板不该创建数据库文件"
             for marker in ("进度 · 最近 12 件", "今日花费", "最近决定", "最近失败",
-                           "告警", "无需批准", "python src/cli.py approve"):
+                           "告警", "无需批准", "python src/cli.py approve",
+                           "待你合 PR", "还没有 PR 状态"):
                 assert marker in missing_html, (marker, missing_html)
 
             # Empty DB (schema present, no rows) renders without writing.
@@ -1261,7 +1409,8 @@ def _selftest() -> int:
             assert digest(empty) == empty_before, "空库渲染改动了数据库文件"
             for marker in ("进度 · 最近 12 件", "无需批准", "没有等待中的审批",
                            "已批 0 · 已拒 0", "近 30 天人工决定 0 次",
-                           "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>'):
+                           "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
+                           "待你合 PR"):
                 assert marker in empty_html, (marker, empty_html)
             assert "最近告警" not in empty_html
 
@@ -1422,6 +1571,7 @@ def _selftest() -> int:
                 'title="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242<",
                 "GitHub 轮询:down:SSL", "· 最近一条",
+                "待你合 PR", "还没有 PR 状态",
                 '<div class="need attention" id="need">',
                 f"#{aid_wait} · 提 PR · 等待批准的标题",
                 f"python src/cli.py approve {aid_wait}",
@@ -1482,6 +1632,71 @@ def _selftest() -> int:
             assert "None" not in detail_html, "缺失数据不该渲染成 None"
             assert "<script" not in detail_html.lower(), "详情页不需要 JS"
             assert "<form" not in detail_html.lower() and "<button" not in detail_html.lower()
+
+            # #218: PR state badges (open/merged/closed) + fallback, and the
+            # 「待你合 PR」 block (open list and empty state).
+            conn = dbmod.connect(data)
+            fp_before = _state_fingerprint(conn)
+            now_pr = dbmod.now()
+            dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
+                "fetched_at": now_pr,
+                "prs": {"4242": "open", "205": "merged", "214": "closed"},
+            }))
+            fp_after = _state_fingerprint(conn)
+            conn.close()
+            assert fp_before != fp_after, "PR 状态变化应改变 SSE 指纹"
+            pr_open_html = render_page(data)
+            for marker in ("待你合 PR", "PR 状态更新于", "PR #4242",
+                           'href="https://github.com/cmyyy/wick/pull/4242"',
+                           "#10 有 PR 那条", "等你合", ">PR 开着<"):
+                assert marker in pr_open_html, (marker, pr_open_html)
+            open_detail = render_event_page(data, e_pr)
+            assert open_detail is not None and ">PR 开着<" in open_detail
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/205"})],
+                {"205": "merged"}) == ("已合并", "merged")
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/214"})],
+                {"214": "closed"}) == ("已关闭", "closed")
+            assert _event_badge("done", [("approved", {
+                "url": "https://github.com/cmyyy/wick/pull/999"})],
+                {"205": "merged"}) == ("已提 PR", "pr")
+
+            conn = dbmod.connect(data)
+            dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
+                "fetched_at": now_pr, "prs": {"4242": "merged"}}))
+            conn.close()
+            merged_html = render_page(data)
+            assert ">已合并<" in merged_html and ">PR 开着<" not in merged_html, merged_html
+            assert "没有 —— PR 都合了" in merged_html, merged_html
+            assert 'id="merge"' in merged_html and "PR #4242" not in merged_html.split(
+                'id="merge"', 1)[1].split("</section>", 1)[0]
+
+            conn = dbmod.connect(data)
+            dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
+                "fetched_at": now_pr, "prs": {"4242": "closed"}}))
+            conn.close()
+            closed_html = render_page(data)
+            assert ">已关闭<" in closed_html and ">已提 PR<" not in closed_html.split(
+                'id="progress"', 1)[1].split("</section>", 1)[0], closed_html
+
+            old_fetched = (datetime.now(timezone.utc)
+                           - timedelta(minutes=30)).isoformat(timespec="seconds")
+            conn = dbmod.connect(data)
+            dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
+                "fetched_at": old_fetched, "prs": {"4242": "open"}}))
+            conn.close()
+            stale_pr_html = render_page(data)
+            assert "可能已旧" in stale_pr_html, stale_pr_html
+
+            # Fallback: no meta -> the old 已提 PR badge and no PR list.
+            conn = dbmod.connect(data)
+            conn.execute("DELETE FROM meta WHERE key=?", (PR_STATES_KEY,))
+            conn.commit()
+            conn.close()
+            restored_html = render_page(data)
+            assert ">已提 PR<" in restored_html, restored_html
+            assert "还没有 PR 状态" in restored_html, restored_html
 
             fail_detail = render_event_page(data, e_fail)
             assert fail_detail is not None
