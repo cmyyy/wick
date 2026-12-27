@@ -61,11 +61,11 @@ def _selftest() -> int:
             empty_before = digest(empty)
             empty_html = render_page(empty)
             assert digest(empty) == empty_before, "空库渲染改动了数据库文件"
-            for marker in ("最近活动 · 最近 5 条", "没有等待中的审批",
-                           "已批 0 · 已拒 0",
+            for marker in ("最近活动 · 最近 5 条",
                            "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
                            "待你合 PR"):
                 assert marker in empty_html, (marker, empty_html)
+            assert "等待你批准" not in empty_html
             assert "验收目标" not in empty_html
             assert "无需批准" not in empty_html
             assert 'class="now' not in empty_html, "空闲时不渲染 now 行"
@@ -243,11 +243,6 @@ def _selftest() -> int:
                 "待你合 PR", "还没有 PR 状态",
                 'class="alarm-banner"',
                 "告警：GitHub 轮询:down:SSL · ",
-                '<div class="tile t-approve waiting" id="approve">',
-                '<div class="v waiting">1</div>',
-                f"#{aid_wait} · 提 PR · 等待批准的标题",
-                f"python src/cli.py approve {aid_wait}",
-                "python src/cli.py approve &lt;id&gt;",
                 # Spend tile: bar, calls/tokens/week, 7-day SVG area chart.
                 '<div class="v">¥0.86 <span class="u">≈ $0.12</span> '
                 '<span class="u">/ ¥36.00 上限</span></div>',
@@ -273,34 +268,32 @@ def _selftest() -> int:
             assert "只读 · 数据变化即刷新" not in data_html
             assert 'class="foot"' not in data_html
 
-            assert data_html.count('href="/approvals"') == 2, data_html
+            assert data_html.count('href="/approvals"') == 1, data_html
             assert data_html.count('href="/prs"') == 1
             assert data_html.count('href="/spend"') == 1
             assert data_html.count('href="/events?st=failed"') == 1
             assert 'class="tile-link" href="/spend"' in data_html
-            assert data_html.count(">查看全部<") == 4
+            assert data_html.count(">查看全部<") == 3
             assert "查看明细" in data_html
             assert "--blue:#58a6ff" in _CSS
             assert ".t-spend{background:rgba(113,112,255,.10)" in _CSS
             assert "border-color:rgba(113,112,255,.28)" in _CSS
-            assert ".t-approve{background:rgba(16,185,129,.09)" in _CSS
-            assert "border-color:rgba(16,185,129,.25)" in _CSS
             assert ".t-merge{background:rgba(88,166,255,.09)" in _CSS
             assert "border-color:rgba(88,166,255,.25)" in _CSS
             assert "box-shadow:inset 0 2px 0 var(--blue)" in _CSS
             assert ".t-merge .v{color:var(--blue)}" in _CSS
             assert ".t-spend .v{color:var(--accent)}" in _CSS
-            assert ".t-approve .v{color:var(--ok)}" in _CSS
             assert '.tile-link{' in _CSS
             assert "验收目标" not in data_html
             assert data_html.count('<div class="tile t-target"') == 0
-            assert data_html.count('<div class="tile ') == 3
+            assert data_html.count('<div class="tile ') == 2
             assert data_html.count('<div class="tile t-spend"') == 1
-            assert data_html.count('<div class="tile t-approve') == 1
             assert data_html.count('<div class="tile t-merge') == 1
+            assert "等待你批准" not in data_html
+            assert 'id="approve"' not in data_html
             assert data_html.count('<svg') == 1, "面积图应在"
             assert "--bg:#08090a" in _CSS
-            assert "repeat(3,1fr)" in _CSS
+            assert "repeat(2,minmax(0,1fr))" in _CSS
             assert "--accent:#7170ff" in _CSS
             assert "max-width:1360px" in _CSS
             assert "@keyframes pulse" in _CSS
@@ -1153,21 +1146,14 @@ def _selftest() -> int:
                 sse_server.server_close()
                 sse_thread.join(timeout=10)
 
-            # Settling the last waiting approval turns the KPI tile green again.
+            # Settling the last waiting approval keeps the home page free of
+            # the removed 「等待你批准」 KPI tile.
             conn = dbmod.connect(data)
             dbmod.decide_approval(conn, aid_wait, True)
             conn.close()
             settled_html = render_page(data)
-            approve_block = settled_html.split('id="approve"', 1)[1].split(
-                "</div>\n</section>", 1)[0]
-            assert '<div class="tile t-approve" id="approve">' in settled_html, settled_html
-            assert 'class="v waiting"' not in settled_html
-            assert '<div class="v">0</div>' in approve_block, approve_block
-            assert "没有等待中的审批" in approve_block, approve_block
-            assert "最近放行：" in approve_block, approve_block
-            # Auto-approved grants count as 已批 in the raw tally; the human
-            # decision count no longer has a KPI tile.
-            assert "已批 7 · 已拒 1" in settled_html, settled_html
+            assert "等待你批准" not in settled_html, settled_html
+            assert 'id="approve"' not in settled_html, settled_html
             assert "验收目标" not in settled_html, settled_html
             events_empty = render_events_page(data, "waiting", 1)
             assert "没有符合条件的记录" in events_empty, events_empty
@@ -1205,7 +1191,7 @@ def _selftest() -> int:
         else:
             os.environ["WICK_USD_CNY"] = original_usd_cny
 
-    print("board.py selftest OK: Linear 单主色、KPI 三卡分色（紫花费 / 绿批准 / 蓝合 PR）/ "
+    print("board.py selftest OK: Linear 单主色、KPI 双卡分色（紫花费 / 蓝合 PR）/ "
           "每日 PR 近一年年历热力图（53 周列 × 7 天行、GitHub 五档绿、月份与 M/W/F 刻度）/ "
           "最近活动 5 条（标题优先 PR 标题）与 self_alarm 过滤 / "
           "/events 筛选分页、状态分布条、近 30 天柱图、chips 计数、底部分页 / "

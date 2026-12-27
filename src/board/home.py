@@ -9,7 +9,6 @@ from .theme import _CSS, _SCRIPT
 from .widgets import (
     _alarm_banner_html,
     _alarm_html,
-    _approve_tile_html,
     _decisions_html,
     _failures_html,
     _heartbeat_pill_html,
@@ -33,7 +32,6 @@ def render_page(db_path: Path | str, month: str | None = None,
         now = _now_html(conn)
         alarm_banner = _alarm_banner_html(conn)
         spend = _spend_tile_html(conn)
-        approve = _approve_tile_html(conn)
         merge = _merge_tile_html(conn)
         progress = _progress_html(conn)
         progress_total = _progress_total(conn)
@@ -66,7 +64,6 @@ def render_page(db_path: Path | str, month: str | None = None,
 {now}
 <section class="tiles">
 {spend}
-{approve}
 {merge}
 </section>
 <section class="panel" id="heatmap">
