@@ -6,12 +6,12 @@ that another connection changed the database:
 - header: worker heartbeat, poll last ok, today's spend / cap, render time.
 - 待批准条: green when nothing waits, yellow listing waiting approvals with
   the CLI command that decides them (the page has no buttons).
-- 每日 PR: 12-week GitHub-style heatmap of executed PR approvals by local day.
-- 最近活动 · 最近 8 条: last 8 business events (self_alarm excluded) by
+- 每日 PR: 26-week GitHub-style heatmap of executed PR approvals by local day.
+- 最近活动 · 最近 5 条: last 5 business events (self_alarm excluded) by
   updated_at, each with a status badge, title, source_id, PR anchor and
   local + relative time; a link opens /events for all events.
-- sidebar: today's spend (bar + 7-local-day history), last 5 decisions, last
-  3 failures, newest self_alarm.
+- sidebar: 30-day decision stacked bar, failed-event count + newest failure,
+  newest self_alarm (marked 已恢复 when historical).
 
 The connection is opened with SQLite's `mode=ro` URI and `query_only=ON`: the
 board never creates or writes the database, and there is no approval button in
@@ -47,9 +47,10 @@ DEFAULT_PORT = 8765
 BIND_HOST = "127.0.0.1"
 SSE_POLL_SECONDS = 1
 SSE_HEARTBEAT_SECONDS = 15
-PROGRESS_LIMIT = 8
+PROGRESS_LIMIT = 5
 EVENTS_PAGE_SIZE = 25
-HEATMAP_WEEKS = 12
+HEATMAP_WEEKS = 26
+DECISION_DAYS = 30
 AUTO_APPROVE_SINCE = "2026-12-16"
 PR_STATES_KEY = "github:pr_states"
 # The worker refreshes PR states every 10 minutes; a stamp older than this is
@@ -631,7 +632,7 @@ def _heat_level(count: int) -> int:
 
 def _pr_heatmap_html(conn: sqlite3.Connection | None,
                      today: date | None = None) -> str:
-    """12-week PR heatmap: 7 weekday rows x 12 week columns, local dates."""
+    """26-week PR heatmap: 7 weekday rows x 26 week columns, local dates."""
     today_local = today or datetime.now().astimezone().date()
     week_start = today_local - timedelta(days=today_local.weekday())
     start = week_start - timedelta(weeks=HEATMAP_WEEKS - 1)
@@ -1076,84 +1077,116 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
 
 
 def _decisions_html(conn: sqlite3.Connection | None) -> str:
+    """30-day decision stacked bar: auto / human-approved / rejected counts."""
     rows = _query(
         conn,
-        "SELECT id, event_id, status, detail, decided_at FROM approvals "
-        "WHERE status IN ('approved','rejected') AND decided_at IS NOT NULL "
-        "ORDER BY decided_at DESC, id DESC LIMIT 5",
+        "SELECT status, detail, decided_at FROM approvals "
+        "WHERE status IN ('approved','rejected') AND decided_at IS NOT NULL",
     )
-    if not rows:
-        return '<p class="empty">（暂无决定）</p>'
-    today_local = datetime.now().astimezone().date()
-    out = []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=DECISION_DAYS)
+    auto = human = rejected = 0
     for row in rows:
-        detail = _detail(row["detail"])
-        if detail.get("auto_approved_because"):
-            # mark_auto_approved grants without a human; never label it 已批.
-            label, cls = "自动", "a"
-        elif str(row["status"]) == "approved":
-            label, cls = "已批", "y"
-        else:
-            label, cls = "已拒", "n"
-        number = detail.get("number")
-        title = str(detail.get("title") or detail.get("pr_title") or "（无标题）")
-        what = f"#{number} {title}" if number is not None else title
-        what = _clip(what, 26)
         ts = _parse_ts(row["decided_at"])
-        if ts is not None:
-            local = ts.astimezone()
-            when = (local.strftime("%H:%M") if local.date() == today_local
-                    else local.strftime("%m-%d"))
+        if ts is None or ts < cutoff:
+            continue
+        if str(row["status"]) == "rejected":
+            rejected += 1
+        elif _detail(row["detail"]).get("auto_approved_because"):
+            # mark_auto_approved grants without a human; never label it 人批.
+            auto += 1
         else:
-            when = str(row["decided_at"] or "")
-        inner = (
-            f'<span class="verdict {cls}">{label}</span>'
-            f'<span class="what" title="{html.escape(what, quote=True)}">'
-            f'{html.escape(what)}</span>'
-            f'<span class="t">{html.escape(when)}</span>'
-        )
-        if row["event_id"] is not None:
-            out.append(
-                f'<a class="dec" href="/event?id={row["event_id"]}">{inner}</a>')
-        else:
-            out.append(f'<div class="dec">{inner}</div>')
-    return "\n".join(out)
+            human += 1
+    total = auto + human + rejected
+    if total == 0:
+        return '<p class="empty">（暂无决定）</p>'
+    segments = []
+    for count, cls in ((auto, "auto"), (human, "human"), (rejected, "reject")):
+        if count <= 0:
+            continue
+        pct = count * 100.0 / total
+        segments.append(
+            f'<span class="dec-seg {cls}" style="width:{pct:.1f}%"></span>')
+    return (
+        f'<div class="dec-bar" role="img" aria-label="近 {DECISION_DAYS} 天决定构成">'
+        f'{"".join(segments)}</div>'
+        f'<div class="dec-legend">自动 {auto} · 人批 {human} · 驳回 {rejected}</div>'
+        '<a class="panel-more dec-more" href="/approvals">查看全部 →</a>'
+    )
 
 
 def _failures_html(conn: sqlite3.Connection | None) -> str:
+    """Failed-event count plus the newest failure, with a /events?st=failed link."""
     rows = _query(
         conn,
-        "SELECT id, source_id, error, updated_at FROM events "
-        "WHERE status='failed' ORDER BY updated_at DESC, id DESC LIMIT 3",
+        "SELECT COUNT(*) AS c FROM events WHERE status='failed'",
     )
-    if not rows:
+    total = int(rows[0]["c"]) if rows else 0
+    if total == 0:
         return '<p class="empty">（暂无失败）</p>'
-    out = []
-    for row in rows:
-        error = str(row["error"] or "").strip()
-        first = error.splitlines()[0] if error else "（无错误信息）"
-        why = _clip(first, 60)
+    latest_rows = _query(
+        conn,
+        "SELECT id, source_id, error, updated_at FROM events "
+        "WHERE status='failed' ORDER BY updated_at DESC, id DESC LIMIT 1",
+    )
+    recent = ""
+    if latest_rows:
+        row = latest_rows[0]
+        source = str(row["source_id"] or "").strip()
+        if not source:
+            error = str(row["error"] or "").strip()
+            source = error.splitlines()[0] if error else "（无错误信息）"
+        source = _clip(source, 24)
         raw_ts = str(row["updated_at"])
         ts = _parse_ts(raw_ts)
-        when = _short_local(ts) if ts is not None else raw_ts
-        who = f"{row['source_id']} · {when}"
-        out.append(
-            f'<a class="fail" href="/event?id={row["id"]}">'
-            f'<div class="why">{html.escape(why)}</div>'
-            f'<div class="who">{html.escape(who)}</div>'
-            "</a>"
+        when = ts.astimezone().strftime("%m-%d") if ts is not None else raw_ts
+        recent = (
+            f'<div class="fail-recent" title="{html.escape(source, quote=True)}">'
+            f'最近：{html.escape(when)} {html.escape(source)}</div>'
         )
-    return "\n".join(out)
+    return (
+        '<div class="fail-stat">'
+        f'<div class="v">{total}</div>'
+        f'{recent}'
+        '<a class="panel-more fail-more" href="/events?st=failed">查看全部 →</a>'
+        '</div>'
+    )
 
 
 def _latest_alarm(conn: sqlite3.Connection | None):
     rows = _query(
         conn,
-        "SELECT source_id, payload, updated_at FROM events "
+        "SELECT id, source_id, payload, updated_at FROM events "
         "WHERE source_type='self_alarm' "
         "ORDER BY updated_at DESC, id DESC LIMIT 1",
     )
     return rows[0] if rows else None
+
+
+def _alarm_recovered(conn: sqlite3.Connection | None, row) -> bool:
+    """True when the newest alarm is historical: recovered notice, newer
+    recovery in the same source family, or the worker is alive again."""
+    source = str(row["source_id"] or "")
+    if ":recovered:" in source or source.endswith(":recovered"):
+        return True
+    if _worker_alive(conn):
+        return True
+    family = source.split(":", 1)[0]
+    rows = _query(
+        conn,
+        "SELECT id, source_id, updated_at FROM events "
+        "WHERE source_type='self_alarm' "
+        "ORDER BY updated_at DESC, id DESC",
+    )
+    for other in rows:
+        other_source = str(other["source_id"] or "")
+        if not (other_source == f"{family}:recovered"
+                or other_source.startswith(f"{family}:recovered:")):
+            continue
+        if (str(other["updated_at"]) > str(row["updated_at"])
+                or (str(other["updated_at"]) == str(row["updated_at"])
+                    and int(other["id"]) > int(row["id"]))):
+            return True
+    return False
 
 
 def _alarm_html(conn: sqlite3.Connection | None) -> str:
@@ -1165,9 +1198,12 @@ def _alarm_html(conn: sqlite3.Connection | None) -> str:
     raw_ts = str(row["updated_at"])
     ts = _parse_ts(raw_ts)
     when = _short_local(ts) if ts is not None else raw_ts
+    recovered = _alarm_recovered(conn, row)
+    cls = "alarm recovered" if recovered else "alarm open"
+    state = '<span class="alarm-state">已恢复</span>' if recovered else ""
     return (
-        '<div class="alarm">'
-        f'<div>{html.escape(title)}</div>'
+        f'<div class="{cls}">'
+        f'<div class="alarm-title">{html.escape(title)}{state}</div>'
         f'<div class="t">{html.escape(when)} · 最近一条</div>'
         "</div>"
     )
@@ -1866,17 +1902,18 @@ main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24p
 #heatmap{margin-bottom:18px}
 .panel .body.heat-body{display:flex;align-items:flex-end;justify-content:space-between;
   gap:16px;padding:12px 16px;flex-wrap:wrap}
-.heat-wrap{display:flex;flex-direction:column;gap:5px}
+.heat-wrap{display:flex;flex-direction:column;gap:5px;flex:1;min-width:0}
 .heat-grid{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,12px);
-  grid-auto-columns:12px;gap:3px}
+  grid-auto-columns:minmax(12px,1fr);gap:3px}
 .heat-cell{display:block;width:12px;height:12px;border-radius:2px;background:#1b2532}
+.heat-grid .heat-cell{width:auto}
 .heat-cell.lv0{background:#1b2532}
 .heat-cell.lv1{background:#0e4a52}
 .heat-cell.lv2{background:#166f75}
 .heat-cell.lv3{background:#2e9a96}
 .heat-cell.lv4{background:#4fd1c5}
-.heat-months{display:grid;grid-auto-flow:column;grid-auto-columns:12px;gap:3px;
-  height:14px;font-size:11px;color:var(--dim)}
+.heat-months{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(12px,1fr);
+  gap:3px;height:14px;font-size:11px;color:var(--dim)}
 .heat-month{white-space:nowrap;overflow:visible}
 .heat-legend{display:flex;align-items:center;gap:3px;font-size:12px;
   color:var(--dim);white-space:nowrap}
@@ -1921,27 +1958,25 @@ aside{display:flex;flex-direction:column;gap:16px}
 .pr{font-size:12.5px;font-weight:600;color:var(--cyan);white-space:nowrap}
 .when{font-size:12px;color:var(--dim);text-align:right;white-space:nowrap}
 
-.dec{display:grid;grid-template-columns:44px 1fr auto;gap:8px;font-size:12.5px;
-  padding:7px 0;border-top:1px solid var(--line);align-items:baseline}
-.dec:first-child{border-top:0}
-.dec .verdict{font-weight:600;color:var(--muted)}
-.dec .verdict.y{color:var(--green)}
-.dec .verdict.n{color:var(--red)}
-.dec .verdict.a{color:var(--muted)}
-.dec .what{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-  color:#c2d0de}
-.dec .t{color:var(--dim);font-size:12px;white-space:nowrap}
-.fail{font-size:12.5px;padding:7px 0;border-top:1px solid var(--line);
-  color:inherit;text-decoration:none}
-.fail:first-child{border-top:0}
-.fail .why{color:var(--red);white-space:nowrap;overflow:hidden;
-  text-overflow:ellipsis}
-.fail .who{color:var(--dim);font-size:12px}
+.dec-bar{display:flex;height:14px;border-radius:4px;overflow:hidden;
+  background:#1a2431;margin:7px 0 8px}
+.dec-seg{display:block;height:100%}
+.dec-seg.auto{background:var(--muted)}
+.dec-seg.human{background:var(--green)}
+.dec-seg.reject{background:var(--red)}
+.dec-legend{font-size:12px;color:var(--dim)}
+.dec-more,.fail-more{display:block;text-align:right;margin-top:8px}
+.fail-stat .v{font-size:31px;font-weight:700;line-height:1.15;color:var(--red);
+  font-family:var(--mono);margin-top:3px}
+.fail-recent{font-size:12.5px;color:var(--muted);margin-top:3px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .alarm{font-size:12.5px;padding:4px 0}
 .alarm .t{color:var(--dim);font-size:12px}
-a.row,a.dec,a.fail{color:inherit;text-decoration:none}
-a.row:hover,a.dec:hover,a.fail:hover{text-decoration:none}
-.dec:hover,.fail:hover{background:rgba(255,255,255,.03)}
+.alarm.open .alarm-title{color:#ff9b94;font-weight:600}
+.alarm.recovered .alarm-title{color:var(--muted)}
+.alarm-state{color:var(--dim);font-size:12px;font-weight:400;margin-left:6px}
+a.row{color:inherit;text-decoration:none}
+a.row:hover{text-decoration:none}
 .pr-age{font-size:12px;color:var(--dim);padding:2px 0 6px}
 .pr-age.stale{color:var(--amber)}
 .merge-row{display:flex;flex-wrap:wrap;gap:4px;align-items:baseline;
@@ -2147,7 +2182,7 @@ def render_page(db_path: Path | str) -> str:
 </section>
 <aside>
 <section class="panel" id="decisions">
-<h2>最近决定</h2>
+<h2>最近决定 · 近 {DECISION_DAYS} 天</h2>
 <div class="body">
 {decisions}
 </div>
@@ -2335,7 +2370,7 @@ def _selftest() -> int:
             missing = root / "missing.db"
             missing_html = render_page(missing)
             assert not missing.exists(), "看板不该创建数据库文件"
-            for marker in ("最近活动 · 最近 8 条", "今日花费", "最近决定", "最近失败",
+            for marker in ("最近活动 · 最近 5 条", "今日花费", "最近决定", "最近失败",
                            "告警", "python src/cli.py approve",
                            "待你合 PR", "还没有 PR 状态", "验收目标"):
                 assert marker in missing_html, (marker, missing_html)
@@ -2347,7 +2382,7 @@ def _selftest() -> int:
             empty_before = digest(empty)
             empty_html = render_page(empty)
             assert digest(empty) == empty_before, "空库渲染改动了数据库文件"
-            for marker in ("最近活动 · 最近 8 条", "没有等待中的审批",
+            for marker in ("最近活动 · 最近 5 条", "没有等待中的审批",
                            "已批 0 · 已拒 0",
                            "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
                            "待你合 PR", "验收目标", "30 天目标 ≤ 10 次",
@@ -2498,8 +2533,7 @@ def _selftest() -> int:
             assert aid_auto is not None
             dbmod.mark_auto_approved(conn, aid_auto, "改动小而可逆")
 
-            # Four old decided approvals: exercise the LIMIT 5 decisions list
-            # and the 已批 count without inflating the 30-day human count.
+            # Four old decided approvals: older than the 30-day decision window.
             for i in range(1, 5):
                 conn.execute(
                     "INSERT INTO approvals (event_id, action, detail, status, created_at, decided_at) "
@@ -2522,7 +2556,7 @@ def _selftest() -> int:
                  yesterday_noon.astimezone(timezone.utc).isoformat(), 0.50),
             )
 
-            # Three older failures: only the newest 3 failures are shown.
+            # Three older failures: total 4 failed events in the sidebar count.
             for i in range(1, 4):
                 stamp = f"2020-01-0{i}T00:00:00+00:00"
                 conn.execute(
@@ -2531,7 +2565,7 @@ def _selftest() -> int:
                     (f"selftest-fail-{i}", f"old-fail-{i}", stamp, stamp, f"旧失败 {i}"),
                 )
 
-            # 25 older events exercise the LIMIT 8 progress list and /events
+            # 25 older events exercise the LIMIT 5 progress list and /events
             for i in range(25):
                 dbmod.enqueue(conn, "manual", f"bulk-{i:02d}", {"title": f"批量 {i}"})
             conn.execute(
@@ -2565,7 +2599,8 @@ def _selftest() -> int:
             for marker in (
                 "实时更新 · 更新于",
                 '<span class="brand">wick</span>',
-                "最近活动 · 最近 8 条", "今日花费", "最近决定", "最近失败", "告警",
+                "最近活动 · 最近 5 条", "今日花费", "最近决定 · 近 30 天",
+                "最近失败", "告警",
                 "验收目标", "30 天目标 ≤ 10 次",
                 "滚动 30 天 2 次（上线前旧账 0 次）",
                 "第 11 / 30 天 · 距窗口满还有 19 天",
@@ -2574,10 +2609,11 @@ def _selftest() -> int:
                 "cmyyy/wick#10", "cmyyy/wick#11",
                 "有 PR 那条", "等待批准的活",
                 "失败的活", "正在跑", "排队的活",
-                ">待批准<", ">已提 PR<", ">失败<", ">进行中<", ">排队<", ">完成<",
+                ">待批准<", ">已提 PR<", ">失败<", ">进行中<", ">排队<",
                 'title="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242<",
                 "GitHub 轮询:down:SSL", "· 最近一条",
+                'class="alarm recovered"', "已恢复",
                 "待你合 PR", "还没有 PR 状态",
                 'class="alarm-banner"',
                 "告警：GitHub 轮询:down:SSL · ",
@@ -2600,13 +2636,14 @@ def _selftest() -> int:
                 '<svg class="ring"',
                 'stroke-dasharray="',
                 ">11/30</text>",
-                # Decisions: approved + rejected + old rows up to the limit.
-                'class="verdict y">已批<',
-                'class="verdict n">已拒<',
-                'class="verdict a">自动<',
-                "自动放行的那条", "被驳回", "旧决定-4",
-                # Failures: first line only, newest failures.
-                "第一行错误", "失败的活 ·",
+                # Decisions: 30-day stacked bar + counts, no text list.
+                'class="dec-bar"', 'class="dec-seg auto"',
+                'class="dec-seg human"', 'class="dec-seg reject"',
+                "自动 1 · 人批 1 · 驳回 1",
+                # Failures: count + newest failure + link, no error list.
+                'class="fail-stat"', '<div class="v">4</div>',
+                "最近：", "失败的活",
+                'href="/events?st=failed"',
                 # Footer
                 "只读 · 数据变化即刷新 · 批准走",
                 # #232: 两卡整卡入口 + 「查看全部 →」.
@@ -2614,11 +2651,12 @@ def _selftest() -> int:
             ):
                 assert marker in data_html, (marker, data_html)
 
-            assert data_html.count('href="/approvals"') == 1
+            assert data_html.count('href="/approvals"') == 2, data_html
             assert data_html.count('href="/prs"') == 1
             assert data_html.count('href="/spend"') == 1
+            assert data_html.count('href="/events?st=failed"') == 1
             assert 'class="tile-link" href="/spend"' in data_html
-            assert data_html.count("查看全部 →") == 2
+            assert data_html.count("查看全部 →") == 4
             assert "查看历史 →" in data_html
             assert ".t-spend{box-shadow:inset 0 2px 0 rgba(88,166,255,.7)" in _CSS
             assert '.tile-link{' in _CSS
@@ -2637,9 +2675,23 @@ def _selftest() -> int:
             assert 'classList.add("flash")' in data_html, "SSE 换完 DOM 应闪一下"
             assert "今日 $0.12 / $5.00" not in data_html
             assert "近 30 天人工决定" not in data_html
-            # 最近失败: one clipped line at ~60 chars, ellipsis, no second line.
-            assert ("第一行错误" + "长" * 54 + "…") in data_html, data_html
-            assert "长" * 60 not in data_html, "失败行应截到 60 字"
+            # 最近决定: stacked bar only, no 5-row text list.
+            decisions_block = data_html.split('<section class="panel" id="decisions">', 1)[1] \
+                .split("</section>", 1)[0]
+            for gone in ("自动放行的那条", "被驳回", "旧决定-4", 'class="verdict'):
+                assert gone not in decisions_block, (gone, decisions_block)
+            assert ('class="dec-seg auto" style="width:33.3%"' in decisions_block
+                    and 'class="dec-seg human" style="width:33.3%"' in decisions_block
+                    and 'class="dec-seg reject" style="width:33.3%"' in decisions_block
+                    ), decisions_block
+            assert 'href="/approvals"' in decisions_block
+            # 最近失败: count + newest line + link, no error list.
+            failures_block = data_html.split('<section class="panel" id="failures">', 1)[1] \
+                .split("</section>", 1)[0]
+            assert '<div class="v">4</div>' in failures_block, failures_block
+            assert "第一行错误" not in failures_block, failures_block
+            assert "失败" in failures_block and "最近：" in failures_block
+            assert 'href="/events?st=failed"' in failures_block, failures_block
             assert "white-space:nowrap" in _CSS and "text-overflow:ellipsis" in _CSS
             assert "-webkit-line-clamp:2" in _CSS
             assert "font-size:11.5px" not in _CSS and "font-size:10px" not in _CSS
@@ -2662,17 +2714,14 @@ def _selftest() -> int:
 
             progress_block = data_html.split('<section class="panel" id="progress">', 1)[1] \
                 .split("</section>", 1)[0]
-            assert data_html.count('class="row progress-row"') == 8, \
+            assert data_html.count('class="row progress-row"') == 5, \
                 data_html.count('class="row progress-row"')
-            assert progress_block.count('<a class="row progress-row" href="/event?id=') == 8, \
+            assert progress_block.count('<a class="row progress-row" href="/event?id=') == 5, \
                 progress_block
-            assert f'href="/event?id={e_fail}"' in data_html, "最近失败行应链接详情页"
-            assert f'href="/event?id={e_pr}"' in data_html, "最近决定行应链接详情页"
-            # Standalone approvals have no event_id, so they stay unlinked.
-            assert data_html.count('<a class="dec" href="/event?id=') == 1, \
-                data_html.count('<a class="dec" href="/event?id=')
+            # Standalone approvals have no event_id, so no /event links in
+            # the decision panel; the progress rows carry the event links.
 
-            # #236: progress header links to all events; heatmap is 7x12 cells.
+            # #236: progress header links to all events; heatmap is 7x26 cells.
             assert 'class="panel-more" href="/events"' in progress_block, progress_block
             assert "查看全部 34 条 →" in progress_block, progress_block
             heat_block = data_html.split('<section class="panel" id="heatmap">', 1)[1] \
@@ -2680,17 +2729,18 @@ def _selftest() -> int:
             assert "每日 PR" in heat_block, heat_block
             heat_grid = heat_block.split('<div class="heat-grid">', 1)[1] \
                 .split("</div>", 1)[0]
-            assert heat_grid.count('class="heat-cell ') == 84, \
+            assert heat_grid.count('class="heat-cell ') == 182, \
                 heat_grid.count('class="heat-cell ')
-            assert heat_grid.count('title="20') == 84, heat_grid
-            assert heat_block.count('class="heat-cell ') == 89, \
-                "84 格 + 图例 5 档"
+            assert heat_grid.count('title="20') == 182, heat_grid
+            assert heat_block.count('class="heat-cell ') == 187, \
+                "182 格 + 图例 5 档"
             assert "少" in heat_block and "多" in heat_block
             assert re.search(r"\d+月</span>", heat_block), heat_block
             assert ".heat-cell.lv0{background:#1b2532}" in _CSS
             assert ".heat-cell.lv4{background:#4fd1c5}" in _CSS
             assert "grid-template-rows:repeat(7,12px)" in _CSS
-            assert "grid-auto-columns:12px" in _CSS and "gap:3px" in _CSS
+            assert "grid-auto-columns:minmax(12px,1fr)" in _CSS
+            assert "gap:3px" in _CSS
             assert "border-radius:2px" in _CSS
 
             # #236: heatmap counts executed PR approvals by local day, 5 levels.
@@ -2742,6 +2792,27 @@ def _selftest() -> int:
             assert ('<span class="heat-cell lv0" '
                     'title="2026-12-22 · 0 个 PR"></span>') in heat_html, heat_html
             assert "10月" in heat_html and "11月" in heat_html and "12月" in heat_html
+
+            # Unresolved alarm (no heartbeat, no recovery) stays open, not 已恢复.
+            alarm_db = root / "alarm-open.db"
+            aconn = dbmod.connect(alarm_db)
+            aconn.execute(
+                "INSERT INTO events (dedupe_key, source_type, source_id, payload, "
+                "status, created_at, updated_at) VALUES ('alarm-open', 'self_alarm', "
+                "'GitHub 轮询:down:x', ?, 'done', ?, ?)",
+                (json.dumps({"title": "GitHub 轮询:down:x"}),
+                 "2026-12-27T00:00:00+00:00", "2026-12-27T00:00:00+00:00"),
+            )
+            aconn.commit()
+            aconn.close()
+            aro = connect_ro(alarm_db)
+            assert aro is not None
+            try:
+                open_alarm = _alarm_html(aro)
+            finally:
+                aro.close()
+            assert 'class="alarm open"' in open_alarm, open_alarm
+            assert "已恢复" not in open_alarm, open_alarm
 
             detail_html = render_event_page(data, e_pr)
             assert detail_html is not None
@@ -2991,8 +3062,10 @@ def _selftest() -> int:
             assert "GitHub 轮询:recovered" not in data_html
             assert "第二行不该出现" not in data_html
             assert "old-fail-1" not in data_html
-            assert data_html.count('class="fail"') == 3, data_html.count('class="fail"')
-            assert data_html.count('class="dec"') == 5, data_html.count('class="dec"')
+            assert 'class="fail"' not in data_html, "最近失败不再列多行报错"
+            assert 'class="dec"' not in data_html, "最近决定不再列 5 行文字"
+            assert data_html.count('class="fail-recent"') == 1
+            assert data_html.count('class="dec-bar"') == 1
             assert "旧决定-1" not in data_html
             assert data_html.count('class="spark"') == 1, data_html.count('class="spark"')
             assert "近 30 天人工决定" not in data_html
@@ -3081,7 +3154,7 @@ def _selftest() -> int:
                 assert resp.status == 200, resp.status
                 assert resp.getheader("Content-Type", "").startswith("text/html"), \
                     resp.getheader("Content-Type")
-                for marker in ("最近活动 · 最近 8 条", "今日花费", "最近决定",
+                for marker in ("最近活动 · 最近 5 条", "今日花费", "最近决定",
                                "最近失败", "告警", "每日 PR",
                                'href="/approvals"', 'href="/prs"', 'href="/events"'):
                     assert marker in body, marker
@@ -3328,8 +3401,8 @@ def _selftest() -> int:
             os.environ["WICK_USD_CNY"] = original_usd_cny
 
     print("board.py selftest OK: 深色 KPI 四宫格（验收目标+环形图、花费+面积图、"
-          "待批准、待合 PR）/ 每日 PR 热力图 / 最近活动 8 条与 self_alarm 过滤 / "
-          "/events 筛选分页 / 侧栏最近决定、失败、告警 / "
+          "待批准、待合 PR）/ 每日 PR 26 周热力图满宽 / 最近活动 5 条与 self_alarm 过滤 / "
+          "/events 筛选分页 / 侧栏决定堆叠条、失败计数+入口、告警已恢复 / "
           "/spend 人民币汇总、逐日、最贵事件 / "
           "只绑 127.0.0.1 / 只读不写库 / SSE 改库推送 data: reload + 更新闪烁 / "
           "prefers-reduced-motion")
