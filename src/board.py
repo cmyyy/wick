@@ -6,9 +6,10 @@ that another connection changed the database:
 - header: worker heartbeat, poll last ok, today's spend / cap, render time.
 - 待批准条: green when nothing waits, yellow listing waiting approvals with
   the CLI command that decides them (the page has no buttons).
-- 进度 · 最近 12 件: last 12 business events (self_alarm excluded) by
+- 每日 PR: 12-week GitHub-style heatmap of executed PR approvals by local day.
+- 最近活动 · 最近 8 条: last 8 business events (self_alarm excluded) by
   updated_at, each with a status badge, title, source_id, PR anchor and
-  local + relative time.
+  local + relative time; a link opens /events for all events.
 - sidebar: today's spend (bar + 7-local-day history), last 5 decisions, last
   3 failures, newest self_alarm.
 
@@ -46,7 +47,9 @@ DEFAULT_PORT = 8765
 BIND_HOST = "127.0.0.1"
 SSE_POLL_SECONDS = 1
 SSE_HEARTBEAT_SECONDS = 15
-PROGRESS_LIMIT = 12
+PROGRESS_LIMIT = 8
+EVENTS_PAGE_SIZE = 25
+HEATMAP_WEEKS = 12
 AUTO_APPROVE_SINCE = "2026-12-16"
 PR_STATES_KEY = "github:pr_states"
 # The worker refreshes PR states every 10 minutes; a stamp older than this is
@@ -581,6 +584,199 @@ def _progress_html(conn: sqlite3.Connection | None) -> str:
     return "\n".join(
         _progress_row_html(row, by_event.get(row["id"], []), pr_states) for row in rows
     )
+
+
+def _progress_total(conn: sqlite3.Connection | None) -> int:
+    rows = _query(
+        conn,
+        "SELECT COUNT(*) AS c FROM events WHERE source_type != 'self_alarm'",
+    )
+    return int(rows[0]["c"]) if rows else 0
+
+
+def _events_with_approvals(conn: sqlite3.Connection | None):
+    """All business events, newest first, with their approvals grouped."""
+    rows = _query(
+        conn,
+        "SELECT id, source_type, source_id, status, payload, updated_at "
+        "FROM events WHERE source_type != 'self_alarm' "
+        "ORDER BY updated_at DESC, id DESC",
+    )
+    ap_rows = _query(
+        conn,
+        "SELECT id, event_id, detail, status FROM approvals "
+        "WHERE event_id IS NOT NULL ORDER BY id DESC",
+    )
+    by_event: dict[int, list[tuple[str, dict]]] = {}
+    for row in ap_rows:
+        by_event.setdefault(row["event_id"], []).append(
+            (str(row["status"]), _detail(row["detail"]))
+        )
+    return rows, by_event
+
+
+# ------------------------------------------------------------------ heatmap
+
+def _heat_level(count: int) -> int:
+    if count <= 0:
+        return 0
+    if count == 1:
+        return 1
+    if count == 2:
+        return 2
+    if count <= 4:
+        return 3
+    return 4
+
+
+def _pr_heatmap_html(conn: sqlite3.Connection | None,
+                     today: date | None = None) -> str:
+    """12-week PR heatmap: 7 weekday rows x 12 week columns, local dates."""
+    today_local = today or datetime.now().astimezone().date()
+    week_start = today_local - timedelta(days=today_local.weekday())
+    start = week_start - timedelta(weeks=HEATMAP_WEEKS - 1)
+    end = week_start + timedelta(days=6)
+    counts: dict[date, int] = {}
+    seen: set[tuple[date, str]] = set()
+    rows = _query(
+        conn,
+        "SELECT detail, executed_at FROM approvals "
+        "WHERE executed_at IS NOT NULL AND executed_at != '' ORDER BY id DESC",
+    )
+    for row in rows:
+        url = _pr_url(_detail(row["detail"]))
+        if not url:
+            continue
+        ts = _parse_ts(row["executed_at"])
+        if ts is None:
+            continue
+        day = ts.astimezone().date()
+        if day < start or day > end:
+            continue
+        match = _PR_NUMBER.search(url)
+        key = (day, match.group(1) if match else url)
+        if key in seen:
+            continue
+        seen.add(key)
+        counts[day] = counts.get(day, 0) + 1
+
+    cells = []
+    month_cells = []
+    prev_month = None
+    for week in range(HEATMAP_WEEKS):
+        monday = start + timedelta(days=week * 7)
+        label = ""
+        if monday.month != prev_month:
+            label = f"{monday.month}月"
+            prev_month = monday.month
+        month_cells.append(f'<span class="heat-month">{label}</span>')
+        for weekday in range(7):
+            day = start + timedelta(days=week * 7 + weekday)
+            count = counts.get(day, 0)
+            level = _heat_level(count)
+            tip = f"{day.isoformat()} · {count} 个 PR"
+            cells.append(
+                f'<span class="heat-cell lv{level}" '
+                f'title="{html.escape(tip, quote=True)}"></span>'
+            )
+    legend_cells = "".join(
+        f'<span class="heat-cell lv{i}"></span>' for i in range(5)
+    )
+    return (
+        '<div class="heat-wrap">'
+        f'<div class="heat-grid">{"".join(cells)}</div>'
+        f'<div class="heat-months">{"".join(month_cells)}</div>'
+        '</div>'
+        f'<div class="heat-legend">少 {legend_cells} 多</div>'
+    )
+
+
+# -------------------------------------------------------------------- events
+
+EVENT_FILTERS = (
+    ("all", "全部"),
+    ("open", "PR 开着"),
+    ("merged", "已合并"),
+    ("closed", "已关闭"),
+    ("failed", "失败"),
+    ("waiting", "等审批"),
+)
+EVENT_FILTER_KEYS = {key for key, _ in EVENT_FILTERS}
+_FILTER_TO_BADGE = {
+    "open": "PR 开着",
+    "merged": "已合并",
+    "closed": "已关闭",
+    "failed": "失败",
+    "waiting": "待批准",
+}
+
+
+def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
+                      page: int = 1) -> str:
+    if st not in EVENT_FILTER_KEYS:
+        st = "all"
+    if page < 1:
+        page = 1
+    rows, by_event = _events_with_approvals(conn)
+    pr_states, _fetched_at = _pr_state_data(conn)
+    if st == "all":
+        filtered = rows
+    else:
+        want = _FILTER_TO_BADGE[st]
+        filtered = []
+        for row in rows:
+            badge_text, _ = _event_badge(
+                str(row["status"]), by_event.get(row["id"], []), pr_states)
+            if badge_text == want:
+                filtered.append(row)
+    total = len(filtered)
+    pages = max(1, (total + EVENTS_PAGE_SIZE - 1) // EVENTS_PAGE_SIZE)
+    if page > pages:
+        page = pages
+    start = (page - 1) * EVENTS_PAGE_SIZE
+    page_rows = filtered[start:start + EVENTS_PAGE_SIZE]
+    if page_rows:
+        list_html = "\n".join(
+            _progress_row_html(row, by_event.get(row["id"], []), pr_states)
+            for row in page_rows
+        )
+    else:
+        list_html = '<p class="empty">没有符合条件的记录</p>'
+
+    chips = "\n".join(
+        '<a' + (' class="on"' if key == st else '')
+        + f' href="/events?st={key}">{label}</a>'
+        for key, label in EVENT_FILTERS
+    )
+    prev_html = (
+        f'<a href="/events?st={st}&page={page - 1}">← 上一页</a>'
+        if page > 1 else '<span class="disabled">← 上一页</span>'
+    )
+    next_html = (
+        f'<a href="/events?st={st}&page={page + 1}">下一页 →</a>'
+        if page < pages else '<span class="disabled">下一页 →</span>'
+    )
+    body = (
+        '<section class="panel" id="events-list">'
+        f'<div class="chips">{chips}</div>'
+        '<div class="events-bar">'
+        f'<span class="events-meta">共 {total} 条 · 第 {page} / {pages} 页</span>'
+        f'<span class="pager">{prev_html}{next_html}</span>'
+        '</div>'
+        f'<div class="body">{list_html}</div>'
+        '</section>'
+    )
+    return _subpage_html("活动", body)
+
+
+def render_events_page(db_path: Path | str, st: str = "all",
+                       page: int = 1) -> str:
+    conn = connect_ro(Path(db_path))
+    try:
+        return _events_page_html(conn, st, page)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _pr_inventory(conn: sqlite3.Connection | None):
@@ -1663,6 +1859,39 @@ main{position:relative;z-index:1;max-width:1360px;margin:0 auto;padding:20px 24p
 .panel h2{margin:0;padding:12px 16px 10px;font-size:12px;letter-spacing:.12em;
   font-weight:600;color:var(--muted);border-bottom:1px solid var(--line)}
 .panel .body{padding:4px 16px 10px}
+.panel-head{display:flex;align-items:baseline;justify-content:space-between;
+  gap:12px;padding:12px 16px 10px;border-bottom:1px solid var(--line)}
+.panel-head h2{padding:0;border-bottom:0}
+.panel-more{font-size:12.5px;color:var(--cyan);white-space:nowrap}
+#heatmap{margin-bottom:18px}
+.panel .body.heat-body{display:flex;align-items:flex-end;justify-content:space-between;
+  gap:16px;padding:12px 16px;flex-wrap:wrap}
+.heat-wrap{display:flex;flex-direction:column;gap:5px}
+.heat-grid{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,12px);
+  grid-auto-columns:12px;gap:3px}
+.heat-cell{display:block;width:12px;height:12px;border-radius:2px;background:#1b2532}
+.heat-cell.lv0{background:#1b2532}
+.heat-cell.lv1{background:#0e4a52}
+.heat-cell.lv2{background:#166f75}
+.heat-cell.lv3{background:#2e9a96}
+.heat-cell.lv4{background:#4fd1c5}
+.heat-months{display:grid;grid-auto-flow:column;grid-auto-columns:12px;gap:3px;
+  height:14px;font-size:11px;color:var(--dim)}
+.heat-month{white-space:nowrap;overflow:visible}
+.heat-legend{display:flex;align-items:center;gap:3px;font-size:12px;
+  color:var(--dim);white-space:nowrap}
+.heat-legend .heat-cell{display:inline-block}
+.chips{display:flex;flex-wrap:wrap;gap:8px;padding:12px 16px 8px}
+.chips a{font-size:12.5px;padding:3px 10px;border-radius:999px;
+  border:1px solid var(--line2);color:var(--muted);text-decoration:none}
+.chips a:hover{border-color:rgba(79,209,197,.45);color:#dce6f0;text-decoration:none}
+.chips a.on{color:#061418;background:var(--cyan);border-color:var(--cyan);font-weight:600}
+.events-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:2px 16px 8px;font-size:12.5px;color:var(--dim);flex-wrap:wrap}
+.events-meta{color:var(--dim)}
+.pager{display:flex;gap:10px}
+.pager a{color:var(--cyan)}
+.pager .disabled{color:var(--dim)}
 aside{display:flex;flex-direction:column;gap:16px}
 
 .row{display:grid;grid-template-columns:68px minmax(0,1fr) 72px 86px;gap:12px;
@@ -1866,6 +2095,8 @@ def render_page(db_path: Path | str) -> str:
         approve = _approve_tile_html(conn)
         merge = _merge_tile_html(conn)
         progress = _progress_html(conn)
+        progress_total = _progress_total(conn)
+        heatmap = _pr_heatmap_html(conn)
         decisions = _decisions_html(conn)
         failures = _failures_html(conn)
         alarm = _alarm_html(conn)
@@ -1898,9 +2129,18 @@ def render_page(db_path: Path | str) -> str:
 {approve}
 {merge}
 </section>
+<section class="panel" id="heatmap">
+<h2>每日 PR</h2>
+<div class="body heat-body">
+{heatmap}
+</div>
+</section>
 <div class="grid">
 <section class="panel" id="progress">
-<h2>进度 · 最近 {PROGRESS_LIMIT} 件</h2>
+<div class="panel-head">
+<h2>最近活动 · 最近 {PROGRESS_LIMIT} 条</h2>
+<a class="panel-more" href="/events">查看全部 {progress_total} 条 →</a>
+</div>
 <div class="body">
 {progress}
 </div>
@@ -1941,7 +2181,26 @@ class BoardHandler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         path = parts.path
         if path == "/events":
-            self._serve_events()
+            params = parse_qs(parts.query)
+            accept = self.headers.get("Accept", "")
+            # /events is both the SSE stream and the events page. A query
+            # string or a browser navigation (Accept: text/html) asks for the
+            # page; EventSource and the SSE selftest send neither.
+            if params or "text/html" in accept:
+                raw_st = (params.get("st") or ["all"])[0]
+                st = raw_st if raw_st in EVENT_FILTER_KEYS else "all"
+                raw_page = (params.get("page") or ["1"])[0]
+                try:
+                    page_no = int(raw_page)
+                except (TypeError, ValueError):
+                    page_no = 1
+                if page_no < 1:
+                    page_no = 1
+                page = render_events_page(
+                    getattr(self.server, "db_path", DEFAULT_DB), st, page_no)
+                self._send_html(page)
+            else:
+                self._serve_events()
             return
         if path == "/event":
             params = parse_qs(parts.query)
@@ -2076,7 +2335,7 @@ def _selftest() -> int:
             missing = root / "missing.db"
             missing_html = render_page(missing)
             assert not missing.exists(), "看板不该创建数据库文件"
-            for marker in ("进度 · 最近 12 件", "今日花费", "最近决定", "最近失败",
+            for marker in ("最近活动 · 最近 8 条", "今日花费", "最近决定", "最近失败",
                            "告警", "python src/cli.py approve",
                            "待你合 PR", "还没有 PR 状态", "验收目标"):
                 assert marker in missing_html, (marker, missing_html)
@@ -2088,7 +2347,7 @@ def _selftest() -> int:
             empty_before = digest(empty)
             empty_html = render_page(empty)
             assert digest(empty) == empty_before, "空库渲染改动了数据库文件"
-            for marker in ("进度 · 最近 12 件", "没有等待中的审批",
+            for marker in ("最近活动 · 最近 8 条", "没有等待中的审批",
                            "已批 0 · 已拒 0",
                            "（暂无决定）", "（暂无失败）", '<p class="empty">无</p>',
                            "待你合 PR", "验收目标", "30 天目标 ≤ 10 次",
@@ -2272,7 +2531,7 @@ def _selftest() -> int:
                     (f"selftest-fail-{i}", f"old-fail-{i}", stamp, stamp, f"旧失败 {i}"),
                 )
 
-            # 25 older events exercise the LIMIT 12 progress list.
+            # 25 older events exercise the LIMIT 8 progress list and /events
             for i in range(25):
                 dbmod.enqueue(conn, "manual", f"bulk-{i:02d}", {"title": f"批量 {i}"})
             conn.execute(
@@ -2306,7 +2565,7 @@ def _selftest() -> int:
             for marker in (
                 "实时更新 · 更新于",
                 '<span class="brand">wick</span>',
-                "进度 · 最近 12 件", "今日花费", "最近决定", "最近失败", "告警",
+                "最近活动 · 最近 8 条", "今日花费", "最近决定", "最近失败", "告警",
                 "验收目标", "30 天目标 ≤ 10 次",
                 "滚动 30 天 2 次（上线前旧账 0 次）",
                 "第 11 / 30 天 · 距窗口满还有 19 天",
@@ -2403,15 +2662,86 @@ def _selftest() -> int:
 
             progress_block = data_html.split('<section class="panel" id="progress">', 1)[1] \
                 .split("</section>", 1)[0]
-            assert data_html.count('class="row progress-row"') == 12, \
+            assert data_html.count('class="row progress-row"') == 8, \
                 data_html.count('class="row progress-row"')
-            assert progress_block.count('<a class="row progress-row" href="/event?id=') == 12, \
+            assert progress_block.count('<a class="row progress-row" href="/event?id=') == 8, \
                 progress_block
             assert f'href="/event?id={e_fail}"' in data_html, "最近失败行应链接详情页"
             assert f'href="/event?id={e_pr}"' in data_html, "最近决定行应链接详情页"
             # Standalone approvals have no event_id, so they stay unlinked.
             assert data_html.count('<a class="dec" href="/event?id=') == 1, \
                 data_html.count('<a class="dec" href="/event?id=')
+
+            # #236: progress header links to all events; heatmap is 7x12 cells.
+            assert 'class="panel-more" href="/events"' in progress_block, progress_block
+            assert "查看全部 34 条 →" in progress_block, progress_block
+            heat_block = data_html.split('<section class="panel" id="heatmap">', 1)[1] \
+                .split("</section>", 1)[0]
+            assert "每日 PR" in heat_block, heat_block
+            heat_grid = heat_block.split('<div class="heat-grid">', 1)[1] \
+                .split("</div>", 1)[0]
+            assert heat_grid.count('class="heat-cell ') == 84, \
+                heat_grid.count('class="heat-cell ')
+            assert heat_grid.count('title="20') == 84, heat_grid
+            assert heat_block.count('class="heat-cell ') == 89, \
+                "84 格 + 图例 5 档"
+            assert "少" in heat_block and "多" in heat_block
+            assert re.search(r"\d+月</span>", heat_block), heat_block
+            assert ".heat-cell.lv0{background:#1b2532}" in _CSS
+            assert ".heat-cell.lv4{background:#4fd1c5}" in _CSS
+            assert "grid-template-rows:repeat(7,12px)" in _CSS
+            assert "grid-auto-columns:12px" in _CSS and "gap:3px" in _CSS
+            assert "border-radius:2px" in _CSS
+
+            # #236: heatmap counts executed PR approvals by local day, 5 levels.
+            heat_db = root / "heat.db"
+            hconn = dbmod.connect(heat_db)
+
+            def local_stamp(year: int, month: int, day: int) -> str:
+                local = datetime(year, month, day, 12, 0, 0).astimezone()
+                return local.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+            heat_fixtures = [(27, 5, 100), (25, 3, 200), (23, 1, 300)]
+            for day, count, base in heat_fixtures:
+                stamp = local_stamp(2026, 12, day)
+                for i in range(count):
+                    hconn.execute(
+                        "INSERT INTO approvals (event_id, action, detail, status, "
+                        "created_at, executed_at) VALUES (NULL, '提 PR', ?, "
+                        "'approved', ?, ?)",
+                        (json.dumps({"url":
+                                     f"https://github.com/cmyyy/wick/pull/{base + i}"}),
+                         stamp, stamp),
+                    )
+            # Neither unexecuted rows nor executed rows without a PR URL count.
+            hconn.execute(
+                "INSERT INTO approvals (event_id, action, detail, status, created_at) "
+                "VALUES (NULL, '提 PR', ?, 'approved', ?)",
+                (json.dumps({"url": "https://github.com/cmyyy/wick/pull/900"}),
+                 local_stamp(2026, 12, 27)),
+            )
+            hconn.execute(
+                "INSERT INTO approvals (event_id, action, detail, status, "
+                "created_at, executed_at) VALUES (NULL, '提 PR', '{}', 'approved', ?, ?)",
+                (local_stamp(2026, 12, 27), local_stamp(2026, 12, 27)),
+            )
+            hconn.commit()
+            hconn.close()
+            hro = connect_ro(heat_db)
+            assert hro is not None
+            try:
+                heat_html = _pr_heatmap_html(hro, today=date(2026, 12, 27))
+            finally:
+                hro.close()
+            assert ('<span class="heat-cell lv4" '
+                    'title="2026-12-27 · 5 个 PR"></span>') in heat_html, heat_html
+            assert ('<span class="heat-cell lv3" '
+                    'title="2026-12-25 · 3 个 PR"></span>') in heat_html, heat_html
+            assert ('<span class="heat-cell lv1" '
+                    'title="2026-12-23 · 1 个 PR"></span>') in heat_html, heat_html
+            assert ('<span class="heat-cell lv0" '
+                    'title="2026-12-22 · 0 个 PR"></span>') in heat_html, heat_html
+            assert "10月" in heat_html and "11月" in heat_html and "12月" in heat_html
 
             detail_html = render_event_page(data, e_pr)
             assert detail_html is not None
@@ -2468,6 +2798,45 @@ def _selftest() -> int:
                            "#10 有 PR 那条", "等你合", ">PR 开着<",
                            'href="/prs"', "查看全部 →"):
                 assert marker in pr_open_html, (marker, pr_open_html)
+
+            # #236: GET /events filters by badge category and paginates 25/page.
+            events_failed = render_events_page(data, "failed", 1)
+            assert "<h1>活动</h1>" in events_failed and 'href="/"' in events_failed
+            assert events_failed.count('class="row progress-row"') == 4, \
+                events_failed.count('class="row progress-row"')
+            assert "失败的活" in events_failed
+            assert "等待批准的活" not in events_failed
+            assert '<a class="on" href="/events?st=failed">失败</a>' in events_failed
+            assert "等审批" in events_failed and "共 4 条 · 第 1 / 1 页" in events_failed
+
+            events_waiting = render_events_page(data, "waiting", 1)
+            assert "等待批准的活" in events_waiting
+            assert "失败的活" not in events_waiting
+            assert '<a class="on" href="/events?st=waiting">等审批</a>' in events_waiting
+
+            events_open = render_events_page(data, "open", 1)
+            assert "有 PR 那条" in events_open
+            assert '<a class="on" href="/events?st=open">PR 开着</a>' in events_open
+
+            events_merged = render_events_page(data, "merged", 1)
+            assert "没有符合条件的记录" in events_merged, events_merged
+            assert "共 0 条 · 第 1 / 1 页" in events_merged
+
+            events_p1 = render_events_page(data, "all", 1)
+            events_p2 = render_events_page(data, "all", 2)
+            assert "共 34 条 · 第 1 / 2 页" in events_p1, events_p1
+            assert "共 34 条 · 第 2 / 2 页" in events_p2, events_p2
+            assert events_p1.count('class="row progress-row"') == 25
+            assert events_p2.count('class="row progress-row"') == 9
+            assert "bulk-24" in events_p1 and "bulk-24" not in events_p2
+            assert "bulk-07" in events_p2 and "bulk-07" not in events_p1
+            assert '<a class="on" href="/events?st=all">全部</a>' in events_p1
+            assert 'href="/events?st=all&page=2"' in events_p1
+            assert 'href="/events?st=all&page=1"' in events_p2
+            assert 'href="/event?id=' in events_p1
+            events_bad = render_events_page(data, "bogus", 0)
+            assert "共 34 条 · 第 1 / 2 页" in events_bad, events_bad
+            assert "没有符合条件的记录" not in events_p1
 
             # #232: GET /approvals 列出等待中（带 approve 命令）与最近已决.
             approvals_html = render_approvals_page(data)
@@ -2616,7 +2985,7 @@ def _selftest() -> int:
 
             assert render_event_page(data, 999999) is None
             assert render_event_page(data, -1) is None
-            assert "bulk-24" in data_html and "bulk-17" not in data_html
+            assert "bulk-24" not in data_html
             assert "GitHub 轮询" not in progress_block, progress_block
             assert "self_alarm" not in progress_block, progress_block
             assert "GitHub 轮询:recovered" not in data_html
@@ -2712,9 +3081,9 @@ def _selftest() -> int:
                 assert resp.status == 200, resp.status
                 assert resp.getheader("Content-Type", "").startswith("text/html"), \
                     resp.getheader("Content-Type")
-                for marker in ("进度 · 最近 12 件", "今日花费", "最近决定",
-                               "最近失败", "告警",
-                               'href="/approvals"', 'href="/prs"'):
+                for marker in ("最近活动 · 最近 8 条", "今日花费", "最近决定",
+                               "最近失败", "告警", "每日 PR",
+                               'href="/approvals"', 'href="/prs"', 'href="/events"'):
                     assert marker in body, marker
                 assert "https://github.com/cmyyy/wick/pull/4242" in body
                 assert 'href="/event?id=' in body
@@ -2766,6 +3135,23 @@ def _selftest() -> int:
                 bad_days_body2 = bad_days_resp2.read().decode("utf-8")
                 assert bad_days_resp2.status == 200 and "窗口 30 天" in bad_days_body2, \
                     bad_days_body2
+                hc.request("GET", "/events?st=failed")
+                ev_resp = hc.getresponse()
+                ev_body = ev_resp.read().decode("utf-8")
+                assert ev_resp.status == 200, ev_resp.status
+                assert ev_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("<h1>活动</h1>", "← 看板", "失败的活",
+                               '<a class="on" href="/events?st=failed">失败</a>',
+                               "共 4 条 · 第 1 / 1 页"):
+                    assert marker in ev_body, (marker, ev_body)
+                assert "等待批准的活" not in ev_body
+                hc.request("GET", "/events?page=2")
+                ev2_resp = hc.getresponse()
+                ev2_body = ev2_resp.read().decode("utf-8")
+                assert ev2_resp.status == 200, ev2_resp.status
+                assert ev2_resp.getheader("Content-Type", "").startswith("text/html")
+                assert "共 34 条 · 第 2 / 2 页" in ev2_body, ev2_body
+                assert "bulk-07" in ev2_body and "bulk-24" not in ev2_body
                 for bad in ("/event?id=999999", "/event?id=abc", "/event", "/event?id="):
                     hc.request("GET", bad)
                     bad_resp = hc.getresponse()
@@ -2915,6 +3301,9 @@ def _selftest() -> int:
             # human decision, which lives in the 验收目标 KPI tile.
             assert "已批 7 · 已拒 1" in settled_html, settled_html
             assert "30 天目标 ≤ 10 次" in settled_html, settled_html
+            events_empty = render_events_page(data, "waiting", 1)
+            assert "没有符合条件的记录" in events_empty, events_empty
+            assert "共 0 条 · 第 1 / 1 页" in events_empty
 
             # Heartbeat staleness also renders (STALE) with a bad dot.
             conn = dbmod.connect(data)
@@ -2939,7 +3328,8 @@ def _selftest() -> int:
             os.environ["WICK_USD_CNY"] = original_usd_cny
 
     print("board.py selftest OK: 深色 KPI 四宫格（验收目标+环形图、花费+面积图、"
-          "待批准、待合 PR）/ 进度 12 条与 self_alarm 过滤 / 侧栏最近决定、失败、告警 / "
+          "待批准、待合 PR）/ 每日 PR 热力图 / 最近活动 8 条与 self_alarm 过滤 / "
+          "/events 筛选分页 / 侧栏最近决定、失败、告警 / "
           "/spend 人民币汇总、逐日、最贵事件 / "
           "只绑 127.0.0.1 / 只读不写库 / SSE 改库推送 data: reload + 更新闪烁 / "
           "prefers-reduced-motion")
