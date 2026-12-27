@@ -172,7 +172,7 @@ def _latest_release_html(conn: sqlite3.Connection | None) -> str:
     if not rows:
         return ""
     detail = _detail(rows[0]["detail"])
-    label = "自动" if detail.get("auto_approved_because") else "已批"
+    label = "自动" if detail.get("auto_approved_because") else "人批"
     number = detail.get("number")
     if number is not None:
         what = f"#{number}"
@@ -377,8 +377,8 @@ def _month_shift(first: date, delta: int) -> date:
     return date(index // 12, index % 12 + 1, 1)
 
 
-# Rows are Monday..Sunday; only 一/三/五 get a label.
-_WEEKDAY_LABELS = ("一", "", "三", "", "五", "", "")
+# Columns are Monday..Sunday.
+_WEEKDAY_LABELS = ("一", "二", "三", "四", "五", "六", "日")
 
 
 def _pr_heatmap_html(conn: sqlite3.Connection | None,
@@ -433,10 +433,10 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
             extra = " future" if day > today_local else ""
             cells.append(
                 f'<span class="heat-cell lv{level}{extra}" '
-                f'title="{html.escape(tip, quote=True)}"></span>'
+                f'title="{html.escape(tip, quote=True)}">{day.day}</span>'
             )
     day_labels = "".join(
-        f'<span class="heat-day">{label}</span>' for label in _WEEKDAY_LABELS
+        f'<span>{label}</span>' for label in _WEEKDAY_LABELS
     )
     total = sum(counts.values())
     peak = max(counts.values()) if counts else 0
@@ -447,7 +447,7 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
     return (
         '<div class="heat-wrap">'
         '<div class="heat-cal">'
-        f'<div class="heat-days">{day_labels}</div>'
+        f'<div class="heat-weekdays">{day_labels}</div>'
         f'<div class="heat-grid" style="--weeks:{weeks}">{"".join(cells)}</div>'
         '</div>'
         '</div>'
@@ -502,11 +502,11 @@ def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
             url = f"https://github.com/{repo}/pull/{number}"
         issue_number = info.get("number")
         title = info.get("title") or ""
-        what = f"#{issue_number} {title}".strip() if issue_number is not None else title
+        issue_label = f"issue #{issue_number}" if issue_number is not None else ""
+        what = " ".join(part for part in (issue_label, title) if part).strip()
         inner = (
             f'<span class="pr">PR #{number}</span>'
-            + (f'<span class="what"> · {html.escape(what)} · </span>'
-               if what else '<span class="what"> · </span>')
+            + (f'<span class="what"> · {html.escape(what)}</span>' if what else "")
             + '<span class="wait">等你合</span>'
         )
         if url and _HTTP_URL.match(str(url)):
