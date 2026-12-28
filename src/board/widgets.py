@@ -726,12 +726,12 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
     svg = (
         '<svg class="spark" viewBox="0 0 260 40" preserveAspectRatio="none">'
         '<defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">'
-        '<stop offset="0" stop-color="#5b5bd6" stop-opacity=".15"/>'
-        '<stop offset="1" stop-color="#5b5bd6" stop-opacity="0"/>'
+        '<stop offset="0" style="stop-color:var(--accent)" stop-opacity=".15"/>'
+        '<stop offset="1" style="stop-color:var(--accent)" stop-opacity="0"/>'
         '</linearGradient></defs>'
         f'<path d="{area_d}" fill="url(#sg)"/>'
-        f'<path d="{line_d}" fill="none" stroke="#5b5bd6" stroke-width="1.6"/>'
-        f'<circle cx="260" cy="{last_y:.1f}" r="3" fill="#5b5bd6"/>'
+        f'<path d="{line_d}" fill="none" style="stroke:var(--accent)" stroke-width="1.6"/>'
+        f'<circle cx="260" cy="{last_y:.1f}" r="3" style="fill:var(--accent)"/>'
         '</svg>'
     )
     return (

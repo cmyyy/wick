@@ -284,12 +284,11 @@ def _selftest() -> int:
             assert data_html.count(">查看全部<") == 3
             assert "查看明细" in data_html
             assert "--blue:#2563eb" in _CSS
-            assert ".t-spend{background:linear-gradient(135deg, rgba(91,91,214,.06), transparent 60%)" in _CSS
-            assert "border-left:3px solid var(--accent)" in _CSS
-            assert ".t-merge{background:linear-gradient(135deg, rgba(37,99,235,.06), transparent 60%)" in _CSS
-            assert "border-left:3px solid var(--blue)" in _CSS
+            assert ".t-spend{background:var(--panel)}" in _CSS
+            assert ".t-merge{background:var(--panel)}" in _CSS
             assert ".t-merge .v{color:var(--blue)}" in _CSS
             assert ".t-spend .v{color:var(--accent)}" in _CSS
+            assert "border-left:3px solid" not in _CSS
             assert '.tile-link{' in _CSS
             assert "验收目标" not in data_html
             assert data_html.count('<div class="tile t-target"') == 0
@@ -302,18 +301,40 @@ def _selftest() -> int:
             assert "html{color-scheme:light}" in _CSS
             assert "--bg:#f6f7f9" in _CSS
             assert "--panel:#ffffff" in _CSS
-            assert "--accent-soft:#eef0ff" in _CSS
+            assert "--accent-soft:#e3faf6" in _CSS
             for gone in ("#08090a", "#0f1011", "#191a1b", "#28282c",
                          "rgba(255,255,255,", "color-scheme:dark"):
                 assert gone not in _CSS, gone
-            assert "repeat(2,minmax(0,1fr))" in _CSS
-            assert "--accent:#5b5bd6" in _CSS
+            assert "minmax(0,1.45fr) minmax(0,1fr)" in _CSS
+            assert "--accent:#0d9488" in _CSS
+            assert "--accent-hover:#0f766e" in _CSS
             assert "max-width:1360px" in _CSS
-            assert "@keyframes pulse" in _CSS
+            assert "@keyframes pulse" not in _CSS
             assert "@keyframes update-flash" in _CSS
             assert "prefers-reduced-motion: reduce" in _CSS
-            assert "radial-gradient" in _CSS and "linear-gradient" in _CSS
-            assert "26px 26px" in _CSS, "点阵网格"
+            assert "radial-gradient" not in _CSS and "linear-gradient" not in _CSS
+            assert "26px 26px" not in _CSS, "去装饰后不该有点阵网格"
+            assert "body::before" not in _CSS
+            assert "radial-gradient(1000px" not in data_html
+            assert "inset 3px 0 0" not in _CSS
+            assert "box-shadow:0 0 8px" not in _CSS
+            assert ".grid{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;\n  align-items:stretch}" in _CSS
+            assert "aside{display:flex;flex-direction:column;gap:16px;height:100%}" in _CSS
+            assert "aside .panel{flex:1 1 auto}" in _CSS
+            assert ".spend-tiles{display:flex;align-items:baseline;gap:0" in _CSS
+            assert ".page-head h1{margin:0;font-size:22px;font-weight:650" in _CSS
+            assert ".ev-head h1{margin:0;font-size:22px;font-weight:650" in _CSS
+            assert ".panel h2{margin:0;padding:14px 18px;font-size:13px;font-weight:600;" in _CSS
+            assert ".tile .v{font-size:24px" in _CSS
+            assert ".tile .k{font-size:12px;letter-spacing:.06em" in _CSS
+            board_dir = Path(__file__).resolve().parent
+            old_purple = ("#" + "5b5bd6", "#" + "4f4fc9")
+            for src in board_dir.glob("*.py"):
+                src_text = src.read_text(encoding="utf-8")
+                for gone in old_purple:
+                    assert gone not in src_text, (src.name, gone)
+            for gone in old_purple:
+                assert gone not in data_html, gone
             assert 'classList.add("flash")' in data_html, "SSE 换完 DOM 应闪一下"
             assert "今日 $0.12 / $5.00" not in data_html
             assert "近 30 天人工决定" not in data_html
@@ -359,7 +380,7 @@ def _selftest() -> int:
             assert ".badge.wait{color:#92400e;background:#fef3c7" in _CSS
             assert ".badge.merged{color:#475569;background:#f1f5f9" in _CSS
             assert ".badge.fail{color:#b91c1c;background:#fee2e2" in _CSS
-            assert ".badge.run{color:#4f46e5;background:#eef0ff" in _CSS
+            assert ".badge.run{color:var(--accent);background:var(--accent-soft)" in _CSS
             assert "height:20px" in _CSS and "min-width:64px" in _CSS
             assert ".row .badge{width:100%}" in _CSS
             assert re.search(r'data-beat="[^"]+">[^<]*秒<', data_html), data_html
@@ -420,7 +441,7 @@ def _selftest() -> int:
             assert ".flow-tracks{display:flex;flex-direction:column;gap:6px}" in _CSS
             assert ".flow-dot{width:14px;height:14px" in _CSS
             assert ".flow-label{font-size:11.5px" in _CSS
-            assert "box-shadow:0 0 0 4px rgba(91,91,214,.18)" in _CSS
+            assert "box-shadow:0 0 0 4px rgba(13,148,136,.18)" in _CSS
             assert "@keyframes flow-pulse" in _CSS
             assert "上一月" not in heat_block and "下一月" not in heat_block
             assert 'href="/?m=' not in heat_block, heat_block
@@ -772,7 +793,7 @@ def _selftest() -> int:
             assert 'main class="ev-list-main"' in events_p1, events_p1
             assert "main.ev-list-main{max-width:1140px}" in _CSS
             assert ".row{display:grid;grid-template-columns:64px minmax(0,1fr) 96px 88px;" in _CSS
-            assert ".row.progress-row.failed{box-shadow:inset 3px 0 0 var(--bad)}" in _CSS
+            assert ".row.progress-row.failed{" not in _CSS
             assert "class=\"topbar-inner\"" in events_p1
             assert ".topbar-inner{max-width:1360px" in _CSS
 
@@ -860,6 +881,8 @@ def _selftest() -> int:
                            ">有 PR 那条</span>"):
                 assert marker in spend_html, (marker, spend_html)
             assert spend_html.count('class="tile t-spend"') == 4, spend_html
+            for gone in old_purple:
+                assert gone not in spend_html, gone
             assert spend_html.count('class="spend-day"') == 30, spend_html
             assert "窗口" not in spend_html, spend_html
             spent_block = spend_html.split("最贵 10 个事件", 1)[1]
@@ -874,8 +897,10 @@ def _selftest() -> int:
             assert (f'<span class="spend-tick">{today_spend:%m-%d}</span>'
                     in spend_html), spend_html
             assert "仅显示有花费的 2 天" in spend_html, spend_html
-            assert "grid-template-columns:repeat(4,minmax(0,1fr))" in _CSS
-            assert "grid-template-columns:repeat(4,minmax(0,1fr))" in spend_html
+            assert "grid-template-columns:repeat(4,minmax(0,1fr))" not in _CSS
+            assert "grid-template-columns:repeat(4,minmax(0,1fr))" not in spend_html
+            assert ".spend-tiles{display:flex;align-items:baseline;gap:0" in _CSS
+            assert 'class="tiles spend-tiles"' in spend_html
             assert "<form" not in spend_html.lower()
             assert "<button" not in spend_html.lower()
 
@@ -1057,8 +1082,8 @@ def _selftest() -> int:
             assert low.count("<script") == 1 and "</script>" in low, "页面应只有一个内联 SSE script"
             assert "<form" not in low and "<button" not in low, \
                 "看板不该有审批按钮"
-            assert "radial-gradient" in low and "linear-gradient" in low, \
-                "深色主题应有光斑/渐变"
+            assert "radial-gradient" not in low and "linear-gradient" not in low, \
+                "去装饰后不该再有光斑/渐变"
 
             # In-place SSE update: no full page reload, stable swap roots.
             assert 'id="hdr"' in data_html and 'id="main"' in data_html, data_html
