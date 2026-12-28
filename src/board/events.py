@@ -212,7 +212,8 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
         '</section>'
         '</div>'
     )
-    return _subpage_html("活动", body, active="events", conn=conn)
+    return _subpage_html("活动", body, active="events", conn=conn,
+                         main_class="ev-list-main")
 
 
 def render_events_page(db_path: Path | str, st: str = "all",

@@ -84,9 +84,11 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
             state = pr_states.get(str(number))
             raw_title = info.get("title") or "（无标题）"
             scope, title = _split_scope(raw_title)
-            parts = [f'<span class="pr-num">PR #{number}</span>']
-            if scope:
-                parts.append(f'<span class="pr-scope">{html.escape(scope)}</span>')
+            parts = [
+                f'<span class="pr-num">PR #{number}</span>',
+                f'<span class="pr-scope">{html.escape(scope)}</span>' if scope
+                else '<span class="pr-scope"></span>',
+            ]
             parts.append(
                 f'<span class="pr-title" title="{html.escape(title, quote=True)}">'
                 f'{html.escape(title or "（无标题）")}</span>')
