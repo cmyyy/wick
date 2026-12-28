@@ -42,21 +42,26 @@ def _approvals_page_html(conn: sqlite3.Connection | None) -> str:
         for row in recent:
             detail = _detail(row["detail"])
             if detail.get("auto_approved_because"):
-                label = "自动"
+                label, state_cls = "自动", "auto"
             elif str(row["status"]) == "approved":
-                label = "已批"
+                label, state_cls = "已批", "approved"
             else:
-                label = "已拒"
+                label, state_cls = "已拒", "rejected"
             title = str(detail.get("title") or detail.get("pr_title") or "（无标题）")
             ts = _parse_ts(row["decided_at"])
             when = _short_local(ts) if ts is not None else str(row["decided_at"] or "")
-            text = (f"#{row['id']} · {label} · {title} · {when}")
-            inner = f'<span class="row-main">{html.escape(text)}</span>'
+            inner = (
+                f'<span class="appr-id">#{html.escape(str(row["id"]))}</span>'
+                f'<span class="appr-state {state_cls}">{label}</span>'
+                f'<span class="appr-title" title="{html.escape(title, quote=True)}">'
+                f'{html.escape(title)}</span>'
+                f'<span class="appr-when">{html.escape(when)}</span>'
+            )
             if row["event_id"] is not None:
                 rows.append(
-                    f'<a class="list-row" href="/event?id={row["event_id"]}">{inner}</a>')
+                    f'<a class="appr-row" href="/event?id={row["event_id"]}">{inner}</a>')
             else:
-                rows.append(f'<div class="list-row">{inner}</div>')
+                rows.append(f'<div class="appr-row">{inner}</div>')
         recent_body = "\n".join(rows)
     else:
         recent_body = '<p class="empty">（暂无决定）</p>'

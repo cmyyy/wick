@@ -755,7 +755,9 @@ def _selftest() -> int:
                 "顶部分页与底部分页都应保留 st"
             assert events_p2.count('href="/events?st=all&amp;page=1"') == 2
             assert ".ev-status-seg.fail,.ev-status-swatch.fail{background:var(--bad)}" in _CSS
-            assert ".ev-daily{" in _CSS and "height:56px" in _CSS
+            assert ".ev-daily{" in _CSS and "height:64px" in _CSS
+            assert 'main class="ev-list-main"' in events_p1, events_p1
+            assert "main.ev-list-main{max-width:1140px}" in _CSS
             assert ".row{display:grid;grid-template-columns:64px minmax(0,1fr) 96px 88px;" in _CSS
             assert ".row.progress-row.failed{box-shadow:inset 3px 0 0 var(--bad)}" in _CSS
             assert "class=\"topbar-inner\"" in events_p1
@@ -778,6 +780,15 @@ def _selftest() -> int:
                            f'href="/event?id={e_pr}"'):
                 assert marker in approvals_html, (marker, approvals_html)
             assert "没有等待中的审批" not in approvals_html
+            # #274: 最近决定四列 grid + 状态 chip。
+            for marker in ('class="appr-row"', 'class="appr-id"',
+                           'class="appr-state approved">已批</span>',
+                           'class="appr-state rejected">已拒</span>',
+                           'class="appr-state auto">自动</span>',
+                           'class="appr-title"', 'class="appr-when"'):
+                assert marker in approvals_html, (marker, approvals_html)
+            assert (".appr-row{display:grid;grid-template-columns:56px 44px "
+                    "minmax(0,1fr) 92px;" in _CSS)
 
             # #232: GET /prs 列出开着（锚 PR url）与最近合并/关闭.
             prs_html = render_prs_page(data)
@@ -796,6 +807,14 @@ def _selftest() -> int:
             assert "main.prs-main{max-width:1080px}" in _CSS
             prs_recent = prs_html.split("最近合并 / 关闭", 1)[1]
             assert "已合并" not in prs_recent, prs_recent
+            # #274: pr-row grid + 无 scope 行也要有空占位保持列对齐。
+            assert '<span class="pr-scope"></span>' in prs_recent, prs_recent
+            assert ("grid-template-columns:64px 88px minmax(0,1fr) auto 44px;"
+                    in _CSS)
+            # #274: 恢复告警行最多两行，整行 title 放全文。
+            assert 'class="alarm-line" title="' in data_html, data_html
+            assert "-webkit-line-clamp:2" in _CSS
+            assert ".alarm.recovered .alarm-line{white-space:nowrap" not in _CSS
             # #234 / #242: GET /spend 4 个数字 tile、每日柱图、窗口 chips、
             # 逐日表格；人民币换算可调。
             spend_html = render_spend_page(data)

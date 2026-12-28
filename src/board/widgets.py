@@ -861,9 +861,11 @@ def _alarm_html(conn: sqlite3.Connection | None) -> str:
     recovered = _alarm_recovered(conn, row)
     if recovered:
         day = ts.astimezone().strftime("%m-%d") if ts is not None else raw_ts
+        line = (f"无未恢复告警 · 上次告警：{title}（已恢复） · {day}")
         return (
             '<div class="alarm recovered">'
-            f'<div class="alarm-line">无未恢复告警 · 上次告警：{html.escape(title)}'
+            f'<div class="alarm-line" title="{html.escape(line, quote=True)}">'
+            f'无未恢复告警 · 上次告警：{html.escape(title)}'
             '<span class="alarm-state">（已恢复）</span> · '
             f'{html.escape(day)}</div>'
             '</div>'
