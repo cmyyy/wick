@@ -330,8 +330,8 @@ def _selftest() -> int:
             assert ".dec-swatch.auto{background:var(--muted)}" in _CSS
             assert ".dec-swatch.human{background:var(--ok)}" in _CSS
             assert ".dec-swatch.reject{background:var(--bad)}" in _CSS
-            assert ".row{display:grid;grid-template-columns:64px minmax(0,1fr) 72px" in _CSS
-            assert ".row .pr{width:72px;text-align:right}" in _CSS
+            assert ".row{display:grid;grid-template-columns:64px minmax(0,1fr) 96px 88px;" in _CSS
+            assert ".row .pr{width:96px;overflow:hidden;text-overflow:ellipsis}" in _CSS
             # 最近失败: 30-day count + newest line + link, no error list.
             failures_block = data_html.split('<section class="panel" id="failures">', 1)[1] \
                 .split("</section>", 1)[0]
@@ -366,10 +366,13 @@ def _selftest() -> int:
 
             progress_block = data_html.split('<section class="panel" id="progress">', 1)[1] \
                 .split("</section>", 1)[0]
-            assert data_html.count('class="row progress-row"') == 5, \
-                data_html.count('class="row progress-row"')
-            assert progress_block.count('<a class="row progress-row" href="/event?id=') == 5, \
+            assert data_html.count('class="row progress-row') == 5, \
+                data_html.count('class="row progress-row')
+            assert progress_block.count('<a class="row progress-row') == 5, \
                 progress_block
+            assert 'class="row progress-row failed"' in progress_block, \
+                progress_block
+            assert 'class="pr none">—</span>' in progress_block, progress_block
             # Standalone approvals have no event_id, so no /event links in
             # the decision panel; the progress rows carry the event links.
 
@@ -677,17 +680,19 @@ def _selftest() -> int:
             # #236: GET /events filters by badge category and paginates 25/page.
             events_failed = render_events_page(data, "failed", 1)
             assert "<h1>活动</h1>" in events_failed and 'href="/"' in events_failed
-            assert events_failed.count('class="row progress-row"') == 4, \
-                events_failed.count('class="row progress-row"')
+            assert events_failed.count('<a class="row progress-row failed"') == 4, \
+                events_failed.count('<a class="row progress-row failed"')
+            assert events_failed.count('class="pr none">—</span>') == 4
             assert "失败的活" in events_failed
             assert "等待批准的活" not in events_failed
             assert '<a class="on" href="/events?st=failed">失败 4</a>' in events_failed
-            assert "等审批" in events_failed and "共 4 条 · 第 1 / 1 页" in events_failed
+            assert "待批准" in events_failed and "等审批" not in events_failed
+            assert events_failed.count("共 4 条 · 第 1 / 1 页") == 2
 
             events_waiting = render_events_page(data, "waiting", 1)
             assert "等待批准的 PR 标题" in events_waiting
             assert "失败的活" not in events_waiting
-            assert '<a class="on" href="/events?st=waiting">等审批 1</a>' in events_waiting
+            assert '<a class="on" href="/events?st=waiting">待批准 1</a>' in events_waiting
 
             events_open = render_events_page(data, "open", 1)
             assert "补上只读看板" in events_open
@@ -701,8 +706,8 @@ def _selftest() -> int:
             events_p2 = render_events_page(data, "all", 2)
             assert "共 34 条 · 第 1 / 2 页" in events_p1, events_p1
             assert "共 34 条 · 第 2 / 2 页" in events_p2, events_p2
-            assert events_p1.count('class="row progress-row"') == 25
-            assert events_p2.count('class="row progress-row"') == 9
+            assert events_p1.count('class="row progress-row') == 25
+            assert events_p2.count('class="row progress-row') == 9
             assert "bulk-24" in events_p1 and "bulk-24" not in events_p2
             assert "bulk-07" in events_p2 and "bulk-07" not in events_p1
             assert '<a class="on" href="/events?st=all">全部 34</a>' in events_p1
@@ -718,25 +723,43 @@ def _selftest() -> int:
             assert "共 34 条 · 第 1 / 2 页" in events_bad, events_bad
             assert "没有符合条件的记录" not in events_p1
 
-            # #240: /events 顶部状态分布条、近 30 天柱图、chips 计数、底部分页。
+            # #240/#272: /events 顶部状态分布条 + 图例、近 30 天柱图、chips 计数、上下同一分页。
             for marker in ("状态分布", 'class="ev-status-bar"',
                            'class="ev-status-seg open"',
                            'class="ev-status-seg fail"',
                            'class="ev-status-seg waiting"',
                            'class="ev-status-seg other"',
-                           "已合并 0 · PR 开着 1 · 已关闭 0 · 失败 4 · "
-                           "待批准 1 · 其他 28",
+                           'class="ev-status-swatch merged"',
+                           'class="ev-status-swatch open"',
+                           'class="ev-status-swatch closed"',
+                           'class="ev-status-swatch fail"',
+                           'class="ev-status-swatch waiting"',
+                           'class="ev-status-swatch other"',
+                           'class="ev-status-key"',
+                           "已合并 0", "PR 开着 1", "已关闭 0", "失败 4",
+                           "待批准 1", "其他 28",
                            "近 30 天活动", 'class="ev-day"',
+                           'class="ev-daily-axis"', "30 天前", "今天",
                            'class="pager pager-bottom"'):
                 assert marker in events_p1, (marker, events_p1)
+            assert "· PR 开着" not in events_p1, "旧统计文字应删除，改为图例"
+            assert "等审批" not in events_p1, "全站统一用 待批准"
+            assert "issue #" in events_p1
+            assert events_p1.count("共 34 条 · 第 1 / 2 页") == 2, \
+                "上下分页都应渲染总条数与页数"
             assert events_p1.count('class="ev-day"') == 30
             today_local = datetime.now().astimezone().date()
-            assert f'title="{today_local:%m-%d} · 30 件"' in events_p1, events_p1
+            assert f'title="{today_local:%m-%d} · 30 条"' in events_p1, events_p1
+            assert 'class="ev-peak">30</span>' in events_p1, events_p1
             assert events_p1.count('href="/events?st=all&amp;page=2"') == 2, \
                 "顶部分页与底部分页都应保留 st"
             assert events_p2.count('href="/events?st=all&amp;page=1"') == 2
-            assert ".ev-status-seg.fail{background:var(--bad)}" in _CSS
+            assert ".ev-status-seg.fail,.ev-status-swatch.fail{background:var(--bad)}" in _CSS
             assert ".ev-daily{" in _CSS and "height:56px" in _CSS
+            assert ".row{display:grid;grid-template-columns:64px minmax(0,1fr) 96px 88px;" in _CSS
+            assert ".row.progress-row.failed{box-shadow:inset 3px 0 0 var(--bad)}" in _CSS
+            assert "class=\"topbar-inner\"" in events_p1
+            assert ".topbar-inner{max-width:1360px" in _CSS
 
             # #232: GET /approvals 列出等待中（带 approve 命令）与最近已决.
             approvals_html = render_approvals_page(data)

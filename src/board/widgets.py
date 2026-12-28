@@ -61,11 +61,13 @@ def _topbar_html(active: str, conn=None,
     beat = _heartbeat_pill_html(conn)
     return (
         '<header id="hdr" class="topbar">'
+        '<div class="topbar-inner">'
         '<span class="brand"><span class="brand-dot"></span>wick</span>'
         f'<nav class="tabs" aria-label="主导航">{"".join(tabs)}</nav>'
         '<span class="right">'
         f'{beat}<span class="updated">更新于 {html.escape(updated)}</span>'
         '</span>'
+        '</div>'
         '</header>'
     )
 
@@ -369,7 +371,7 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
         safe_url = html.escape(url, quote=True)
         pr_html = f'<span class="pr" title="{safe_url}">{html.escape(anchor)}</span>'
     else:
-        pr_html = ""
+        pr_html = '<span class="pr none">—</span>'
 
     sub = source_id
     if "#" in source_id:
@@ -387,14 +389,16 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
     else:
         time_html = f'<time class="when" title="{safe_raw}">{html.escape(raw_ts)}</time>'
 
+    row_cls = "row progress-row"
+    if str(row["status"]) == "failed":
+        row_cls += " failed"
     return (
-        f'<a class="row progress-row" href="/event?id={row["id"]}">'
+        f'<a class="{row_cls}" href="/event?id={row["id"]}">'
         f'<span><span class="badge {badge_cls}">{html.escape(badge_text)}</span></span>'
         f'<span><div class="title" title="{html.escape(title, quote=True)}">'
         f'{html.escape(title)}</div>'
         f'<div class="sub">{html.escape(sub)}</div></span>'
-        f'<span class="pr">{pr_html}</span>'
-        '<span class="spacer"></span>'
+        f'{pr_html}'
         f"{time_html}"
         "</a>"
     )
