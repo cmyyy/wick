@@ -277,11 +277,27 @@ def _flow_html(conn: sqlite3.Connection | None) -> str:
                 break
 
     if not valid:
+        idle_parts = []
+        for index, (_key, label) in enumerate(_FLOW_STEPS):
+            idle_parts.append(
+                '<div class="flow-idle-step">'
+                '<span class="flow-idle-dot"></span>'
+                f'<span class="flow-label">{html.escape(label)}</span></div>'
+            )
+            if index < len(_FLOW_STEPS) - 1:
+                idle_parts.append(
+                    '<span class="flow-idle-line" aria-hidden="true"></span>')
         return (
             '<section class="panel" id="flow">\n'
             '<div class="panel-head flow-head">\n'
             '<h2>流程</h2>\n'
             '<span class="flow-meta">空闲</span>\n'
+            '</div>\n'
+            '<div class="body flow-body">\n'
+            '<div class="flow-idle" role="group" '
+            'aria-label="流程空闲：领取 · 修改 · 自检 · 提 PR · 完成">'
+            + "".join(idle_parts) +
+            '</div>\n'
             '</div>\n'
             '</section>'
         )
@@ -728,7 +744,6 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
         f'<div class="progress"><i style="width:{pct:.1f}%"></i></div>\n'
         f'<div class="s">{calls} 次调用 · {html.escape(tokens)} tokens · '
         f'近 7 天 ¥{week_cost * rate:.2f}</div>\n'
-        '<div class="spark-label">近 7 天</div>\n'
         f'{svg}\n'
         '<div class="s muted more">查看明细</div>\n'
         '</div>'
@@ -861,12 +876,11 @@ def _alarm_html(conn: sqlite3.Connection | None) -> str:
     recovered = _alarm_recovered(conn, row)
     if recovered:
         day = ts.astimezone().strftime("%m-%d") if ts is not None else raw_ts
-        line = (f"无未恢复告警 · 上次告警：{title}（已恢复） · {day}")
+        line = f"无未恢复告警 · 上次告警：{title} · {day}"
         return (
             '<div class="alarm recovered">'
             f'<div class="alarm-line" title="{html.escape(line, quote=True)}">'
-            f'无未恢复告警 · 上次告警：{html.escape(title)}'
-            '<span class="alarm-state">（已恢复）</span> · '
+            f'无未恢复告警 · 上次告警：{html.escape(title)} · '
             f'{html.escape(day)}</div>'
             '</div>'
         )

@@ -101,7 +101,6 @@ main.ev-main{max-width:980px}
 .t-merge.waiting{border-left-color:var(--blue)}
 .t-merge .v{color:var(--blue)}
 .spark{display:block;width:100%;height:40px;margin-top:2px}
-.spark-label{font-size:11px;color:var(--dim);margin-top:8px;line-height:1}
 
 .grid{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:20px;
   align-items:start}
@@ -295,7 +294,6 @@ aside{display:flex;flex-direction:column;gap:16px}
 .alarm.recovered{color:var(--dim);font-size:12px;padding:4px 0}
 .alarm.recovered .alarm-line{display:-webkit-box;-webkit-line-clamp:2;
   -webkit-box-orient:vertical;overflow:hidden}
-.alarm-state{color:var(--dim);font-size:12px;font-weight:400}
 a.row{color:inherit;text-decoration:none}
 a.row:hover{text-decoration:none}
 .pr-age{font-size:12px;color:var(--dim);padding:2px 0 6px}
@@ -343,6 +341,15 @@ a.merge-row:hover{background:#f8fafc}
 .flow-line{flex:1;height:2px;margin-top:6px;background:var(--line);
   border-radius:1px;min-width:12px}
 .flow-line.done{background:var(--ok)}
+.flow-idle{display:flex;align-items:flex-start;justify-content:space-between;
+  opacity:.6}
+.flow-idle-step{display:flex;flex-direction:column;align-items:center;gap:4px;
+  flex:none;min-width:40px}
+.flow-idle-dot{width:8px;height:8px;border-radius:50%;background:#e3e6ec;
+  flex:none}
+.flow-idle-line{flex:1;height:2px;margin-top:3px;background:#e3e6ec;
+  border-radius:1px;min-width:12px}
+.flow-idle .flow-label{color:var(--dim)}
 @keyframes flow-pulse{
   0%{box-shadow:0 0 0 4px rgba(91,91,214,.18),0 0 0 0 rgba(91,91,214,.30)}
   70%{box-shadow:0 0 0 4px rgba(91,91,214,.18),0 0 0 8px rgba(91,91,214,0)}
@@ -396,6 +403,8 @@ a.appr-row:hover{background:#f8fafc;text-decoration:none}
 .ev-badge.run{background:var(--accent-soft);color:var(--accent)}
 .ev-pr{font-size:12.5px;font-weight:600;color:var(--accent)}
 .ev-id,.ev-range{font-family:var(--mono);color:var(--muted)}
+.ev-id .ev-run{font-family:"Segoe UI","Microsoft YaHei",sans-serif;
+  color:var(--muted);margin-right:2px}
 .ev-attempts{color:var(--muted)}
 .stack{display:flex;flex-direction:column;gap:16px}
 .chip{display:inline-flex;align-items:center;gap:4px;font-size:12.5px;
@@ -404,7 +413,7 @@ a.appr-row:hover{background:#f8fafc;text-decoration:none}
 a.chip{text-decoration:none}
 a.chip:hover{border-color:var(--accent);color:var(--ink);text-decoration:none}
 .chip.pr-chip{color:var(--accent);border-color:rgba(91,91,214,.35)}
-.pr-row{display:grid;grid-template-columns:64px 88px minmax(0,1fr) auto 44px;
+.pr-row{display:grid;grid-template-columns:64px 88px minmax(0,1fr) auto auto;
   column-gap:10px;align-items:center;padding:8px 0;
   border-top:1px solid var(--line2);color:inherit;text-decoration:none;
   font-size:13px;transition:background .15s ease}
@@ -412,15 +421,18 @@ a.chip:hover{border-color:var(--accent);color:var(--ink);text-decoration:none}
 a.pr-row:hover{background:#f8fafc;text-decoration:none}
 .pr-row .pr-num{font-family:var(--mono);font-size:12.5px;font-weight:600;
   color:var(--accent);white-space:nowrap}
-.pr-row .pr-scope{max-width:88px;overflow:hidden;text-overflow:ellipsis;
-  white-space:nowrap;text-align:center;font-size:11px;line-height:1.3;
-  padding:1px 6px;border-radius:999px;border:1px solid var(--line);
-  background:var(--panel2);color:var(--muted)}
+.pr-scope{display:inline-block;max-width:88px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;text-align:center;
+  font-size:11px;line-height:1.3;padding:1px 6px;border-radius:999px;
+  border:1px solid var(--line);background:var(--panel2);color:var(--muted);
+  vertical-align:baseline}
 .pr-row .pr-title{min-width:0;white-space:nowrap;overflow:hidden;
   text-overflow:ellipsis;color:var(--ink2)}
 .pr-row .pr-date{grid-column:5;font-size:12px;color:var(--dim);
   white-space:nowrap;text-align:right}
 .pr-row .badge.closed{flex:none}
+.pr-row .badge.merged{flex:none;color:var(--ok);background:var(--ok-soft);
+  border:1px solid rgba(22,163,74,.18)}
 .prs-empty{margin:0;padding:9px 0;font-size:13px;color:var(--ok)}
 .pr-note{margin:8px 0 0;font-size:12px;color:var(--dim)}
 main.prs-main{max-width:1080px}

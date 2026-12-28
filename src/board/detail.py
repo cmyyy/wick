@@ -229,7 +229,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
     meta_items = [
         f'<span class="badge ev-badge {badge_cls}">{html.escape(badge_text)}</span>',
         pr_link,
-        f'<span class="ev-id">#{row["id"]}</span>',
+        f'<span class="ev-id"><span class="ev-run">run</span> #{row["id"]}</span>',
         (f'<span class="ev-range">{html.escape(time_range)}</span>'
          if time_range else ""),
         f'<span class="ev-attempts">尝试 {int(row["attempts"] or 0)}</span>',

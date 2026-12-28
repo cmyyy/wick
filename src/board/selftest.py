@@ -239,8 +239,8 @@ def _selftest() -> int:
                 'title="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242<",
                 "GitHub 轮询:down:SSL", "无未恢复告警",
-                "上次告警：GitHub 轮询:down:SSL", "（已恢复）",
-                'class="alarm recovered"', "已恢复",
+                "上次告警：GitHub 轮询:down:SSL",
+                'class="alarm recovered"',
                 "待你合 PR", "还没有 PR 状态",
                 'class="alarm-banner"',
                 "告警：GitHub 轮询:down:SSL · ",
@@ -251,7 +251,6 @@ def _selftest() -> int:
                 "2 次调用 · 1.2k tokens · 近 7 天 ¥4.46",
                 'style="width:2.4%"',
                 '<svg class="spark"',
-                'class="spark-label">近 7 天</div>',
                 '<linearGradient id="sg"',
                 'fill="url(#sg)"',
                 "L260,40 L0,40 Z",
@@ -271,6 +270,10 @@ def _selftest() -> int:
                 assert marker in data_html, (marker, data_html)
             assert "只读 · 数据变化即刷新" not in data_html
             assert 'class="foot"' not in data_html
+            # #276: recovered 告警文案只出现一次「已恢复」，sparkline 不重复窗口标签.
+            assert "（已恢复）" not in data_html, data_html
+            assert "已恢复" not in data_html, data_html
+            assert data_html.count("近 7 天") == 1, data_html
 
             # 顶部 tab + 面板入口各一份。
             assert data_html.count('href="/approvals"') == 2, data_html
@@ -598,6 +601,7 @@ def _selftest() -> int:
                 "#10 有 PR 那条", ">已提 PR<",
                 'class="badge ev-badge pr"',
                 'class="ev-meta"', f"#{e_pr}", "尝试 1",
+                f'<span class="ev-id"><span class="ev-run">run</span> #{e_pr}</span>',
                 'href="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242</a>",
                 # #253/#270: 4 等分数字条 + 页头一行，不再有来源/时间 chip 行。
@@ -702,6 +706,15 @@ def _selftest() -> int:
             assert "没有符合条件的记录" in events_merged, events_merged
             assert "共 0 条 · 第 1 / 1 页" in events_merged
 
+            # #276: 其他 chip 与图例同一套分类；?st=other 筛出图例「其他」条数.
+            events_other = render_events_page(data, "other", 1)
+            assert "其他 28" in events_other, events_other
+            assert "共 28 条 · 第 1 / 2 页" in events_other, events_other
+            assert events_other.count('class="row progress-row') == 25, \
+                events_other.count('class="row progress-row')
+            assert "正在跑" in events_other and "失败的活" not in events_other, \
+                events_other
+
             events_p1 = render_events_page(data, "all", 1)
             events_p2 = render_events_page(data, "all", 2)
             assert "共 34 条 · 第 1 / 2 页" in events_p1, events_p1
@@ -796,21 +809,24 @@ def _selftest() -> int:
                            'class="tab" aria-current="page" href="/prs">PR</a>',
                            "PR 状态更新于", "开着的（待你合）",
                            "最近合并 / 关闭",
-                           "PR #4242 · #10 有 PR 那条 · 待你合",
+                           "PR #4242 · issue #10 有 PR 那条 · 待你合",
                            'href="https://github.com/cmyyy/wick/pull/4242"',
                            ">PR #205<", ">PR #214<",
                            '<span class="badge closed">已关闭</span>',
+                           '<span class="badge merged">已合并</span>',
+                           '<span class="pr-date">—</span>',
                            "显示最近 20 条"):
                 assert marker in prs_html, (marker, prs_html)
             assert "没有 —— PR 都合了" not in prs_html
             assert 'main class="prs-main"' in prs_html, prs_html
             assert "main.prs-main{max-width:1080px}" in _CSS
             prs_recent = prs_html.split("最近合并 / 关闭", 1)[1]
-            assert "已合并" not in prs_recent, prs_recent
+            assert '<span class="badge merged">已合并</span>' in prs_recent, prs_recent
             # #274: pr-row grid + 无 scope 行也要有空占位保持列对齐。
             assert '<span class="pr-scope"></span>' in prs_recent, prs_recent
-            assert ("grid-template-columns:64px 88px minmax(0,1fr) auto 44px;"
+            assert ("grid-template-columns:64px 88px minmax(0,1fr) auto auto;"
                     in _CSS)
+            assert ".pr-row .badge.merged{" in _CSS
             # #274: 恢复告警行最多两行，整行 title 放全文。
             assert 'class="alarm-line" title="' in data_html, data_html
             assert "-webkit-line-clamp:2" in _CSS
@@ -956,7 +972,8 @@ def _selftest() -> int:
             assert ">PR #4242<" in merged_prs_html, merged_prs_html
             assert "开着的（待你合）" not in merged_prs_html, merged_prs_html
             merged_recent = merged_prs_html.split("最近合并 / 关闭", 1)[1]
-            assert "已合并" not in merged_recent, merged_recent
+            assert '<span class="badge merged">已合并</span>' in merged_recent, \
+                merged_recent
 
             conn = dbmod.connect(data)
             dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
@@ -1020,7 +1037,7 @@ def _selftest() -> int:
             assert "GitHub 轮询:recovered:ok" in recovered_html, recovered_html
             assert "无未恢复告警 · 上次告警：GitHub 轮询:recovered:ok" in recovered_html, \
                 recovered_html
-            assert "（已恢复）" in recovered_html, recovered_html
+            assert "（已恢复）" not in recovered_html, recovered_html
             assert "· 最近一条" not in recovered_html, recovered_html
             conn = dbmod.connect(data)
             conn.execute("DELETE FROM events WHERE id=?", (e_rec,))
@@ -1057,6 +1074,13 @@ def _selftest() -> int:
             assert "空闲" in flow_idle, flow_idle
             assert 'class="flow-attempt"' not in flow_idle, flow_idle
             assert 'class="flow-step"' not in flow_idle, flow_idle
+            assert 'class="flow-idle"' in flow_idle, flow_idle
+            assert flow_idle.count('class="flow-idle-dot"') == 5, flow_idle
+            assert flow_idle.count('class="flow-idle-line"') == 4, flow_idle
+            for idle_label in ("领取", "修改", "自检", "提 PR", "完成"):
+                assert f'>{idle_label}</span>' in flow_idle, (idle_label, flow_idle)
+            assert ".flow-idle-dot{width:8px;height:8px" in _CSS
+            assert ".flow-idle{display:flex" in _CSS and "opacity:.6}" in _CSS
             assert 'class="flow-step current"' not in flow_idle, flow_idle
 
             # 正在处理 line follows meta worker:phase; the Chinese phase

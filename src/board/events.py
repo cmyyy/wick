@@ -22,15 +22,9 @@ EVENT_FILTERS = (
     ("closed", "已关闭"),
     ("failed", "失败"),
     ("waiting", "待批准"),
+    ("other", "其他"),
 )
 EVENT_FILTER_KEYS = {key for key, _ in EVENT_FILTERS}
-_FILTER_TO_BADGE = {
-    "open": "PR 开着",
-    "merged": "已合并",
-    "closed": "已关闭",
-    "failed": "失败",
-    "waiting": "待批准",
-}
 # Stacked distribution groups, in legend order. The CSS classes share the
 # badge palette (merged/closed/other grey, open/wait amber, fail red).
 EVENT_STATUS_GROUPS = (
@@ -54,15 +48,21 @@ _FILTER_TO_GROUP = {
     "closed": "closed",
     "failed": "fail",
     "waiting": "waiting",
+    "other": "other",
 }
+
+
+def _event_status_group(row, by_event, pr_states) -> str:
+    """Legend/filter group for one event row (single classification source)."""
+    badge_text, _ = _event_badge(
+        str(row["status"]), by_event.get(row["id"], []), pr_states)
+    return _BADGE_TO_GROUP.get(badge_text, "other")
 
 
 def _event_status_counts(rows, by_event, pr_states) -> dict[str, int]:
     counts = {key: 0 for key, _ in EVENT_STATUS_GROUPS}
     for row in rows:
-        badge_text, _ = _event_badge(
-            str(row["status"]), by_event.get(row["id"], []), pr_states)
-        counts[_BADGE_TO_GROUP.get(badge_text, "other")] += 1
+        counts[_event_status_group(row, by_event, pr_states)] += 1
     return counts
 
 
@@ -162,13 +162,11 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
     if st == "all":
         filtered = rows
     else:
-        want = _FILTER_TO_BADGE[st]
-        filtered = []
-        for row in rows:
-            badge_text, _ = _event_badge(
-                str(row["status"]), by_event.get(row["id"], []), pr_states)
-            if badge_text == want:
-                filtered.append(row)
+        want = _FILTER_TO_GROUP[st]
+        filtered = [
+            row for row in rows
+            if _event_status_group(row, by_event, pr_states) == want
+        ]
     total = len(filtered)
     pages = max(1, (total + EVENTS_PAGE_SIZE - 1) // EVENTS_PAGE_SIZE)
     if page > pages:
