@@ -21,7 +21,7 @@ EVENT_FILTERS = (
     ("merged", "已合并"),
     ("closed", "已关闭"),
     ("failed", "失败"),
-    ("waiting", "等审批"),
+    ("waiting", "待批准"),
 )
 EVENT_FILTER_KEYS = {key for key, _ in EVENT_FILTERS}
 _FILTER_TO_BADGE = {
@@ -78,8 +78,10 @@ def _event_status_bar_html(counts: dict[str, int]) -> str:
             segments.append(
                 f'<span class="ev-status-seg {key}" style="width:{pct:.1f}%"></span>'
             )
-    legend = " · ".join(
-        f"{label} {counts.get(key, 0)}" for key, label in EVENT_STATUS_GROUPS
+    legend = "".join(
+        f'<span class="ev-status-key">'
+        f'<i class="ev-status-swatch {key}"></i>{label} {counts.get(key, 0)}</span>'
+        for key, label in EVENT_STATUS_GROUPS
     )
     return (
         '<div class="ev-status">'
@@ -116,16 +118,35 @@ def _event_daily_html(rows, today: date | None = None) -> str:
         else:
             cls = "ev-day-bar zero"
             style = "height:2px"
-        tip = f"{day.strftime('%m-%d')} · {count} 件"
+        peak = (f'<span class="ev-peak">{count}</span>'
+                if count > 0 and count == max_count else "")
+        tip = f"{day.strftime('%m-%d')} · {count} 条"
         bars.append(
             f'<div class="ev-day" title="{html.escape(tip, quote=True)}">'
-            f'<span class="{cls}" style="{style}"></span></div>'
+            f'{peak}<span class="{cls}" style="{style}"></span></div>'
         )
     return (
         '<div class="ev-daily-wrap">'
         f'<div class="ev-daily-label">近 {EVENT_DAILY_DAYS} 天活动</div>'
         f'<div class="ev-daily">{"".join(bars)}</div>'
+        f'<div class="ev-daily-axis"><span>{EVENT_DAILY_DAYS} 天前</span>'
+        '<span>今天</span></div>'
         '</div>'
+    )
+
+
+def _pager_html(st: str, page: int, pages: int, total: int) -> str:
+    prev_html = _ghost_button_html(
+        "上一页",
+        f"/events?st={st}&page={page - 1}" if page > 1 else None,
+    )
+    next_html = _ghost_button_html(
+        "下一页",
+        f"/events?st={st}&page={page + 1}" if page < pages else None,
+    )
+    return (
+        f'<span class="events-meta">共 {total} 条 · 第 {page} / {pages} 页</span>'
+        f'<span class="pager">{prev_html}{next_html}</span>'
     )
 
 
@@ -170,14 +191,6 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
         + f' href="/events?st={key}">{label} {filter_counts.get(key, 0)}</a>'
         for key, label in EVENT_FILTERS
     )
-    prev_html = _ghost_button_html(
-        "上一页",
-        f"/events?st={st}&page={page - 1}" if page > 1 else None,
-    )
-    next_html = _ghost_button_html(
-        "下一页",
-        f"/events?st={st}&page={page + 1}" if page < pages else None,
-    )
     overview = (
         '<section class="panel" id="events-overview">'
         f'<div class="body ev-overview">'
@@ -185,17 +198,17 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
         f'{_event_daily_html(rows)}'
         '</div></section>'
     )
+    pager_html = _pager_html(st, page, pages, total)
     body = (
         '<div class="stack">'
         f'{overview}'
         '<section class="panel" id="events-list">'
         f'<div class="chips">{chips}</div>'
         '<div class="events-bar">'
-        f'<span class="events-meta">共 {total} 条 · 第 {page} / {pages} 页</span>'
-        f'<span class="pager">{prev_html}{next_html}</span>'
+        f'{pager_html}'
         '</div>'
         f'<div class="body">{list_html}</div>'
-        f'<div class="pager pager-bottom">{prev_html}{next_html}</div>'
+        f'<div class="pager pager-bottom">{pager_html}</div>'
         '</section>'
         '</div>'
     )
