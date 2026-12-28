@@ -51,11 +51,16 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
         for number in open_nums:
             info = known.get(number, {})
             issue_number = info.get("number")
-            title = info.get("title") or ""
-            what = f"#{issue_number} {title}".strip() if issue_number is not None else title
-            what = what or "（无标题）"
-            text = f"PR #{number} · {what} · 待你合"
-            inner = f'<span class="row-main">{html.escape(text)}</span>'
+            scope, title = _split_scope(info.get("title") or "")
+            title = title or "（无标题）"
+            head = f"PR #{number} · issue #{issue_number}" \
+                if issue_number is not None else f"PR #{number}"
+            parts = [html.escape(head)]
+            if scope:
+                parts.append(f'<span class="pr-scope">{html.escape(scope)}</span>')
+            parts.append(html.escape(title))
+            text = " ".join(parts) + " · 待你合"
+            inner = f'<span class="row-main">{text}</span>'
             url = _url_for(number, info)
             if url:
                 rows.append(
@@ -92,12 +97,13 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
             parts.append(
                 f'<span class="pr-title" title="{html.escape(title, quote=True)}">'
                 f'{html.escape(title or "（无标题）")}</span>')
-            if state == "closed":
+            if state == "merged":
+                parts.append('<span class="badge merged">已合并</span>')
+            elif state == "closed":
                 parts.append('<span class="badge closed">已关闭</span>')
             when = info.get("when")
-            if when is not None:
-                parts.append(
-                    f'<span class="pr-date">{when.astimezone():%m-%d}</span>')
+            date_text = f"{when.astimezone():%m-%d}" if when is not None else "—"
+            parts.append(f'<span class="pr-date">{date_text}</span>')
             inner = "".join(parts)
             url = _url_for(number, info)
             if url:
