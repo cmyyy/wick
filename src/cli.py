@@ -14,6 +14,7 @@ Usage:
     python src/cli.py schedule <ISO 时间> <做什么>
     python src/cli.py enqueue --title "改什么" [--repo-dir 路径] [--number 12] [--allow-code]
     python src/cli.py pause [--off]
+    python src/cli.py budget [--continue | --clear]
     python src/cli.py watchdog
 """
 from __future__ import annotations
@@ -454,7 +455,11 @@ def _budget_line(conn) -> str:
     if state["halted"]:
         return (f"{'budget':<12} halted —— 今日 ${state['spent']:.2f} / "
                 f"{cap}，超支 ${state['spent'] - state['budget']:.2f}；"
-                f"明天 00:00 自动恢复")
+                f"明天 00:00 自动恢复（已暂停领活，"
+                f"python src/cli.py budget --continue 可放行今天）")
+    if state.get("override"):
+        return (f"{'budget':<12} 今日 ${state['spent']:.2f} / "
+                f"{cap} · 今日已人工放行（明天 00:00 恢复限制）")
     return (f"{'budget':<12} 今日 ${state['spent']:.2f} / "
             f"{cap}· 未超")
 
@@ -874,6 +879,44 @@ def cmd_enqueue(args) -> int:
         conn.close()
 
 
+def cmd_budget(args) -> int:
+    """Today's budget state, or approve/revoke continuing today (#283).
+
+    The approval is stored as today's cutoff date under worker's meta key, so
+    the worker's claim gate and this command agree on what "today" means and
+    yesterday's approval expires without anyone clearing it. Both mutations are
+    idempotent: repeating them writes the same value and prints the same line.
+    """
+    import worker
+    conn = connect(args)
+    try:
+        if getattr(args, "clear", False):
+            db.set_meta(conn, worker.BUDGET_OVERRIDE_KEY, "")
+            print("已撤销今天的放行（若仍超限，明天零点前保持暂停）")
+            return 0
+        if getattr(args, "continue_", False):
+            db.set_meta(conn, worker.BUDGET_OVERRIDE_KEY, db.day_cutoff()[:10])
+            print("今天已放行（明天零点恢复限制）")
+            return 0
+        try:
+            state = worker.budget_state(conn)
+        except worker.BudgetConfigError as exc:
+            print(f"预算配置错误：{exc}", file=sys.stderr)
+            return 1
+        cap = _fmt_cap(state["amount"], state["currency"])
+        if state["currency"] != "USD":
+            cap += f"（≈{_fmt_approx_usd(state['budget'])}）"
+        print(f"今日 ${state['spent']:.2f} / {cap}")
+        print(f"halted={state['halted']} override={state['override']}")
+        if state["override"]:
+            print("今日已人工放行（明天零点恢复限制）")
+        elif state["halted"]:
+            print("已暂停领活；今天要继续：python src/cli.py budget --continue")
+        return 0
+    finally:
+        conn.close()
+
+
 def cmd_pause(args) -> int:
     """Stop handing out manual work; other sources keep running (#30).
 
@@ -1264,6 +1307,37 @@ def _selftest() -> int:
             halted = halted_buf.getvalue()
             assert "budget" in halted and "halted" in halted, halted
             assert "今日 $0.41 / $0.40 上限，超支 $0.01；明天 00:00 自动恢复" in halted, halted
+            assert "budget --continue" in halted, halted
+
+            # #283: `budget` shows today's state; --continue lifts the halt for
+            # today (idempotently), status says so, and --clear puts it back.
+            rc, out = run(cmd_budget, db_path=spend_path, continue_=False, clear=False)
+            assert rc == 0 and "halted=True" in out and "override=False" in out, out
+            rc, first = run(cmd_budget, db_path=spend_path, continue_=True, clear=False)
+            assert rc == 0 and "今天已放行" in first, first
+            rc, second = run(cmd_budget, db_path=spend_path, continue_=True, clear=False)
+            assert rc == 0 and second == first, (first, second)
+            import worker as worker_mod
+            bconn = db.connect(spend_path)
+            try:
+                bstate = worker_mod.budget_state(bconn)
+                assert bstate["halted"] is False and bstate["override"] is True, bstate
+                meta = db.get_meta(bconn, worker_mod.BUDGET_OVERRIDE_KEY)
+                assert meta == db.day_cutoff()[:10], meta
+            finally:
+                bconn.close()
+            ov_buf = io.StringIO()
+            with redirect_stdout(ov_buf):
+                assert cmd_status(argparse.Namespace(db=str(spend_path))) == 0
+            assert "今日已人工放行" in ov_buf.getvalue(), ov_buf.getvalue()
+            rc, out = run(cmd_budget, db_path=spend_path, continue_=False, clear=True)
+            assert rc == 0 and "已撤销" in out, out
+            bconn = db.connect(spend_path)
+            try:
+                bstate = worker_mod.budget_state(bconn)
+                assert bstate["halted"] is True and bstate["override"] is False, bstate
+            finally:
+                bconn.close()
 
             os.environ["WICK_DAILY_BUDGET"] = "0.41"  # exactly at the cap
             cap_buf = io.StringIO()
@@ -1693,7 +1767,7 @@ def _selftest() -> int:
           "批准一次且只一次 / 缺省 --db 回退 / retry 把 done 事件放回 pending 且保留 attempts / "
           "cancel 删 pending、拒绝 running 除非 --force、--force 先标 failed 再杀进程树且不 requeue / "
           "看门狗正常静默、心跳与轮询异常告警一次、24h 重发、恢复发一条、坏状态不崩 / "
-          "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / "
+          "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / budget 查看与 --continue/--clear 幂等 / "
           "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜 / "
           "手派点名的 issue 与 poll 共用去重键（两种顺序各只一条）/ "
           "init 只写三问、拒绝坏 repo 与空目标、重跑保留旧答案、export 压过配置文件")
@@ -1748,6 +1822,12 @@ def main() -> int:
     p = sub.add_parser("pause", help="暂停/恢复 manual 派活")
     p.add_argument("--off", action="store_true", help="恢复派活")
     p.set_defaults(func=cmd_pause)
+    p = sub.add_parser("budget", help="查看今日预算；--continue 放行今天，--clear 撤销")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--continue", dest="continue_", action="store_true",
+                   help="今天继续领活（次日零点自动恢复限制）")
+    g.add_argument("--clear", action="store_true", help="撤销当天放行")
+    p.set_defaults(func=cmd_budget)
     p = sub.add_parser("init", help="配 repo / token / 投递目标，其余环境变量走默认（#163）")
     p.add_argument("--repo", default=None, help="要轮询的 GitHub 仓库（owner/name）")
     p.add_argument("--token", default=None,

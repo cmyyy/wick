@@ -30,6 +30,20 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
     week = window((now - timedelta(days=7)).isoformat(timespec="seconds"))
     month = window((now - timedelta(days=30)).isoformat(timespec="seconds"))
 
+    budget_note = ""
+    if conn is not None:
+        try:
+            import worker
+            bstate = worker.budget_state(conn)
+            if bstate["override"]:
+                budget_note = ('<p class="spend-note">今日已人工放行'
+                               '（明天零点恢复限制）</p>')
+            elif bstate["halted"]:
+                budget_note = ('<p class="spend-note">预算已用完：已暂停领活，'
+                               'python src/cli.py budget --continue 可放行今天</p>')
+        except Exception:  # noqa: BLE001 - a hint must never break the page
+            budget_note = ""
+
     def tile_html(label: str, row) -> str:
         usd = float(row["cost"] or 0)
         return (
@@ -175,6 +189,7 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         '<div class="stack">'
         f'<div class="spend-top"><div class="chips spend-chips">{chips}</div>'
         f'<span class="spend-range">{range_text}</span></div>'
+        f'{budget_note}'
         f'<div class="tiles spend-tiles">{summary_body}</div>'
         f'<section class="panel"><h2>每日花费 · 近 {days} 天</h2>'
         f'<div class="body">{chart_html}{daily_body}</div></section>'
