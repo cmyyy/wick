@@ -176,12 +176,33 @@ def commit_and_push(worktree: Path, branch: str, message: str) -> str:
 
 def open_pr(worktree: Path, repo: str, branch: str, base: str,
             title: str, body: str) -> str:
-    """Open a PR for an already-pushed branch. Returns its URL."""
-    out = _run([
-        _gh_bin(), "pr", "create",
-        "--repo", repo, "--head", branch, "--base", base,
-        "--title", title, "--body", body,
-    ], worktree, timeout=300)
+    """Open a PR for an already-pushed branch. Returns its URL.
+
+    Idempotent after a half success (#288): an earlier attempt may have created
+    the PR and died before the approval was marked executed, so a retry's
+    `gh pr create` fails with "already exists". That is success -- fetch the
+    existing PR's URL and return it. Any other error still raises.
+    """
+    try:
+        out = _run([
+            _gh_bin(), "pr", "create",
+            "--repo", repo, "--head", branch, "--base", base,
+            "--title", title, "--body", body,
+        ], worktree, timeout=300)
+    except RuntimeError as e:
+        if "already exists" not in str(e):
+            raise
+        try:
+            existing = _run([
+                _gh_bin(), "pr", "list",
+                "--repo", repo, "--head", branch, "--state", "all",
+                "--json", "url", "--jq", ".[0].url",
+            ], worktree, timeout=300).strip()
+        except RuntimeError:
+            existing = ""
+        if existing.startswith("https://"):
+            return existing
+        raise
     for line in out.splitlines():
         if line.strip().startswith("https://"):
             return line.strip()
@@ -368,6 +389,7 @@ def execute_approval(approval: dict, worktree: Path) -> dict:
 def _selftest() -> int:
     """Self-check: local commit/push against a bare repo; no network, no PR."""
     import tempfile
+    global _run  # noqa: PLW0603 -- stubbed for #288 below, restored in finally
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -714,13 +736,68 @@ def _selftest() -> int:
         PROXY = saved_proxy
         os.environ.update(saved_np)
 
+    # #288: `gh pr create` saying the PR already exists is a half success, not a
+    # failure -- an earlier attempt created the PR and died before recording it.
+    # Re-running must hand back that PR's URL instead of failing the approval.
+    real_run = _run
+    try:
+        calls: list[list[str]] = []
+
+        def stub_existing(args, cwd, timeout=180):
+            calls.append(list(args))
+            if args[1:3] == ["pr", "create"]:
+                raise RuntimeError(
+                    'gh pr create 失败（1）: a pull request for branch '
+                    '"wick/b" into branch "main" already exists')
+            return "https://github.com/x/y/pull/9"
+
+        _run = stub_existing
+        found = open_pr(Path("."), "x/y", "wick/b", "main", "t", "b")
+        assert found == "https://github.com/x/y/pull/9", found
+        assert len(calls) == 2, calls
+        lookup = calls[1]
+        assert lookup[1:3] == ["pr", "list"], lookup
+        for flag, value in (("--repo", "x/y"), ("--head", "wick/b"), ("--state", "all")):
+            assert lookup[lookup.index(flag) + 1] == value, lookup
+        assert "--json" in lookup and "url" in lookup, lookup
+
+        # A lookup that finds nothing must not turn into a success: the original
+        # "already exists" error is still what the caller sees.
+        def stub_no_url(args, cwd, timeout=180):
+            if args[1:3] == ["pr", "create"]:
+                raise RuntimeError("gh pr create 失败（1）: ... already exists ...")
+            raise RuntimeError("gh pr list 失败（1）: no pull requests found")
+
+        _run = stub_no_url
+        try:
+            open_pr(Path("."), "x/y", "wick/b", "main", "t", "b")
+        except RuntimeError as e:
+            assert "already exists" in str(e), e
+        else:
+            raise AssertionError("取不到已有 PR 的 URL 时应该照旧 raise 原错误")
+
+        # Anything that is not "already exists" must still raise, untouched.
+        def stub_other(args, cwd, timeout=180):
+            raise RuntimeError("gh pr create 失败（1）: HTTP 403 Forbidden")
+
+        _run = stub_other
+        try:
+            open_pr(Path("."), "x/y", "wick/b", "main", "t", "b")
+        except RuntimeError as e:
+            assert "403" in str(e), e
+        else:
+            raise AssertionError("非 already exists 的错误不该被吞")
+    finally:
+        _run = real_run
+
     print("actions.py selftest OK: 空提交拒绝 / commit+push 落地 / 未知动作拒绝 / "
           "commit 前缀按 label / PR body 无 review 时不输出审了什么、记账行不进 body / "
           "body 只讲为什么改、不带文件清单和 diff 统计 / "
           "无编号时不写 Closes #? / "
           "半成功后重跑能恢复（干净且真没改动仍拒绝） / 标题短化与老审批无 pr_title 也能执行 / "
           "gh 的 NO_PROXY 含 api.github.com 而 git 不含 / "
-          "主进程的 git·gh 子进程仍带自己的凭据（剥的是 agent 那一侧）")
+          "主进程的 git·gh 子进程仍带自己的凭据（剥的是 agent 那一侧） / "
+          "PR 已存在时取回已有 URL 当成功、其他错误照旧 raise")
     return 0
 
 
