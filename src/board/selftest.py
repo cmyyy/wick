@@ -18,6 +18,7 @@ from .server import BoardServer
 from .spend import render_spend_page
 from .theme import _CSS
 from .widgets import (
+    _NAV_TABS,
     _alarm_html,
     _event_badge,
     _pr_heatmap_html,
@@ -72,6 +73,17 @@ def _selftest() -> int:
             assert 'class="alarm-banner"' not in empty_html, "无告警时不该有 banner"
             assert "最近告警" not in empty_html
             assert "近 30 天人工决定" not in empty_html
+            # #286: 首页两块独立面板，空态文案出现，没有 /io tab.
+            for marker in ('id="inbox"', 'id="outbox"', "Inbox · 待领",
+                           "<h2>Outbox</h2>", "待领",
+                           "队列空了", "还没有投递",
+                           "github_issue 0 · manual 0 · self_alarm 0",
+                           "sent 0 · queued 0 · failed 0"):
+                assert marker in empty_html, (marker, empty_html)
+            assert len(_NAV_TABS) == 5, _NAV_TABS
+            assert [label for _, label, _ in _NAV_TABS] == [
+                "总览", "活动", "花费", "PR", "审批"], _NAV_TABS
+            assert "收发" not in empty_html
 
             # The read-only connection itself refuses writes.
             ro = connect_ro(empty)
@@ -297,6 +309,21 @@ def _selftest() -> int:
             assert data_html.count('<div class="tile t-merge') == 1
             assert "等待你批准" not in data_html
             assert 'id="approve"' not in data_html
+            assert 'id="inbox"' in data_html and 'id="outbox"' in data_html
+            inbox_block = data_html.split('<section class="panel" id="inbox">', 1)[1] \
+                .split("</section>", 1)[0]
+            outbox_block = data_html.split('<section class="panel" id="outbox">', 1)[1] \
+                .split("</section>", 1)[0]
+            assert "<h2>Inbox · 待领</h2>" in inbox_block, inbox_block
+            assert "<h2>Outbox</h2>" in outbox_block, outbox_block
+            assert inbox_block.count('class="io-row"') == 5, inbox_block
+            assert "排队的活" in inbox_block, inbox_block
+            assert "入队 " in inbox_block, inbox_block
+            assert "⏰" not in inbox_block, inbox_block
+            assert 'class="badge sent"' in outbox_block, outbox_block
+            assert "已提 PR #4242" in outbox_block, outbox_block
+            assert f'href="/event?id={e_pr}"' in outbox_block, outbox_block
+            assert 'href="/io"' not in data_html
             assert data_html.count('<svg') == 1, "面积图应在"
             assert "html{color-scheme:light}" in _CSS
             assert "--bg:#f6f7f9" in _CSS
@@ -1355,6 +1382,10 @@ def _selftest() -> int:
                     bad_resp = hc.getresponse()
                     bad_resp.read()
                     assert bad_resp.status == 404, (bad, bad_resp.status)
+                hc.request("GET", "/io")
+                io_resp = hc.getresponse()
+                io_resp.read()
+                assert io_resp.status == 404, io_resp.status
                 hc.request("GET", "/nope")
                 missing_resp = hc.getresponse()
                 missing_resp.read()

@@ -12,7 +12,9 @@ from .widgets import (
     _decisions_html,
     _failures_html,
     _flow_html,
+    _inbox_panel_html,
     _merge_tile_html,
+    _outbox_panel_html,
     _now_html,
     _pr_heatmap_html,
     _progress_html,
@@ -37,6 +39,8 @@ def render_page(db_path: Path | str, month: str | None = None,
         progress = _progress_html(conn)
         progress_total = _progress_total(conn)
         heatmap = _pr_heatmap_html(conn, today=today_local)
+        inbox_panel = _inbox_panel_html(conn)
+        outbox_panel = _outbox_panel_html(conn)
         decisions = _decisions_html(conn)
         failures = _failures_html(conn)
         alarm = _alarm_html(conn)
@@ -90,6 +94,10 @@ def render_page(db_path: Path | str, month: str | None = None,
 <div class="body heat-body">
 {heatmap}
 </div>
+</section>
+<section class="io-pair">
+{inbox_panel}
+{outbox_panel}
 </section>
 <div class="grid">
 <section class="panel" id="progress">

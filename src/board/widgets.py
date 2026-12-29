@@ -915,6 +915,154 @@ def _alarm_banner_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
+_INBOX_SOURCES = ("github_issue", "manual", "self_alarm")
+
+
+def _inbox_panel_html(conn: sqlite3.Connection | None) -> str:
+    """Pending-queue panel: newest 5 due-first events plus per-source counts."""
+    count_rows = _query(
+        conn,
+        "SELECT source_type, COUNT(*) AS c FROM events "
+        "WHERE status='pending' GROUP BY source_type",
+    )
+    counts = {str(r["source_type"]): int(r["c"]) for r in count_rows}
+    order = list(_INBOX_SOURCES) + sorted(
+        k for k in counts if k not in _INBOX_SOURCES
+    )
+    counts_text = " · ".join(
+        f"{html.escape(src)} {counts.get(src, 0)}" for src in order
+    )
+    rows = _query(
+        conn,
+        "SELECT id, source_type, source_id, payload, due_at, created_at "
+        "FROM events WHERE status='pending' "
+        "ORDER BY COALESCE(due_at,''), id LIMIT 5",
+    )
+    if not rows:
+        body = '<p class="empty">队列空了</p>'
+    else:
+        items = []
+        now = datetime.now(timezone.utc)
+        for row in rows:
+            source = str(row["source_type"] or "")
+            payload = _detail(row["payload"])
+            title = str(payload.get("title") or "").strip() or str(row["source_id"] or "")
+            sub = ""
+            if source == "github_issue":
+                raw_source = str(row["source_id"] or "")
+                number = payload.get("number")
+                if number is None and "#" in raw_source:
+                    number = raw_source.rsplit("#", 1)[-1]
+                if number is not None:
+                    sub = f'<span class="io-sub">issue #{html.escape(str(number))}</span>'
+            created = _parse_ts(row["created_at"])
+            if created is not None:
+                safe_raw = html.escape(str(row["created_at"]), quote=True)
+                enq = (
+                    f'入队 <time datetime="{safe_raw}" data-rel '
+                    f'title="{html.escape(_local_time(row["created_at"]) or str(row["created_at"]), quote=True)}">'
+                    f'{html.escape(_relative_time(created))}</time>'
+                )
+            else:
+                enq = "入队 —"
+            due = _parse_ts(row["due_at"])
+            if due is not None and due > now:
+                due_html = f'<span class="io-due">⏰ {due.astimezone().strftime("%H:%M")}</span>'
+            else:
+                due_html = '<span class="io-due none">—</span>'
+            items.append(
+                f'<a class="io-row" href="/event?id={row["id"]}">'
+                f'<span class="io-id">#{row["id"]}</span>'
+                f'<span class="io-main"><span class="io-title" '
+                f'title="{html.escape(title, quote=True)}">{html.escape(_clip(title, 60))}</span>'
+                f'{sub}</span>'
+                f'<span class="io-when">{enq}</span>'
+                f'{due_html}'
+                '</a>'
+            )
+        body = "\n".join(items)
+    return (
+        '<section class="panel" id="inbox">\n'
+        '<div class="panel-head">\n'
+        '<h2>Inbox · 待领</h2>\n'
+        f'<span class="io-counts">{html.escape(counts_text)}</span>\n'
+        '</div>\n'
+        f'<div class="body">\n{body}\n</div>\n'
+        '</section>'
+    )
+
+
+_OUTBOX_BADGES = {
+    "sent": ("sent", "已发"),
+    "queued": ("queued", "排队"),
+    "failed": ("failed", "失败"),
+    "throttled": ("throttled", "限流"),
+}
+
+
+def _outbox_panel_html(conn: sqlite3.Connection | None) -> str:
+    """Delivery panel: unsent first, newest 5, with status counts."""
+    count_rows = _query(
+        conn,
+        "SELECT status, COUNT(*) AS c FROM deliveries GROUP BY status",
+    )
+    counts = {str(r["status"]): int(r["c"]) for r in count_rows}
+    counts_text = " · ".join(
+        f"{st} {counts.get(st, 0)}" for st in ("sent", "queued", "failed")
+    )
+    if counts.get("throttled"):
+        counts_text += f" · throttled {counts['throttled']}"
+    rows = _query(
+        conn,
+        "SELECT id, event_id, body, status, attempts, created_at "
+        "FROM deliveries ORDER BY (status='sent'), id DESC LIMIT 5",
+    )
+    if not rows:
+        body = '<p class="empty">还没有投递</p>'
+    else:
+        items = []
+        for row in rows:
+            status = str(row["status"] or "")
+            badge_cls, badge_text = _OUTBOX_BADGES.get(
+                status, ("queued", status or "queued"))
+            raw_body = str(row["body"] or "")
+            created = _parse_ts(row["created_at"])
+            if created is not None:
+                safe_raw = html.escape(str(row["created_at"]), quote=True)
+                when = (
+                    f'<time class="io-when" datetime="{safe_raw}" data-rel '
+                    f'title="{html.escape(_local_time(row["created_at"]) or str(row["created_at"]), quote=True)}">'
+                    f'{html.escape(_relative_time(created))}</time>'
+                )
+            else:
+                when = '<span class="io-when">—</span>'
+            event_html = ""
+            if row["event_id"] is not None:
+                event_html = (
+                    f'<a class="io-event" href="/event?id={row["event_id"]}">'
+                    f'#{row["event_id"]}</a>'
+                )
+            items.append(
+                '<div class="io-row outbox-row">'
+                f'<span class="badge {badge_cls}">{html.escape(badge_text)}</span>'
+                f'{when}'
+                f'<span class="io-body" title="{html.escape(raw_body, quote=True)}">'
+                f'{html.escape(_clip(raw_body, 80))}</span>'
+                f'{event_html}'
+                '</div>'
+            )
+        body = "\n".join(items)
+    return (
+        '<section class="panel" id="outbox">\n'
+        '<div class="panel-head">\n'
+        '<h2>Outbox</h2>\n'
+        f'<span class="io-counts">{html.escape(counts_text)}</span>\n'
+        '</div>\n'
+        f'<div class="body">\n{body}\n</div>\n'
+        '</section>'
+    )
+
+
 def _subpage_html(title: str, body: str, head_right: str = "",
                   crumb: bool = False, main_class: str = "",
                   active: str = "", conn=None) -> str:
