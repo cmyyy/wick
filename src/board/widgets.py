@@ -47,6 +47,7 @@ _NAV_TABS = (
     ("spend", "花费", "/spend"),
     ("prs", "PR", "/prs"),
     ("approvals", "审批", "/approvals"),
+    ("io", "收发", "/io"),
 )
 
 
@@ -922,7 +923,8 @@ def _subpage_html(title: str, body: str, head_right: str = "",
     main_attr = f' class="{main_class}"' if main_class else ""
     if not active:
         active = {"活动": "events", "花费": "spend",
-                  "PR": "prs", "审批": "approvals"}.get(title, "")
+                  "PR": "prs", "审批": "approvals",
+                  "收发": "io"}.get(title, "")
     topbar = _topbar_html(active, conn)
     return f"""<!doctype html>
 <html lang="zh-CN">

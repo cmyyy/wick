@@ -418,6 +418,41 @@ a.pr-row:hover{background:#f8fafc;text-decoration:none}
 .pr-row .badge.closed{flex:none}
 .pr-row .badge.merged{flex:none;color:var(--ok);background:var(--ok-soft);
   border:1px solid rgba(22,163,74,.18)}
+.io-chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 0 8px}
+.io-row{display:grid;grid-template-columns:64px minmax(0,1fr) 124px 76px;
+  column-gap:12px;align-items:start;padding:9px 0;border-top:1px solid var(--line2)}
+.io-row:first-child{border-top:0}
+.io-id{font-family:var(--mono);font-size:12.5px;color:var(--muted);
+  white-space:nowrap}
+.io-src{min-width:0}
+.io-title{font-size:14px;font-weight:600;color:var(--ink);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.io-sub{font-size:12px;color:var(--muted);font-family:var(--mono);
+  margin-top:1px}
+.io-when{font-size:12px;color:var(--dim);white-space:nowrap}
+.io-due{font-size:12px;color:var(--muted);white-space:nowrap;
+  text-align:right;font-family:var(--mono)}
+.ob-row{display:grid;grid-template-columns:88px 72px 34px minmax(0,1fr) 60px;
+  column-gap:10px;align-items:start;padding:9px 0;
+  border-top:1px solid var(--line2);font-size:13px}
+.ob-row:first-child{border-top:0}
+.ob-when{font-size:12px;color:var(--dim);white-space:nowrap}
+.ob-attempts{font-family:var(--mono);font-size:12px;color:var(--warn);
+  white-space:nowrap}
+.ob-text{display:-webkit-box;-webkit-box-orient:vertical;
+  -webkit-line-clamp:2;overflow:hidden;white-space:pre-wrap;
+  overflow-wrap:anywhere;color:var(--ink2);font-size:13px;line-height:1.4;
+  min-width:0}
+.ob-event{font-family:var(--mono);font-size:12px;color:var(--accent);
+  white-space:nowrap;text-align:right}
+.badge.sent{color:var(--ok);background:var(--ok-soft);
+  border:1px solid rgba(22,163,74,.16)}
+.badge.queued{color:#475569;background:#f1f5f9;
+  border:1px solid rgba(71,85,105,.14)}
+.badge.failed{color:#b91c1c;background:#fee2e2;
+  border:1px solid rgba(185,28,28,.14)}
+.badge.throttled{color:#92400e;background:#fef3c7;
+  border:1px solid rgba(180,83,9,.18)}
 .prs-empty{margin:0;padding:9px 0;font-size:13px;color:var(--ok)}
 .pr-note{margin:8px 0 0;font-size:12px;color:var(--dim)}
 main.prs-main{max-width:1080px}

@@ -18,6 +18,7 @@ from .data import (
 from .detail import render_event_page
 from .events import EVENT_FILTER_KEYS, render_events_page
 from .home import render_page
+from .io import render_io_page
 from .prs import render_prs_page
 from .spend import render_spend_page
 
@@ -84,6 +85,10 @@ class BoardHandler(BaseHTTPRequestHandler):
                 days = 30
             page = render_spend_page(
                 getattr(self.server, "db_path", DEFAULT_DB), days)
+            self._send_html(page)
+            return
+        if path == "/io":
+            page = render_io_page(getattr(self.server, "db_path", DEFAULT_DB))
             self._send_html(page)
             return
         if path not in ("/", ""):

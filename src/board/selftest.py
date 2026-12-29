@@ -13,6 +13,7 @@ from .data import BIND_HOST, PR_STATES_KEY, _state_fingerprint, connect_ro
 from .detail import render_event_page
 from .events import render_events_page
 from .home import render_page
+from .io import render_io_page
 from .prs import render_prs_page
 from .server import BoardServer
 from .spend import render_spend_page
@@ -54,6 +55,15 @@ def _selftest() -> int:
                 assert marker in missing_html, (marker, missing_html)
             assert "验收目标" not in missing_html
             assert "无需批准" not in missing_html
+
+            # /io renders empty states without creating a database.
+            missing_io = render_io_page(missing)
+            assert not missing.exists(), "看板不该创建数据库文件"
+            for marker in ("Inbox", "Outbox", "待领 ", "队列空了",
+                           "还没有投递",
+                           'class="tab" aria-current="page" href="/io">收发</a>'):
+                assert marker in missing_io, (marker, missing_io)
+            assert missing_io.count('class="tab"') == 6, missing_io
 
             # Empty DB (schema present, no rows) renders without writing.
             empty = root / "empty.db"
@@ -961,6 +971,45 @@ def _selftest() -> int:
             assert (f"{(today_spend - timedelta(days=89)):%m-%d} ~ "
                     f"{today_spend:%m-%d}") in spend90, spend90
             assert "窗口" not in spend90, spend90
+
+            # #282: /io Inbox pending rows + Outbox counts/rows.
+            io_db = root / "io.db"
+            iconn = dbmod.connect(io_db)
+            io_e1, _ = dbmod.enqueue(
+                iconn, "github_issue", "cmyyy/wick#282",
+                {"title": "收发页任务", "number": 282})
+            io_e2, _ = dbmod.enqueue(
+                iconn, "manual", "手动任务", {"title": "手动任务"})
+            future_due = (datetime.now(timezone.utc) + timedelta(hours=2))
+            iconn.execute("UPDATE events SET due_at=? WHERE id=?",
+                          (future_due.isoformat(timespec="seconds"), io_e2))
+            io_d1 = dbmod.add_delivery(iconn, io_e1, "第一条投递")
+            assert io_d1 is not None
+            iconn.execute(
+                "UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
+                (dbmod.now(), io_d1))
+            io_d2 = dbmod.add_delivery(iconn, io_e2, "第二条投递\n第二行")
+            assert io_d2 is not None
+            iconn.execute("UPDATE deliveries SET attempts=2 WHERE id=?", (io_d2,))
+            iconn.commit()
+            iconn.close()
+            io_html = render_io_page(io_db)
+            for marker in (
+                "<h1>收发</h1>", "Inbox", "Outbox", "待领 2",
+                "github_issue 1", "manual 1", "self_alarm 0",
+                f"#{io_e1}", "issue #282", "收发页任务",
+                "入队 ", "⏰ ", "—",
+                "sent 1 · queued 1 · failed 0",
+                "×2", "第一条投递", "第二条投递",
+                f'href="/event?id={io_e1}"', f'href="/event?id={io_e2}"',
+                'class="badge sent">sent</span>',
+                'class="badge queued">queued</span>',
+                'class="tab" aria-current="page" href="/io">收发</a>',
+            ):
+                assert marker in io_html, (marker, io_html)
+            assert io_html.count('class="tab"') == 6, io_html
+            assert "<form" not in io_html.lower() and "<button" not in io_html.lower()
+
             open_detail = render_event_page(data, e_pr)
             assert open_detail is not None and ">PR 开着<" in open_detail
             assert _event_badge("done", [("approved", {
@@ -1310,6 +1359,14 @@ def _selftest() -> int:
                     assert marker in spend_body, (marker, spend_body)
                 assert "汇总" not in spend_body, spend_body
                 assert spend_body.count('class="spend-day"') == 30, spend_body
+                hc.request("GET", "/io")
+                io_resp = hc.getresponse()
+                io_body = io_resp.read().decode("utf-8")
+                assert io_resp.status == 200, io_resp.status
+                assert io_resp.getheader("Content-Type", "").startswith("text/html")
+                for marker in ("Inbox", "Outbox", "待领 ",
+                               'class="tab" aria-current="page" href="/io">收发</a>'):
+                    assert marker in io_body, (marker, io_body)
                 hc.request("GET", "/spend?days=7")
                 days_resp = hc.getresponse()
                 days_body = days_resp.read().decode("utf-8")
@@ -1505,8 +1562,10 @@ def _selftest() -> int:
                 ("spend", spend_html, "/spend", "花费"),
                 ("prs", prs_html, "/prs", "PR"),
                 ("approvals", approvals_html, "/approvals", "审批"),
+                ("io", io_html, "/io", "收发"),
             ):
                 assert f'aria-current="page" href="{href}">{label}</a>' in page, name
+                assert page.count('class="tab"') == 6, name
                 assert 'class="crumbs"' not in page, name
                 assert 'class="btn" href="/">看板</a>' not in page, name
 
@@ -1515,8 +1574,8 @@ def _selftest() -> int:
                                ("home", data_html), ("detail", detail_html),
                                ("events1", events_p1), ("events2", events_p2),
                                ("approvals", approvals_html), ("prs", prs_html),
-                               ("spend", spend_html), ("heat", heat_page),
-                               ("nov", nov_page)):
+                               ("spend", spend_html), ("io", io_html),
+                               ("heat", heat_page), ("nov", nov_page)):
                 for arrow in ("←", "→", "‹", "›"):
                     if arrow == "→" and name == "detail":
                         # #270: the header time range uses exactly one arrow.
