@@ -241,21 +241,33 @@ def daily_budget() -> float:
     return budget_spec()["usd"]
 
 
+# #283: human approval to keep working today after the cap is hit. The value is
+# the date part of db.day_cutoff() for the day that was approved; a stale date
+# (yesterday's) simply stops matching and the halt comes back at midnight.
+BUDGET_OVERRIDE_KEY = "budget:override"
+
+
 def budget_state(conn) -> dict:
-    """Today's spend against the cap (#51 step 2).
+    """Today's spend against the cap (#51 step 2, #283).
 
     Both the claim gate and `cli.py status` read this one shape, so the number
     that stops the worker and the number the human sees cannot be computed two
     different ways. Day boundary and ledger query live in db.py because
     `_spend_line` uses the same two. `budget` stays in USD (the ledger's only
     unit); amount/currency are the operator's original words for display.
+    `override` means a human approved continuing TODAY (`cli.py budget
+    --continue`), which lifts `halted` until the day cutoff changes; the stored
+    date is compared with today's cutoff, so yesterday's approval expires on its
+    own with no cleanup job.
     """
     cutoff = db.day_cutoff()
     spec = budget_spec()
     spent = float(db.spend_since(conn, cutoff)["cost"] or 0)
+    override = db.get_meta(conn, BUDGET_OVERRIDE_KEY) == cutoff[:10]
     return {"cutoff": cutoff, "budget": spec["usd"], "spent": spent,
             "amount": spec["amount"], "currency": spec["currency"],
-            "rate": spec["rate"], "halted": spent >= spec["usd"]}
+            "rate": spec["rate"], "halted": (spent >= spec["usd"]) and not override,
+            "override": override}
 
 
 def _announce_budget_halt(conn, state: dict) -> None:
@@ -282,7 +294,9 @@ def _announce_budget_halt(conn, state: dict) -> None:
     try:
         db.add_delivery(conn, None,
                         f"[wick] 预算用完：今日已花 ${state['spent']:.2f}，"
-                        f"上限 {cap}。暂停领活，明天零点自动恢复。",
+                        f"上限 {cap}。已暂停领活 —— 今天要继续："
+                        f"python src/cli.py budget --continue（只管今天）；"
+                        f"不操作则明天零点自动恢复。",
                         kind="needs_you")
     except sqlite3.Error as exc:
         log.warning("预算报警没写进投递（下一轮重试）：%s", exc)
@@ -1600,6 +1614,20 @@ def _selftest() -> int:
             "SELECT body FROM deliveries WHERE body LIKE '%预算用完%'").fetchall()
         assert len(budget_rows) == 1, [dict(r) for r in budget_rows]
         assert "暂停领活" in budget_rows[0]["body"], budget_rows[0]["body"]
+        assert "python src/cli.py budget --continue" in budget_rows[0]["body"], \
+            budget_rows[0]["body"]
+        # #283: over the cap is halted; today's approval lifts it and yesterday's
+        # expires on its own. The gate itself must honour the approval too --
+        # budget_state alone going False would leave the queued event stuck.
+        assert budget_state(conn)["halted"] is True
+        assert budget_state(conn)["override"] is False
+        db.set_meta(conn, BUDGET_OVERRIDE_KEY, db.day_cutoff()[:10])
+        ostate = budget_state(conn)
+        assert ostate["halted"] is False and ostate["override"] is True, ostate
+        assert run_once(conn) == 1, "override 当天应恢复领活"
+        db.set_meta(conn, BUDGET_OVERRIDE_KEY, "2000-01-01")
+        ystate = budget_state(conn)
+        assert ystate["halted"] is True and ystate["override"] is False, ystate
         # It is the parked row the test is about; leaving it pending would let
         # the rest of the selftest drain it once the cap is raised again.
         conn.execute("DELETE FROM events WHERE source_id='budget-blocked'")
