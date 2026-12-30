@@ -77,8 +77,15 @@ class BoardHandler(BaseHTTPRequestHandler):
         if path == "/outbox":
             params = parse_qs(parts.query)
             raw_st = (params.get("st") or ["all"])[0]
+            raw_page = (params.get("page") or ["1"])[0]
+            try:
+                page_no = int(raw_page)
+            except (TypeError, ValueError):
+                page_no = 1
+            if page_no < 1:
+                page_no = 1
             page = render_outbox_page(
-                getattr(self.server, "db_path", DEFAULT_DB), raw_st)
+                getattr(self.server, "db_path", DEFAULT_DB), raw_st, page_no)
             self._send_html(page)
             return
         if path == "/spend":

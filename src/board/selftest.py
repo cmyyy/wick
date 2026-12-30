@@ -339,19 +339,24 @@ def _selftest() -> int:
             outbox_html = render_outbox_page(data)
             assert_sidebar(outbox_html)
             for marker in (
-                "<h1>发件箱</h1>",
+                "<h2>发件箱</h2>",
                 'href="/outbox?st=all"', 'href="/outbox?st=sent"',
                 'href="/outbox?st=failed"', 'href="/outbox?st=queued"',
-                ">全部</a>", ">投递成功</a>", ">投递失败</a>", ">queued</a>",
+                ">全部</a>", ">投递成功</a>", ">投递失败</a>", ">排队中</a>",
                 'class="outbox-row"', "已提 PR #4242",
                 'class="badge sent">投递成功</span>',
                 'class="badge failed">投递失败</span>',
                 'class="ob-attempts">×2</span>',
                 f'href="/event?id={e_pr}"',
+                "共 5 条 · 第 1 / 1 页",
+                'class="bento"',
             ):
                 assert marker in outbox_html, (marker, outbox_html[:800])
-            assert "-webkit-line-clamp:2" in _CSS
+            assert 'class="panel"' not in outbox_html
             assert "grid-template-columns:68px minmax(0,1fr) auto 78px" in _CSS
+            assert "grid-template-columns:68px minmax(0,1fr) 92px 88px" in _CSS
+            outbox_p2 = render_outbox_page(data, "all", 2)
+            assert "共 5 条 · 第 1 / 1 页" in outbox_p2
             sent_outbox = render_outbox_page(data, "sent")
             assert '<a class="on" href="/outbox?st=sent">投递成功</a>' in sent_outbox
             assert "已提 PR #4242" in sent_outbox
@@ -361,7 +366,7 @@ def _selftest() -> int:
             assert "失败投递内容" in failed_outbox and "×2" in failed_outbox
             assert "已提 PR #4242" not in failed_outbox
             queued_outbox = render_outbox_page(data, "queued")
-            assert '<a class="on" href="/outbox?st=queued">queued</a>' in queued_outbox
+            assert '<a class="on" href="/outbox?st=queued">排队中</a>' in queued_outbox
             assert "排队投递内容" in queued_outbox
             assert "失败投递内容" not in queued_outbox
             bad_outbox = render_outbox_page(data, "bogus")
@@ -499,14 +504,19 @@ def _selftest() -> int:
                 "<summary>第一行摘要</summary>", "第二行摘要",
                 'class="dump"',
                 "已提 PR #4242",
-                "<h2>结论</h2>", 'class="ev-main"', "max-width:980px",
+                "<h3>结论</h3>",
+                'class="bento"', "github_issue cmyyy/wick#10",
+                "创建", "更新",
             ):
                 assert marker in detail_html, (marker, detail_html[:800])
+            assert detail_html.count('class="lnode') == 5, detail_html
+            assert detail_html.count('class="lnode done"') == 5, detail_html
+            assert ('<span class="jlabel">执行</span>'
+                    in detail_html.split('class="lnode')[2]), detail_html
+            assert 'class="panel"' not in detail_html
             assert "≈ $" not in detail_html
             assert "来源 GitHub issue" not in detail_html, detail_html
             assert 'class="chips ev-chips"' not in detail_html
-            assert "创建 " not in detail_html and "更新 " not in detail_html
-            assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \d{2}:\d{2}", detail_html)
             assert "grid-template-columns:repeat(4,1fr)" in _CSS
             assert ".ev-meta .ev-badge{border:0" in _CSS
             assert "height:5px;border-radius:3px" in _CSS
@@ -528,14 +538,15 @@ def _selftest() -> int:
             conn.close()
             events_failed = render_events_page(data, "failed", 1)
             assert_sidebar(events_failed, "events")
-            assert "<h1>活动</h1>" in events_failed
-            assert events_failed.count('<a class="row progress-row failed"') == 4, \
-                events_failed.count('<a class="row progress-row failed"')
-            assert events_failed.count('class="pr none">—</span>') == 4
+            assert events_failed.count('<div class="row progress-row failed"') == 4, \
+                events_failed.count('<div class="row progress-row failed"')
+            assert ">—<" not in events_failed
             assert "失败的活" in events_failed and "等待批准的活" not in events_failed
             assert '<a class="on" href="/events?st=failed">执行失败 4</a>' in events_failed
             assert "待批准" in events_failed and "等审批" not in events_failed
-            assert events_failed.count("共 4 条 · 第 1 / 1 页") == 2
+            assert events_failed.count("共 4 条 · 第 1 / 1 页") == 1
+            assert 'class="bento"' in events_failed
+            assert 'class="panel"' not in events_failed
 
             events_waiting = render_events_page(data, "waiting", 1)
             assert "等待批准的 PR 标题" in events_waiting
@@ -547,13 +558,14 @@ def _selftest() -> int:
             assert '<a class="on" href="/events?st=open">PR 开着 1</a>' in events_open
 
             events_merged = render_events_page(data, "merged", 1)
-            assert "没有符合条件的记录" in events_merged
+            assert "无记录" in events_merged
             assert "共 0 条 · 第 1 / 1 页" in events_merged
 
             events_other = render_events_page(data, "other", 1)
-            assert "其他 28" in events_other
+            assert "其他 <b>28</b>" in events_other
             assert "共 28 条 · 第 1 / 2 页" in events_other
             assert events_other.count('class="row progress-row') == 25
+            assert events_other.count('<div class="row progress-row') == 25
             assert "正在跑" in events_other and "失败的活" not in events_other
 
             events_p1 = render_events_page(data, "all", 1)
@@ -574,7 +586,7 @@ def _selftest() -> int:
             assert 'href="/event?id=' in events_p1
             events_bad = render_events_page(data, "bogus", 0)
             assert "共 34 条 · 第 1 / 2 页" in events_bad
-            for marker in ("状态分布", 'class="ev-status-bar"',
+            for marker in ('class="ev-status-bar"',
                            'class="ev-status-seg open"',
                            'class="ev-status-seg fail"',
                            'class="ev-status-seg waiting"',
@@ -586,27 +598,30 @@ def _selftest() -> int:
                            'class="ev-status-swatch waiting"',
                            'class="ev-status-swatch other"',
                            'class="ev-status-key"',
-                           "已合并 0", "PR 开着 1", "已关闭 0", "执行失败 4",
-                           "待批准 1", "其他 28",
+                           "已合并 <b>0</b>", "PR 开着 <b>1</b>", "已关闭 <b>0</b>",
+                           "执行失败 <b>4</b>", "待批准 <b>1</b>", "其他 <b>28</b>",
                            "近 30 天活动", 'class="ev-day"',
                            'class="ev-daily-axis"', "30 天前", "今天",
-                           'class="pager pager-bottom"'):
+                           '<h2>状态分布</h2>'):
                 assert marker in events_p1, (marker, events_p1[:800])
+            assert 'class="pager pager-bottom"' not in events_p1
             assert "等审批" not in events_p1
             assert "issue #" in events_p1
-            assert events_p1.count("共 34 条 · 第 1 / 2 页") == 2
+            assert events_p1.count("共 34 条 · 第 1 / 2 页") == 1
             assert events_p1.count('class="ev-day"') == 30
             today_local = datetime.now().astimezone().date()
             assert f'title="{today_local:%m-%d} · 30 条"' in events_p1
             assert 'class="ev-peak">30</span>' in events_p1
-            assert events_p1.count('href="/events?st=all&amp;page=2"') == 2
-            assert events_p2.count('href="/events?st=all&amp;page=1"') == 2
+            assert events_p1.count('href="/events?st=all&amp;page=2"') == 1
+            assert events_p2.count('href="/events?st=all&amp;page=1"') == 1
+            assert 'class="bento"' in events_p1
+            assert 'class="panel"' not in events_p1
 
             # ---------------------------------------------------------- approvals
             approvals_html = render_approvals_page(data)
             assert_sidebar(approvals_html, "approvals")
             for marker in (
-                "<h1>审批</h1>", "等待中的", "最近的",
+                "<h2>待批准</h2>", "最近的",
                 "近 30 天决定占比", 'class="dec-bar"',
                 'class="dec-seg auto"', 'class="dec-seg human"',
                 'class="dec-seg reject"',
@@ -620,28 +635,30 @@ def _selftest() -> int:
                 'class="appr-state rejected">已拒</span>',
                 'class="appr-state auto">自动</span>',
                 'class="appr-title"', 'class="appr-when"',
+                'class="bento"',
             ):
                 assert marker in approvals_html, (marker, approvals_html[:800])
+            assert 'class="panel"' not in approvals_html
 
             # ---------------------------------------------------------- prs
             prs_html = render_prs_page(data)
             assert_sidebar(prs_html, "prs")
-            for marker in ("<h1>PR</h1>", "PR 状态 ·",
-                           "开着的（待你合）", "最近合并 / 关闭",
-                           "PR #4242 · issue #10 有 PR 那条 · 待你合",
+            for marker in ("开着的（待你合）", "最近合并 / 关闭",
+                           "PR #4242", "issue #10 有 PR 那条", "待你合",
                            'href="https://github.com/cmyyy/wick/pull/4242"',
-                           "显示最近 20 条"):
+                           "显示最近 20 条", 'class="pr-row"', 'class="bento"'):
                 assert marker in prs_html, (marker, prs_html[:800])
             assert "没有 —— PR 都合了" not in prs_html
-            assert 'main class="prs-main"' in prs_html
-            assert "main.prs-main{max-width:1080px}" in _CSS
+            assert "PR 状态" not in prs_html
+            assert 'class="panel"' not in prs_html
+            assert ">—<" not in prs_html
+            assert "grid-template-columns:84px 88px minmax(0,1fr) 72px" in _CSS
 
             # ---------------------------------------------------------- spend
             spend_html = render_spend_page(data)
             assert_sidebar(spend_html, "spend")
             today_spend = datetime.now().astimezone().date()
             for marker in (
-                "<h1>花费</h1>",
                 f"{(today_spend - timedelta(days=29)):%m-%d} ~ "
                 f"{today_spend:%m-%d}",
                 'class="spend-range"', "今日", "近 7 天", "近 30 天", "日均",
@@ -657,11 +674,11 @@ def _selftest() -> int:
                 "最贵 10 个事件", "¥0.86", "¥4.46",
                 f'href="/event?id={e_pr}"', 'class="spend-top-row"',
                 '<span class="spend-top-issue">#10</span>',
-                ">有 PR 那条</span>",
+                ">有 PR 那条</span>", 'class="bento"',
             ):
                 assert marker in spend_html, (marker, spend_html[:800])
             assert "≈ $" not in spend_html
-            assert spend_html.count('class="tile t-spend"') == 4
+            assert spend_html.count('class="card span-3 t-spend"') == 4
             assert spend_html.count('class="spend-day"') == 30
             assert "窗口" not in spend_html
             spent_block = spend_html.split("最贵 10 个事件", 1)[1]
@@ -674,7 +691,8 @@ def _selftest() -> int:
             assert '<span class="spend-peak">¥3.60</span>' in spend_html
             assert f'<span class="spend-tick">{today_spend:%m-%d}</span>' in spend_html
             assert "仅显示有花费的 2 天" in spend_html
-            assert 'class="tiles spend-tiles"' in spend_html
+            assert 'class="tiles spend-tiles"' not in spend_html
+            assert 'class="panel"' not in spend_html
             assert "<form" not in spend_html.lower()
             assert "<button" not in spend_html.lower()
 
@@ -761,12 +779,13 @@ def _selftest() -> int:
             assert ">已合并<" in merged_html and ">PR 开着<" not in merged_html
             assert "PR 都合了" not in merged_html
             assert "最近合并 PR #4242" in merged_html
-            assert "PR 状态 ·" in render_prs_page(data)
+            assert "PR 状态 ·" not in render_prs_page(data)
             merged_prs_html = render_prs_page(data)
-            assert "✓ 没有待合的 PR" in merged_prs_html
+            assert "无待合 PR" in merged_prs_html
+            assert "✓" not in merged_prs_html
             assert "没有 —— PR 都合了" not in merged_prs_html
             assert ">PR #4242<" in merged_prs_html
-            assert "开着的（待你合）" not in merged_prs_html
+            assert "开着的（待你合）" in merged_prs_html
 
             conn = dbmod.connect(data)
             dbmod.set_meta(conn, PR_STATES_KEY, json.dumps({
@@ -783,7 +802,7 @@ def _selftest() -> int:
                 "fetched_at": old_fetched, "prs": {"4242": "open"}}))
             conn.close()
             stale_pr_html = render_page(data)
-            assert "可能已旧" in render_prs_page(data)
+            assert "可能已旧" not in render_prs_page(data)
 
             conn = dbmod.connect(data)
             conn.execute("DELETE FROM meta WHERE key=?", (PR_STATES_KEY,))
@@ -799,7 +818,8 @@ def _selftest() -> int:
             assert "第一行错误" in fail_detail and "第二行不该出现" in fail_detail
             assert ">执行失败<" in fail_detail
             assert "判定与审批" not in fail_detail
-            assert "摘要" not in fail_detail and "投递" not in fail_detail
+            assert "<h3>错误</h3>" in fail_detail
+            assert "<h3>审批</h3>" in fail_detail and "<h3>投递</h3>" in fail_detail
             assert "None" not in fail_detail
 
             assert render_event_page(data, 999999) is None
@@ -885,9 +905,15 @@ def _selftest() -> int:
                 ob_resp = hc.getresponse()
                 ob_body = ob_resp.read().decode("utf-8")
                 assert ob_resp.status == 200, ob_resp.status
-                assert "<h1>发件箱</h1>" in ob_body
+                assert "<h2>发件箱</h2>" in ob_body
+                assert "共 " in ob_body
                 assert 'class="side"' in ob_body
                 assert 'href="/outbox?st=failed"' in ob_body
+                hc.request("GET", "/outbox?page=2")
+                obp_resp = hc.getresponse()
+                obp_body = obp_resp.read().decode("utf-8")
+                assert obp_resp.status == 200, obp_resp.status
+                assert "共 " in obp_body
                 hc.request("GET", "/outbox?st=failed")
                 obf_resp = hc.getresponse()
                 obf_body = obf_resp.read().decode("utf-8")
@@ -997,8 +1023,10 @@ def _selftest() -> int:
                 assert_sidebar(page, active)
                 assert 'class="crumbs"' not in page, name
                 assert 'class="btn" href="/">看板</a>' not in page, name
+                assert 'class="bento"' in page, name
+                assert 'class="panel"' not in page, name
 
-            # No arrow glyphs anywhere except the detail time range.
+            # No arrow glyphs anywhere.
             for name, page in (("missing", missing_html), ("empty", empty_html),
                                ("home", data_html), ("detail", detail_html),
                                ("events1", events_p1), ("events2", events_p2),
@@ -1006,10 +1034,6 @@ def _selftest() -> int:
                                ("spend", spend_html), ("outbox", outbox_html),
                                ("heat", heat_page)):
                 for arrow in ("←", "→", "‹", "›"):
-                    if arrow == "→" and name == "detail":
-                        assert page.count("→") == 1 and re.search(
-                            r"\d{2}-\d{2} \d{2}:\d{2} → \d{2}:\d{2}", page), page
-                        continue
                     assert arrow not in page, (name, arrow)
 
             # Heartbeat staleness renders STALE with a bad dot; no heartbeat age.
@@ -1033,7 +1057,7 @@ def _selftest() -> int:
             assert "等待你批准" not in settled_html
             assert 'id="approve"' not in settled_html
             events_empty = render_events_page(data, "waiting", 1)
-            assert "没有符合条件的记录" in events_empty
+            assert "无记录" in events_empty
             assert "共 0 条 · 第 1 / 1 页" in events_empty
 
             # _event_badge semantics survive the copy change.
