@@ -55,8 +55,8 @@ GitHub 上至少有 5 个同赛道项目（都叫 nightshift 或含这个词：`
 | 原语 | 作用 | wick 的实现 |
 |---|---|---|
 | **事件收件箱** | 所有触发统一进入口 | `events` 表 + 唯一索引去重 + 单 worker 串行消费 |
-| **定时器** | 到点叫醒 | `events.due_at`（ISO 时间）；`claim_next` 只领 `due_at IS NULL OR due_at <= now` 的行。agent 用「下次跟进」槽自排，人用 `cli.py schedule`。**只产生事件，不直接执行** |
-| **记忆** | 跨 run 的连续性 | `~/.wick/progress/<task>.md` + `index.md`（**在仓库之外**，见决策 14）；注入最近几轮 + 一行索引（只列在途任务）+ 最近 20 条已投递消息的首行（别重复报）；恢复点是上一轮**已完成**的记录 |
+| **定时器** | 到点叫醒 | `events.due_at`（ISO 时间）做一次性 followup；`timers` 表做**周期** timer：worker 每轮 tick 把到期的变成一条普通事件，错过整轮不补跑。`claim_next` 只领 `due_at IS NULL OR due_at <= now` 的行。agent 用「下次跟进」槽自排，人用 `cli.py schedule` / `cli.py timer add`。**只产生事件，不直接执行** |
+| **记忆** | 跨 run 的连续性 | `~/.wick/progress/<task>.md` + `index.md`（**在仓库之外**，见决策 14）；长期结论在 `~/.wick/memory/notes/*.md`（prompt 只带每文件首行摘要）；每天一次 `dreaming` 整理笔记并归档旧 progress；注入最近几轮 + 一行索引（只列在途任务）+ 最近 20 条已投递消息的首行（别重复报）；恢复点是上一轮**已完成**的记录 |
 | **权限** | 无人值守的风险边界 | `approvals` 表：不可逆动作 → run 结束 → 等你批准 → 起新 run |
 | **投递队列** | 结果怎么到你手上 | `deliveries` 表 + 节流 + 失败重投 |
 
@@ -363,14 +363,14 @@ wick/
 ├── DECISIONS.md       20 条关键决策 + 理由（防止后面改主意）
 ├── ROADMAP.md         10 个工作日排期
 ├── src/
-│   ├── db.py          五张表 schema（events/deliveries/approvals/meta/worker_leases）+ 去重 + due_at 定时
+│   ├── db.py          表 schema（events/deliveries/approvals/meta/worker_leases/timers）+ 去重 + due_at 定时
 │   ├── worker.py      inbox 消费者（独立进程）+ 租约（崩溃恢复 ≤90s）+ 看门狗 + 发现扫描
 │   ├── agent.py       一次 run：起 hermes 子进程、判定、写审批
 │   ├── sandbox.py     一次性 worktree 的创建与 diff
 │   ├── actions.py     审批通过后的真实动作（commit / push / 提 PR）
 │   ├── outbox.py      投递队列（指数退避重投 / 真实发消息，无日条数上限）
-│   ├── progress.py    跨 run 记忆（~/.wick/progress/）
-│   ├── cli.py         status / approvals / approve / reject / retry / schedule / enqueue
+│   ├── progress.py    跨 run 记忆（~/.wick/progress/ + ~/.wick/memory/notes/）
+│   ├── cli.py         status / approvals / approve / reject / retry / schedule / timer / enqueue
 │   ├── sources/       事件源（github.py = since 增量轮询）
 │   └── prompts/       起 run 用的提示词
 ├── eval/
@@ -427,6 +427,24 @@ python src/cli.py schedule 2026-11-23T09:00:00+08:00 "复查 outbox 节流"
 ```
 
 agent 自己也能排：fix / analyze 两个模板的输出槽 `下次跟进：<ISO 时间> <做什么>`，run 结束后解析成 `source_type='followup'` 的事件。同一时间 + 同一说明靠去重只入一条（retry 重跑重复解析挡得住）；时间非法或已过期只记 warning，不会搞挂一次成功的 run。不带时区偏移的输入按本机时区解释，入库前统一成 UTC。
+
+### 周期 timer 与 dreaming
+
+一次性 followup 之外，`timers` 表放周期任务：worker 每轮 tick 把到期的 timer 变成一条普通 inbox 事件（`source_type='timer'`，走通用 handler），并把 `due_at` 推进到下一个**未来**时刻——机器关三天后 daily timer 只触发一次，不补跑。同一 `due` 的 `source_id = timer:{id}:{due}` 确定性去重，崩溃重跑安全。
+
+```
+python src/cli.py timer add --every 24h --at 03:00 --title "每日巡检"
+python src/cli.py timer list
+python src/cli.py timer rm 1
+```
+
+`--at HH:MM` 按本机时间取最近一次将来的时刻（也接受 ISO 时间），`--every` 收 `24h` / `3600` / `30m` / `1d`。`--title` 是任务说明。
+
+`--title "dreaming"` 的 timer 产生 `source_type='dreaming'` 事件，走专属 handler：在仓库根（不建 worktree）跑 `src/prompts/dream.md`，只许写 `~/.wick/memory/**` 与 `~/.wick/progress/**`。它把仍然成立的结论整理进 `~/.wick/memory/notes/*.md`（每文件首行是摘要，以后的 prompt 会带上），并把已结束 >30 天的 progress 移进 `progress/archive/`（不删）、index 里 >14 天未动的行删掉。dreaming timer 不自动建，需要就自己排：
+
+```
+python src/cli.py timer add --every 24h --at 03:00 --title "dreaming"
+```
 
 ---
 

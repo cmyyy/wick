@@ -48,11 +48,14 @@ import os
 import re
 import sqlite3
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 INDEX_NAME = "index.md"
+NOTES_DIRNAME = "notes"
+INDEX_STALE_DAYS = 14   # index lines untouched this long are dropped by archive_old
+ARCHIVE_DAYS = 30       # progress files not in the index and this old are archived
 
 # `- issue-3: fix（2026-11-22T12:00:00）`; anything else in the file is ignored,
 # so a hand-edited or half-written index degrades instead of raising. Group 3 is
@@ -83,6 +86,15 @@ def _dir(env: Mapping[str, str] | None = None) -> Path:
 
 
 PROGRESS_DIR = _dir()
+
+
+def _memory_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Resolved like progress's own dir, overridable for the selftest."""
+    env = os.environ if env is None else env
+    return Path(env.get("WICK_MEMORY_DIR") or Path.home() / ".wick" / "memory")
+
+
+MEMORY_DIR = _memory_dir()
 
 
 def task_id(event) -> str:
@@ -273,6 +285,92 @@ def load(task: str | None = None) -> tuple[str, str]:
     return index_text, task_text
 
 
+# ------------------------------------------------------------ long-term notes
+
+def notes_index() -> list[str]:
+    """One line per note file under memory/notes/*.md: `- <stem>: <first line>`.
+
+    The first non-empty line is the note's own one-sentence summary, so a prompt
+    can carry every long-term conclusion without reading the whole note. Never
+    raises: a missing dir or unreadable file is simply omitted.
+    """
+    directory = MEMORY_DIR / NOTES_DIRNAME
+    try:
+        files = sorted(p for p in directory.glob("*.md") if p.is_file())
+    except OSError:
+        return []
+    out = []
+    for path in files:
+        line = _first_line(_read(path), limit=200)
+        out.append(f"- {path.stem}: {line or '（空）'}")
+    return out
+
+
+def archive_old(days: int = ARCHIVE_DAYS, now: datetime | None = None) -> dict:
+    """Tidy progress: drop stale index lines, archive old finished task files.
+
+    Index lines whose timestamp is older than INDEX_STALE_DAYS are removed. Then
+    every `progress/*.md` not remaining in the index whose mtime is older than
+    `days` is moved to `progress/archive/` (never deleted). A file still listed
+    in the index is in flight and stays put regardless of mtime.
+    """
+    local_now = now or datetime.now()
+    if local_now.tzinfo is not None:
+        local_now = local_now.astimezone().replace(tzinfo=None)
+    index_path = PROGRESS_DIR / INDEX_NAME
+    raw = _read(index_path) if index_path.exists() else ""
+    keep: list[str] = []
+    removed: list[str] = []
+    active: set[str] = set()
+    cutoff = local_now - timedelta(days=INDEX_STALE_DAYS)
+    for line in _index_lines(raw):
+        m = INDEX_LINE.match(line.strip())
+        if not m:
+            continue
+        task = m.group(1)
+        stale = False
+        stamp = (m.group(3) or "").strip()
+        if stamp:
+            try:
+                parsed = datetime.fromisoformat(stamp)
+                if parsed.tzinfo is not None:
+                    parsed = parsed.astimezone().replace(tzinfo=None)
+                stale = parsed < cutoff
+            except ValueError:
+                stale = False
+        if stale:
+            removed.append(task)
+        else:
+            keep.append(line)
+            active.add(task)
+    new_raw = ("\n".join(keep) + "\n") if keep else ""
+    if (index_path.exists() or keep) and new_raw != raw:
+        try:
+            PROGRESS_DIR.mkdir(parents=True, exist_ok=True)
+            index_path.write_text(new_raw, encoding="utf-8")
+        except OSError:
+            pass
+
+    archived: list[str] = []
+    archive_dir = PROGRESS_DIR / "archive"
+    cutoff_ts = local_now.timestamp() - days * 86400
+    try:
+        candidates = sorted(PROGRESS_DIR.glob("*.md"))
+    except OSError:
+        candidates = []
+    for path in candidates:
+        if path.name == INDEX_NAME or path.stem in active:
+            continue
+        try:
+            if path.stat().st_mtime < cutoff_ts:
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                path.replace(archive_dir / path.name)
+                archived.append(path.name)
+        except OSError:
+            continue
+    return {"archived": archived, "index_removed": removed}
+
+
 # ---------------------------------------------------------- past deliveries
 
 def _first_line(body: str, limit: int = DELIVERY_CHARS) -> str:
@@ -348,7 +446,7 @@ def _selftest() -> int:
 
     import db as dbmod
 
-    global PROGRESS_DIR
+    global PROGRESS_DIR, MEMORY_DIR
 
     # 1. Task id is the file name, so it must be stable and never collide.
     ev = {"id": 12, "source_type": "github_issue",
@@ -365,6 +463,7 @@ def _selftest() -> int:
     assert PROJECT_ROOT not in path_for("x").parents, "进度文件落在仓库里了"
 
     original = PROGRESS_DIR
+    original_memory = MEMORY_DIR
     try:
         with tempfile.TemporaryDirectory() as td:
             PROGRESS_DIR = Path(td) / "progress"
@@ -510,12 +609,69 @@ def _selftest() -> int:
             assert past_deliveries(None) == []
             dconn.close()
             assert past_deliveries(dconn) == [], "读不了库时不能抛"
+
+            # 18. notes_index(): one summary line per memory/notes/*.md.
+            # Missing dir degrades to [], blank leading lines are skipped, and
+            # each entry carries the file stem plus the first non-empty line.
+            with tempfile.TemporaryDirectory() as note_td:
+                PROGRESS_DIR = Path(note_td) / "progress"
+                MEMORY_DIR = Path(note_td) / "memory"
+                assert notes_index() == [], "没有 notes 目录时应返回空"
+                nd = MEMORY_DIR / NOTES_DIRNAME
+                nd.mkdir(parents=True)
+                (nd / "b.md").write_text("\n  outbox 节流：上限按本地日算  \n第二行\n",
+                                         encoding="utf-8")
+                (nd / "a.md").write_text("# 标题行\n正文", encoding="utf-8")
+                got_notes = notes_index()
+                assert got_notes == ["- a: # 标题行", "- b: outbox 节流：上限按本地日算"], got_notes
+
+                # 19. archive_old(): stale index lines (>14d) drop; files not in
+                # the index with mtime >30d move to progress/archive/; an active
+                # index entry keeps its file, and recent orphans stay put.
+                PROGRESS_DIR.mkdir(parents=True)
+                old_ts = (datetime.now() - timedelta(days=40)).timestamp()
+                new_ts = (datetime.now() - timedelta(days=2)).timestamp()
+                stale_file = PROGRESS_DIR / "stale.md"
+                stale_file.write_text("# stale\n\n## old\n", encoding="utf-8")
+                os.utime(stale_file, (old_ts, old_ts))
+                orphan_old = PROGRESS_DIR / "orphan-old.md"
+                orphan_old.write_text("# orphan-old\n", encoding="utf-8")
+                os.utime(orphan_old, (old_ts, old_ts))
+                active_file = PROGRESS_DIR / "active.md"
+                active_file.write_text("# active\n", encoding="utf-8")
+                os.utime(active_file, (old_ts, old_ts))
+                orphan_new = PROGRESS_DIR / "orphan-new.md"
+                orphan_new.write_text("# orphan-new\n", encoding="utf-8")
+                os.utime(orphan_new, (new_ts, new_ts))
+                now_l = datetime.now()
+                index_file = PROGRESS_DIR / INDEX_NAME
+                index_file.write_text(
+                    index_line("active", "partial",
+                               (now_l - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"))
+                    + "\n"
+                    + index_line("stale", "partial",
+                                 (now_l - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%S"))
+                    + "\n", encoding="utf-8")
+                stats = archive_old(days=30)
+                assert sorted(stats["archived"]) == ["orphan-old.md", "stale.md"], stats
+                assert stats["index_removed"] == ["stale"], stats
+                assert parse_index(_read(index_file)) == {"active": "partial"}, \
+                    parse_index(_read(index_file))
+                arch = PROGRESS_DIR / "archive"
+                assert (arch / "stale.md").exists() and (arch / "orphan-old.md").exists()
+                assert not stale_file.exists() and not orphan_old.exists(), "归档应移动而不是复制"
+                assert active_file.exists(), "还在索引里的任务文件不该被归档"
+                assert orphan_new.exists(), "未满 30 天的 progress 不该被归档"
+                # Missing progress dir: no crash, nothing to do.
+                PROGRESS_DIR = Path(note_td) / "no-progress"
+                assert archive_old() == {"archived": [], "index_removed": []}
     finally:
         PROGRESS_DIR = original
+        MEMORY_DIR = original_memory
 
     print("progress.py selftest OK: 任务 id 映射 / 追加不覆盖 / 索引只在途 / 尾部截断 / "
           "只带本任务 / 缺文件降级 / 坏索引与坏进度文件降级 / 写入 fence / 索引按 ts 比较 / "
-          "已投递摘要只取 sent 首行、按发送时间倒序、限额")
+          "已投递摘要只取 sent 首行、按发送时间倒序、限额 / notes 首行摘要 / 归档旧 progress 与清理过期索引")
     return 0
 
 
