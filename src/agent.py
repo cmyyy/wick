@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import adapter
@@ -77,6 +78,7 @@ NO_PROGRESS_RETRY = (
 # task did; the delivered messages say what the USER already read -- and a second
 # run that sends the same receipt again is the duplicate the ticket is about.
 NO_DELIVERIES = "（没有最近投递记录）"
+NO_NOTES = "（没有长期笔记）"
 # The only irreversible action this version asks permission for.
 _ACTION_LABEL = "提 PR"
 
@@ -299,7 +301,7 @@ def _past_text(rows) -> str:
 
 def _render(template: str, payload: dict,
             progress: tuple[str, str] = ("", ""), past=None,
-            attempts: int = 1, **extra) -> str:
+            attempts: int = 1, notes="", **extra) -> str:
     """Fill one template. `progress` is (index_text, task_text) from progress.load.
 
     Two slots, not one: the index describes OTHER in-flight tasks and must not
@@ -310,6 +312,9 @@ def _render(template: str, payload: dict,
     a third slot rather than part of `progress` because it is not per-task and
     not per-round -- it is one global "don't repeat this" list (#148).
 
+    `notes` is progress.notes_index(): one first-line summary per long-term note
+    in ~/.wick/memory/notes/*.md, so every run sees the standing conclusions.
+
     `attempts` comes from the claimed event and is what keeps that marker from
     lying after a killed attempt: attempt 2 with no notes is a retry, not a
     first run.
@@ -319,6 +324,7 @@ def _render(template: str, payload: dict,
     """
     tpl = (PROMPT_DIR / template).read_text(encoding="utf-8")
     index_text, task_text = progress
+    notes_text = notes if isinstance(notes, str) else "\n".join(notes or [])
     labels = ", ".join(payload.get("labels") or []) or "(无)"
     number = _issue_number(payload)
     return tpl.format(
@@ -335,15 +341,16 @@ def _render(template: str, payload: dict,
         body=payload.get("body") or "(正文为空)",
         progress_index=index_text or "（没有其他进行中的任务）",
         progress_task=task_text or _no_progress(attempts),
+        memory_notes=notes_text or NO_NOTES,
         past_deliveries=_past_text(past) or NO_DELIVERIES,
         **extra,
     )
 
 
 def render_issue_prompt(payload: dict, progress: tuple[str, str] = ("", ""),
-                        attempts: int = 1, past=None) -> str:
+                        attempts: int = 1, past=None, notes="") -> str:
     """Read-only analysis prompt (D3)."""
-    return _render("issue.md", payload, progress, past, attempts=attempts)
+    return _render("issue.md", payload, progress, past, attempts=attempts, notes=notes)
 
 
 def _scope_text(payload: dict) -> str:
@@ -362,11 +369,35 @@ def _scope_text(payload: dict) -> str:
 
 def render_fix_prompt(payload: dict, worktree: Path, branch: str,
                       progress: tuple[str, str] = ("", ""),
-                      attempts: int = 1, past=None) -> str:
+                      attempts: int = 1, past=None, notes="") -> str:
     """Fix prompt pointing the agent at its own worktree (D4)."""
     return _render("issue_fix.md", payload, progress, past, attempts=attempts,
-                   worktree=str(worktree), branch=branch,
+                   notes=notes, worktree=str(worktree), branch=branch,
                    scope=_scope_text(payload))
+
+
+def render_dream_prompt(index: str, notes="", past=None) -> str:
+    """Dreaming prompt: maintain ~/.wick/memory notes, bounded to wick's dirs."""
+    import progress as progressmod
+
+    tpl = (PROMPT_DIR / "dream.md").read_text(encoding="utf-8")
+    notes_text = notes if isinstance(notes, str) else "\n".join(notes or [])
+    try:
+        names = sorted(p.name for p in progressmod.PROGRESS_DIR.glob("*.md")
+                       if p.name != progressmod.INDEX_NAME)
+    except OSError:
+        names = []
+    if len(names) > 200:
+        names = names[:200] + [f"…（共 {len(names)} 个）"]
+    return tpl.format(
+        now=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        progress_dir=str(progressmod.PROGRESS_DIR),
+        memory_dir=str(progressmod.MEMORY_DIR),
+        progress_index=index or "（没有进行中的任务）",
+        notes_index=notes_text or NO_NOTES,
+        progress_files="\n".join(f"- {n}" for n in names) or "（还没有 progress 文件）",
+        past_deliveries=_past_text(past) or NO_DELIVERIES,
+    )
 
 
 def _usage_columns(usage: dict) -> dict:
@@ -819,11 +850,13 @@ def _handle_event(conn, events) -> str:
     # #148: the run also needs to know what the user already read, or a retry of
     # this very event sends the same receipt a second time.
     past = progressmod.past_deliveries(conn)
+    notes = progressmod.notes_index()
     usage: dict = {}
     try:
         _set_phase(conn, event, "prompt")
         text = adapter.run(render_issue_prompt(payload, learned,
-                                               attempts=event["attempts"], past=past),
+                                               attempts=event["attempts"], past=past,
+                                               notes=notes),
                            usage=usage)
     except Exception as exc:
         # Same asymmetry as the fix path: a failed round is exactly what the
@@ -846,6 +879,41 @@ def _handle_event(conn, events) -> str:
                            guard=(ev["id"], ev["attempts"], ev["worker_id"]))
     _queue_followup(conn, text)
     return text
+
+
+def handle_dreaming(conn, event) -> str:
+    """Dreaming run: maintain ~/.wick/memory notes, no worktree (#290).
+
+    The prompt is hard-bounded to wick's own memory/progress dirs and runs in
+    the repo root only as a read-only cwd. After the run, stale progress files
+    and index lines are tidied by progress.archive_old(). Failures raise like
+    any other event so the ordinary attempts/retry rules apply.
+    """
+    import progress as progressmod
+
+    _set_phase(conn, event, "claim")
+    usage: dict = {}
+    try:
+        index, _ = progressmod.load()
+        prompt = render_dream_prompt(index, progressmod.notes_index(),
+                                     progressmod.past_deliveries(conn))
+        try:
+            _set_phase(conn, event, "prompt")
+            text = adapter.run(prompt, cwd=PROJECT_ROOT, usage=usage)
+        except Exception:
+            _record_usage(conn, event, usage)
+            raise
+        _record_usage(conn, event, usage)
+        try:
+            stats = progressmod.archive_old(days=progressmod.ARCHIVE_DAYS)
+            if stats.get("archived") or stats.get("index_removed"):
+                log.info("dreaming 整理了 progress：归档 %s，清理索引 %s",
+                         stats.get("archived"), stats.get("index_removed"))
+        except Exception as exc:  # noqa: BLE001 - cleanup must not lose the run's report
+            log.warning("dreaming 的 progress 整理失败：%s", exc)
+        return text
+    finally:
+        _set_phase(conn, event, "done")
 
 
 def handle_issue_fix(conn, event) -> str:
@@ -910,7 +978,8 @@ def _handle_issue_fix(conn, events) -> str:
         text = adapter.run(render_fix_prompt(payload, worktree, branch,
                                              progressmod.load(task),
                                              attempts=event["attempts"],
-                                             past=progressmod.past_deliveries(conn)),
+                                             past=progressmod.past_deliveries(conn),
+                                             notes=progressmod.notes_index()),
                            cwd=worktree, timeout=FIX_TIMEOUT, usage=usage)
     except Exception as exc:  # still collect the diff before failing
         run_error = exc
@@ -2438,9 +2507,91 @@ def _selftest() -> int:
                 {"all_ok": True, "skipped": True})[0] == "ask", \
         "自检没跑时绝不能自动放行"
 
+    # #290: notes (memory/notes first lines) ride in both prompt templates;
+    # empty notes render the marker instead of a blank slot.
+    notes_sample = ["- outbox: 上限按本地日算"]
+    for rendered in (render_issue_prompt(payload, notes=notes_sample),
+                     render_fix_prompt(payload, wt_path, "b", notes=notes_sample)):
+        assert "长期笔记" in rendered and "- outbox: 上限按本地日算" in rendered, rendered[:500]
+        assert NO_NOTES not in rendered
+    assert NO_NOTES in render_issue_prompt(payload), "没有 notes 时应渲染占位标记"
+
+    # #290: dreaming prompt is bounded to wick's dirs and carries memory state.
+    dream_prompt = render_dream_prompt("- issue-1: partial（t）", notes_sample, past=[])
+    assert "只允许写" in dream_prompt and "MEMORY.md" in dream_prompt, dream_prompt[:400]
+    assert "- issue-1: partial（t）" in dream_prompt and "- outbox: 上限按本地日算" in dream_prompt
+    assert "不许" in dream_prompt or "不能动" in dream_prompt, "dream 模板必须有仓库只读约束"
+
+    # #290: handle_dreaming runs in the repo root (no worktree), records usage,
+    # tidies progress afterwards, and lets adapter failures propagate.
+    import db as dbmod
+    saved_dirs = (progressmod.PROGRESS_DIR, progressmod.MEMORY_DIR)
+    saved_run_dream = adapter.run
+    with tempfile.TemporaryDirectory() as dtd:
+        progressmod.PROGRESS_DIR = Path(dtd) / "progress"
+        progressmod.MEMORY_DIR = Path(dtd) / "memory"
+        progressmod.PROGRESS_DIR.mkdir(parents=True)
+        old_file = progressmod.PROGRESS_DIR / "old-task.md"
+        old_file.write_text("# old-task\n", encoding="utf-8")
+        old_ts = datetime.now().timestamp() - 40 * 86400
+        os.utime(old_file, (old_ts, old_ts))
+        stale_stamp = (datetime.now() - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%S")
+        (progressmod.PROGRESS_DIR / progressmod.INDEX_NAME).write_text(
+            f"- old-task: partial（{stale_stamp}）\n", encoding="utf-8")
+        dconn = dbmod.connect(":memory:")
+        deid, _ = dbmod.enqueue(dconn, "dreaming",
+                                "timer:1:2026-12-30T03:00:00+00:00",
+                                {"title": "dreaming"})
+        dev = dbmod.claim_next(dconn, "dream-w")
+        assert dev is not None and dev["id"] == deid
+        seen_dream: dict = {}
+
+        def fake_dream_run(prompt, cwd=None, timeout=DEFAULT_TIMEOUT, usage=None):
+            seen_dream["prompt"] = prompt
+            seen_dream["cwd"] = cwd
+            if usage is not None:
+                usage.update({"estimated_cost_usd": 0.02, "cost_status": "estimated",
+                              "api_calls": 1, "total_tokens": 123})
+            return "dreamed"
+
+        adapter.run = fake_dream_run
+        try:
+            assert handle_dreaming(dconn, dev) == "dreamed"
+        finally:
+            adapter.run = saved_run_dream
+        assert seen_dream["cwd"] == PROJECT_ROOT, seen_dream.get("cwd")
+        assert "只允许写" in seen_dream["prompt"]
+        assert str(progressmod.MEMORY_DIR) in seen_dream["prompt"]
+        drow = dconn.execute(
+            "SELECT cost_usd, api_calls, total_tokens FROM events WHERE id=?",
+            (deid,)).fetchone()
+        assert abs(drow["cost_usd"] - 0.02) < 1e-9, dict(drow)
+        assert (drow["api_calls"], drow["total_tokens"]) == (1, 123), dict(drow)
+        assert not old_file.exists(), "dreaming 没归档旧 progress"
+        assert (progressmod.PROGRESS_DIR / "archive" / "old-task.md").exists()
+        assert "old-task" not in (progressmod.PROGRESS_DIR / progressmod.INDEX_NAME).read_text(
+            encoding="utf-8"), "dreaming 没清理过期索引行"
+
+        def boom_dream(*_a, **_kw):
+            raise RuntimeError("hermes 报错")
+
+        adapter.run = boom_dream
+        try:
+            try:
+                handle_dreaming(dconn, dev)
+            except RuntimeError as exc:
+                assert "hermes 报错" in str(exc), exc
+            else:
+                raise AssertionError("dreaming 失败应向上抛给事件重试规则")
+        finally:
+            adapter.run = saved_run_dream
+        dconn.close()
+    progressmod.PROGRESS_DIR, progressmod.MEMORY_DIR = saved_dirs
+
     print("agent.py selftest OK: 模板渲染 / 判定解析 / 进度两槽且不是权威 / 下次跟进入队与去重 / 自检真能失败 / "
           "分析路径两轮看到上一轮报告 / 已投递的事进 prompt 且同一事件两次不重发（past_deliveries 返回 [] 就重复）/ "
           "fix 路径经 handle_issue_fix 注入上一轮文件·自检·遗留·patch / "
+          "notes 首行进两份 prompt / dreaming 模板与 handler（仓库根、usage、归档、失败上抛）/ "
           "无编号不渲染 #? / number 为 null 时分支名与 prompt 里都没有 None / "
           "0 改动不写审批 / 闸门：只准 .md，.md 放行、非 md 拒绝、--allow-code 放行任意 / "
           "payload 的 repo_dir 真被传给了 sandbox.create / "

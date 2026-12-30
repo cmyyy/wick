@@ -1,4 +1,4 @@
-"""wick data layer: five tables, dedupe, and state transitions.
+"""wick data layer: events, deliveries, approvals, meta, leases, timers.
 
 Design notes (see DECISIONS.md #6):
 - Each table owns its own state machine instead of one wide table; a single
@@ -145,6 +145,18 @@ CREATE TABLE IF NOT EXISTS worker_leases (
     worker_id TEXT NOT NULL,
     pid       INTEGER NOT NULL,
     beat_at   TEXT NOT NULL
+);
+
+-- Periodic timers (issue #290). due_at uses exactly now()'s layout so the
+-- tick's TEXT comparison is chronological. Every tick that fires advances the
+-- row to the next FUTURE due_at; missed slots are skipped, not replayed.
+CREATE TABLE IF NOT EXISTS timers (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    every_s       INTEGER NOT NULL CHECK(every_s > 0),
+    due_at        TEXT NOT NULL,
+    payload       TEXT NOT NULL DEFAULT '{}',
+    created_at    TEXT NOT NULL,
+    last_fired_at TEXT
 );
 """
 
@@ -380,6 +392,96 @@ def schedule_followup(conn: sqlite3.Connection, when: str,
     note = " ".join(note.split()) or "(未说明)"
     return enqueue(conn, "followup", followup_source_id(ts, note),
                    {"title": note, "text": note, "due_at": ts}, due_at=ts)
+
+
+def timer_source_type(payload: dict) -> str:
+    """Which event source a timer produces.
+
+    A timer whose title is `dreaming` (or payload carries dreaming=true) emits
+    a dedicated `dreaming` event; every other timer emits an ordinary `timer`
+    event. The title is the only knob the CLI exposes, so the name decides.
+    """
+    if payload.get("dreaming") is True:
+        return "dreaming"
+    if str(payload.get("title") or "").strip().lower() == "dreaming":
+        return "dreaming"
+    return "timer"
+
+
+def _norm_stamp(value: str | datetime | None) -> str:
+    """Normalize a time to now()'s exact UTC layout for TEXT comparison."""
+    if value is None:
+        return now()
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.astimezone()
+        return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return parse_due_at(str(value))
+
+
+@locked
+def tick_timers(conn: sqlite3.Connection, now_ts: str | datetime | None = None
+                ) -> list[dict]:
+    """Fire due timers: one inbox event per timer, then advance to the future.
+
+    One transaction writes the events (source_type='timer' / 'dreaming',
+    deterministic source_id `timer:{id}:{due}` so a re-run hits dedupe) and
+    moves due_at to `due + every_s * (floor((now-due)/every_s) + 1)`. A machine
+    that was off for three days therefore fires once and lands at the next
+    future slot instead of replaying three missed runs.
+    """
+    ts = _norm_stamp(now_ts)
+    now_dt = datetime.fromisoformat(ts)
+    rows = conn.execute(
+        "SELECT * FROM timers WHERE due_at <= ? ORDER BY id", (ts,)).fetchall()
+    fired: list[dict] = []
+    try:
+        for row in rows:
+            every_s = int(row["every_s"])
+            due = row["due_at"]
+            try:
+                payload = json.loads(row["payload"] or "{}")
+                if not isinstance(payload, dict):
+                    payload = {}
+            except ValueError:
+                payload = {}
+            source_type = timer_source_type(payload)
+            source_id = f"timer:{row['id']}:{due}"
+            key = dedupe_key(source_type, source_id)
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO events "
+                "(dedupe_key, source_type, source_id, payload, due_at, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (key, source_type, source_id,
+                 json.dumps(payload, ensure_ascii=False), None, ts, ts),
+            )
+            created = cur.rowcount == 1
+            event_id = cur.lastrowid if created else None
+            if not created:
+                existing = conn.execute(
+                    "SELECT id FROM events WHERE dedupe_key=?", (key,)).fetchone()
+                event_id = existing["id"] if existing else None
+            due_dt = datetime.fromisoformat(due)
+            if due_dt.tzinfo is None:
+                due_dt = due_dt.astimezone()
+            elapsed = (now_dt - due_dt).total_seconds()
+            steps = int(elapsed // every_s) + 1
+            next_dt = due_dt + timedelta(seconds=every_s * steps)
+            next_ts = next_dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+            conn.execute(
+                "UPDATE timers SET due_at=?, last_fired_at=? WHERE id=?",
+                (next_ts, ts, row["id"]),
+            )
+            fired.append({
+                "timer_id": row["id"], "event_id": event_id,
+                "source_type": source_type, "source_id": source_id,
+                "due_at": due, "next_due_at": next_ts, "created": created,
+            })
+        if fired:
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return fired
 
 
 @locked
@@ -1187,6 +1289,68 @@ def _selftest() -> int:
     assert t.execute("SELECT COUNT(*) c FROM events WHERE source_type='followup'").fetchone()["c"] == 2
     t.close()
 
+    # ------------------------------------------------ periodic timers (#290)
+    # tick_timers is a pure-ish function of (due_at, now): one transaction turns
+    # due rows into inbox events and advances them to the next FUTURE slot.
+    tm = connect(":memory:")
+    base = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+    base_iso = base.isoformat(timespec="seconds")
+    due1 = (base - timedelta(hours=1)).isoformat(timespec="seconds")
+    cur = tm.execute(
+        "INSERT INTO timers (every_s, due_at, payload, created_at) VALUES (?,?,?,?)",
+        (3600, due1, json.dumps({"title": "每小时巡检"}, ensure_ascii=False), base_iso))
+    tm.commit()
+    tid = cur.lastrowid
+    fired = tick_timers(tm, base)
+    assert len(fired) == 1 and fired[0]["created"] is True, fired
+    assert fired[0]["source_type"] == "timer", fired
+    assert fired[0]["source_id"] == f"timer:{tid}:{due1}", fired
+    erow = tm.execute("SELECT * FROM events WHERE source_id=?",
+                      (fired[0]["source_id"],)).fetchone()
+    assert erow is not None and erow["source_type"] == "timer", dict(erow or {})
+    assert erow["status"] == "pending" and erow["due_at"] is None, dict(erow)
+    assert json.loads(erow["payload"])["title"] == "每小时巡检", erow["payload"]
+    # The same clock twice must not write a second event or re-fire.
+    assert tick_timers(tm, base) == [], "重复 tick 又触发了"
+    assert tm.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 1
+    trow = tm.execute("SELECT * FROM timers WHERE id=?", (tid,)).fetchone()
+    assert trow["last_fired_at"] == base_iso, dict(trow)
+    assert trow["due_at"] == (base + timedelta(hours=1)).isoformat(timespec="seconds"), dict(trow)
+
+    # Three missed daily slots: fire ONCE and jump to the next future slot.
+    daily_due = (base - timedelta(days=3)).isoformat(timespec="seconds")
+    cur = tm.execute(
+        "INSERT INTO timers (every_s, due_at, payload, created_at) VALUES (?,?,?,?)",
+        (86400, daily_due, json.dumps({"title": "每日巡检"}, ensure_ascii=False), base_iso))
+    tm.commit()
+    did = cur.lastrowid
+    fired = tick_timers(tm, base)
+    assert len(fired) == 1 and fired[0]["timer_id"] == did, fired
+    assert fired[0]["next_due_at"] == (base + timedelta(days=1)).isoformat(timespec="seconds"), fired
+    assert tick_timers(tm, base) == [], "错过多个周期后补跑了"
+
+    # Deterministic source_id/dedupe: rolling the timer back to the same due
+    # re-uses the existing event instead of queueing a duplicate.
+    event_count = tm.execute("SELECT COUNT(*) c FROM events").fetchone()["c"]
+    tm.execute("UPDATE timers SET due_at=? WHERE id=?", (daily_due, did))
+    tm.commit()
+    fired = tick_timers(tm, base)
+    assert len(fired) == 1 and fired[0]["created"] is False, fired
+    assert tm.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == event_count, \
+        "同一 due 重放产生了重复事件"
+
+    # The dreaming timer emits source_type='dreaming' (its dedicated handler).
+    cur = tm.execute(
+        "INSERT INTO timers (every_s, due_at, payload, created_at) VALUES (?,?,?,?)",
+        (86400, (base - timedelta(seconds=1)).isoformat(timespec="seconds"),
+         json.dumps({"title": "dreaming"}, ensure_ascii=False), base_iso))
+    tm.commit()
+    fired = tick_timers(tm, base)
+    assert len(fired) == 1 and fired[0]["source_type"] == "dreaming", fired
+    drow = tm.execute("SELECT * FROM events WHERE source_type='dreaming'").fetchone()
+    assert drow is not None and drow["source_id"].startswith("timer:"), dict(drow or {})
+    tm.close()
+
     # ------------------------------------------------ worker lease + batch
     # The single-worker lock is a DB row, so this block can prove the two
     # failure modes without spawning processes: a live holder blocks the second
@@ -1382,7 +1546,7 @@ def _selftest() -> int:
     conn.close()
     print("db.py selftest OK: 去重 / 原子领取 / 租约心跳 / 单个 worker 租约（独占、强杀接管、过期接管、释放 fence）/ "
           "claim_batch（按任务身份分组、manual/self_alarm 单跑、只领 pending）/ 状态流转 / 崩溃恢复 / 写路径 fence / "
-          "审批去重 / 定时器 due_at / 迁移幂等 / 并发写零丢行零异常（LOCK 在位）")
+          "审批去重 / 定时器 due_at / 周期 timer tick（去重、不补跑、dreaming 标记）/ 迁移幂等 / 并发写零丢行零异常（LOCK 在位）")
     return 0
 
 

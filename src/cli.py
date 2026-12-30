@@ -12,6 +12,9 @@ Usage:
     python src/cli.py retry <event_id>
     python src/cli.py cancel <event_id> [--force]
     python src/cli.py schedule <ISO 时间> <做什么>
+    python src/cli.py timer add --every <24h|3600> --at <HH:MM|ISO时间> --title <文字>
+    python src/cli.py timer list
+    python src/cli.py timer rm <id>
     python src/cli.py enqueue --title "改什么" [--repo-dir 路径] [--number 12] [--allow-code]
     python src/cli.py pause [--off]
     python src/cli.py budget [--continue | --clear]
@@ -809,6 +812,120 @@ def cmd_schedule(args) -> int:
     except ValueError as exc:
         print(f"排不上：{exc}（时间要 ISO 8601，且必须在将来）", file=sys.stderr)
         return 1
+    finally:
+        conn.close()
+
+
+def _parse_every(raw: str) -> int:
+    """`24h` / `30m` / `60s` / `1d` / bare seconds -> positive seconds."""
+    m = re.fullmatch(r"\s*(\d+)\s*([smhd]?)\s*", str(raw), re.I)
+    if not m:
+        raise ValueError(f"--every 认不出：{raw!r}（示例：24h、3600、30m）")
+    n = int(m.group(1))
+    factor = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2).lower()]
+    total = n * factor
+    if total <= 0:
+        raise ValueError("--every 必须大于 0")
+    return total
+
+
+def _fmt_every(seconds: int) -> str:
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
+
+
+def _parse_timer_at(raw: str) -> str:
+    """`HH:MM` (next local occurrence) or ISO time -> UTC now()-layout stamp."""
+    text = str(raw).strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if m:
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if hh > 23 or mm > 59:
+            raise ValueError(f"--at 不是合法时间：{raw!r}")
+        now_local = datetime.now().astimezone()
+        cand = now_local.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if cand <= now_local:
+            cand += timedelta(days=1)
+        return cand.astimezone(timezone.utc).isoformat(timespec="seconds")
+    ts = db.parse_due_at(text)
+    if ts <= db.now():
+        raise ValueError(f"到期时间已经过去：{raw}")
+    return ts
+
+
+def _fmt_local_stamp(stamp: str) -> str:
+    try:
+        dt = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return str(stamp)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def cmd_timer_add(args) -> int:
+    """Add one periodic timer; the worker's tick turns it into inbox events."""
+    try:
+        every_s = _parse_every(args.every)
+        due_at = _parse_timer_at(args.at)
+    except ValueError as exc:
+        print(f"排不上 timer：{exc}", file=sys.stderr)
+        return 1
+    payload = {"title": args.title}
+    kind = db.timer_source_type(payload)
+    conn = connect(args)
+    try:
+        cur = conn.execute(
+            "INSERT INTO timers (every_s, due_at, payload, created_at) VALUES (?,?,?,?)",
+            (every_s, due_at, json.dumps(payload, ensure_ascii=False), db.now()),
+        )
+        conn.commit()
+        tid = cur.lastrowid
+        print(f"已排 timer #{tid}（{kind}，每 {_fmt_every(every_s)}，"
+              f"下次 {_fmt_local_stamp(due_at)}）：{args.title}")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_timer_list(args) -> int:
+    """List periodic timers: kind / every / next due / title."""
+    conn = connect(args)
+    try:
+        rows = conn.execute("SELECT * FROM timers ORDER BY id").fetchall()
+        if not rows:
+            print("没有 timer。")
+            return 0
+        for r in rows:
+            try:
+                payload = json.loads(r["payload"] or "{}")
+                if not isinstance(payload, dict):
+                    payload = {}
+            except ValueError:
+                payload = {}
+            kind = db.timer_source_type(payload)
+            title = payload.get("title") or "(无标题)"
+            print(f"  #{r['id']:<3} [{kind:<8}] every={_fmt_every(r['every_s'])} "
+                  f"due={_fmt_local_stamp(r['due_at'])} {title}")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_timer_rm(args) -> int:
+    """Delete one periodic timer; unknown id is an error, not a silent success."""
+    conn = connect(args)
+    try:
+        cur = conn.execute("DELETE FROM timers WHERE id=?", (args.id,))
+        conn.commit()
+        if cur.rowcount != 1:
+            print(f"timer #{args.id} 不存在", file=sys.stderr)
+            return 1
+        print(f"已删除 timer #{args.id}")
+        return 0
     finally:
         conn.close()
 
@@ -1707,6 +1824,42 @@ def _selftest() -> int:
                 fake.wait(timeout=10)
         cconn.close()
 
+        # #290: timer add/list/rm. 03:00 rolls to the next local occurrence;
+        # kinds come from the title (dreaming vs timer); bad input is refused.
+        timer_path = Path(td) / "timers.db"
+        rc, out = run(cmd_timer_add, db_path=timer_path, every="24h",
+                      at="03:00", title="每日巡检")
+        assert rc == 0 and "已排 timer" in out, out
+        rc, out = run(cmd_timer_add, db_path=timer_path, every="3600",
+                      at="2099-01-01T03:00:00+00:00", title="dreaming")
+        assert rc == 0 and "dreaming" in out, out
+        rc, out = run(cmd_timer_add, db_path=timer_path, every="0",
+                      at="03:00", title="坏间隔")
+        assert rc == 1, out
+        rc, out = run(cmd_timer_add, db_path=timer_path, every="1h",
+                      at="2000-01-01T00:00:00+00:00", title="过去时间")
+        assert rc == 1, out
+        tconn = db.connect(timer_path)
+        trows = tconn.execute("SELECT * FROM timers ORDER BY id").fetchall()
+        assert len(trows) == 2, [dict(r) for r in trows]
+        t1, t2 = trows
+        assert t1["every_s"] == 86400, dict(t1)
+        assert json.loads(t1["payload"])["title"] == "每日巡检"
+        due_local = datetime.fromisoformat(t1["due_at"]).astimezone()
+        assert (due_local.hour, due_local.minute) == (3, 0), due_local
+        assert t1["due_at"] > db.now(), "03:00 的下次 due 应该在将来"
+        assert t2["every_s"] == 3600, dict(t2)
+        assert json.loads(t2["payload"])["title"] == "dreaming"
+        rc, out = run(cmd_timer_list, db_path=timer_path)
+        assert rc == 0 and "每日巡检" in out and "dreaming" in out, out
+        assert f"#{t1['id']}" in out and "24h" in out and "1h" in out, out
+        rc, out = run(cmd_timer_rm, db_path=timer_path, id=t1["id"])
+        assert rc == 0 and "已删除" in out, out
+        assert tconn.execute("SELECT COUNT(*) c FROM timers").fetchone()["c"] == 1
+        rc, out = run(cmd_timer_rm, db_path=timer_path, id=t1["id"])
+        assert rc == 1 and "不存在" in out, out
+        tconn.close()
+
     # #163: `wick init` writes the three answers and nothing else; the loader turns
     # them into env defaults, and a real export must still win over the file. Both
     # refusals matter too: a malformed repo and an empty target would otherwise be
@@ -1770,6 +1923,7 @@ def _selftest() -> int:
           "预算行常显、外币上限带 ≈、限额处停、未知币种报错 / budget 查看与 --continue/--clear 幂等 / "
           "--repo-dir 三条校验各自拒绝且不入队 / _repo_slug 认四种 origin 形态且拒绝猜 / "
           "手派点名的 issue 与 poll 共用去重键（两种顺序各只一条）/ "
+          "timer add/list/rm（kind、every、下次 due、坏输入拒绝）/ "
           "init 只写三问、拒绝坏 repo 与空目标、重跑保留旧答案、export 压过配置文件")
     return 0
 
@@ -1808,6 +1962,19 @@ def main() -> int:
     p.add_argument("when", help="ISO 时间，如 2026-11-23T09:00:00+08:00（不带偏移按本机时区）")
     p.add_argument("what", help="到时候做什么")
     p.set_defaults(func=cmd_schedule)
+    p = sub.add_parser("timer", help="周期 timer：到点变成一条事件（source_type=timer）")
+    tsub = p.add_subparsers(dest="timer_cmd", required=True)
+    pt = tsub.add_parser("add", help="新建一个周期 timer")
+    pt.add_argument("--every", required=True, help="间隔，如 24h、3600、30m、1d")
+    pt.add_argument("--at", required=True,
+                    help="首次到期：HH:MM（本机时间，最近一次将来）或 ISO 时间")
+    pt.add_argument("--title", required=True, help="任务说明（title=dreaming 会触发 dreaming 整理）")
+    pt.set_defaults(func=cmd_timer_add)
+    pt = tsub.add_parser("list", help="列出 timer：kind / every / 下次 due / title")
+    pt.set_defaults(func=cmd_timer_list)
+    pt = tsub.add_parser("rm", help="删除一个 timer")
+    pt.add_argument("id", type=int, help="timer id（timer list 里能看到）")
+    pt.set_defaults(func=cmd_timer_rm)
     p = sub.add_parser("enqueue", help="派一条活给 worker（issue #30）")
     p.add_argument("--title", required=True, help="要做什么")
     p.add_argument("--repo-dir", default=None,

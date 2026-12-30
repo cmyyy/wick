@@ -490,7 +490,7 @@ def phase_timeout(phase: str) -> float:
 
 
 
-SUPPORTED_SOURCES = ("github_issue", "manual", "followup")
+SUPPORTED_SOURCES = ("github_issue", "manual", "followup", "timer")
 
 
 def handle(conn, event) -> str:
@@ -509,11 +509,18 @@ def handle(conn, event) -> str:
         payload = json.loads(event["payload"] or "{}")
         return payload.get("text") or payload.get("title") or SELF_ALARM
 
+    if event["source_type"] == "dreaming":
+        # #290: the maintenance run owns its prompt template and never gets a
+        # worktree -- it may only write wick's own memory/progress dirs.
+        import agent
+        return agent.handle_dreaming(conn, event)
+
     if event["source_type"] in SUPPORTED_SOURCES:
         # manual is a task I queued by hand (cli.py enqueue, #30); followup is
         # just an event with a due time (#14), its payload title being the task.
-        # Both carry the same prompt fields as an issue, so they take the same
-        # path -- otherwise the whole point of queueing them is lost.
+        # timer is a due periodic timer turned into an ordinary inbox event
+        # (#290). All carry the same prompt fields as an issue, so they take the
+        # same path -- otherwise the whole point of queueing them is lost.
         import agent  # local import: keeps --selftest free of model deps
         if FIX_MODE == "analyze":
             return agent.handle_event(conn, event)
@@ -538,6 +545,9 @@ def handle_batch(conn, events) -> str:
     as a batch -- claim_batch claims it alone.
     """
     if len(events) == 1:
+        return handle(conn, events[0])
+    if events[0]["source_type"] == "dreaming":
+        # Dreaming is a single maintenance run, never a batch prompt.
         return handle(conn, events[0])
     if events[0]["source_type"] not in SUPPORTED_SOURCES:
         # A batch of an unknown source must fail just like a single one: the
@@ -1149,6 +1159,9 @@ def run_once(conn, on_tick=None, resumes: list | None = None) -> int:
     processed = 0
     inflight: dict[object, dict] = {}
     while True:
+        # #290: every resident pass turns due timers into ordinary inbox events
+        # before claiming, so a timer fires even when the queue was idle.
+        db.tick_timers(conn, db.now())
         if resumes:
             while resumes and len(inflight) < MAX_HANDLERS:
                 _start_resume_handler(conn, resumes.pop(0), inflight)
@@ -1984,6 +1997,55 @@ def _selftest() -> int:
                             "WHERE body LIKE '[占位]%'").fetchone()["c"] == 0, \
             "占位文本被当成投递内容了"
         handle = lambda conn, event: f"[test] 处理了 {event['source_id']}"  # noqa: E731
+
+        # #290: the worker loop ticks due timers before claiming, so a due
+        # periodic timer becomes an ordinary inbox event and is processed in the
+        # same pass. Missing this call leaves the timer stuck forever.
+        saved_now = db.now
+        fixed_now = "2099-01-01T12:00:00+00:00"
+        db.now = lambda: fixed_now
+        try:
+            tcur = conn.execute(
+                "INSERT INTO timers (every_s, due_at, payload, created_at) VALUES (?,?,?,?)",
+                (3600, "2099-01-01T11:00:00+00:00",
+                 json.dumps({"title": "每小时巡检"}, ensure_ascii=False), fixed_now))
+            conn.commit()
+            timer_id = tcur.lastrowid
+            assert run_once(conn) == 1, "到期的 timer 没被 worker tick 变成事件并处理"
+        finally:
+            db.now = saved_now
+        trow = conn.execute("SELECT * FROM timers WHERE id=?", (timer_id,)).fetchone()
+        assert trow["due_at"] == "2099-01-01T13:00:00+00:00", dict(trow)
+        timer_ev = conn.execute(
+            "SELECT * FROM events WHERE source_type='timer'").fetchone()
+        assert timer_ev is not None and timer_ev["status"] == "done", dict(timer_ev or {})
+
+        # timer / dreaming dispatch: timer takes the generic agent path; dreaming
+        # goes to its dedicated handler (never the worktree fix path).
+        dream_seen: list[str] = []
+
+        def fake_dream(_conn, ev):
+            dream_seen.append(ev["source_id"])
+            return "[替身] dreaming 完成"
+
+        real_dream = agentmod.handle_dreaming
+        saved_handle_dispatch = handle
+        handle = original
+        agentmod.handle_event, agentmod.handle_issue_fix = fake_analyze, fake_fix
+        agentmod.handle_dreaming = fake_dream
+        try:
+            db.enqueue(conn, "timer", "timer-dispatch-1", {"title": "定时巡检"})
+            seen_run.clear()
+            assert run_once(conn) == 1, "timer 事件没被处理"
+            want_timer = f"{'analyze' if FIX_MODE == 'analyze' else 'fix'}:timer-dispatch-1"
+            assert seen_run == [want_timer], f"timer 没走通用 agent 路径: {seen_run}"
+            db.enqueue(conn, "dreaming", "dream-1", {"title": "dreaming"})
+            assert run_once(conn) == 1, "dreaming 事件没被处理"
+            assert dream_seen == ["dream-1"], f"dreaming 没走专属 handler: {dream_seen}"
+        finally:
+            handle = saved_handle_dispatch
+            agentmod.handle_event, agentmod.handle_issue_fix = real_agent_event, real_agent_fix
+            agentmod.handle_dreaming = real_dream
 
         # Issue #1 缺陷1（worker 端）：交付前租约被回收并转交，本次结果必须整体丢弃。
         # 心跳间隔调大，下面的人为回收才不会被心跳线程抢回去。
