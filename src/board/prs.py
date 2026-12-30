@@ -32,9 +32,9 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
             PR_STATES_STALE.total_seconds()
         if stale:
             age += " · 可能已旧"
-        head_right = f"PR 状态更新于 {html.escape(age)}"
+        head_right = f"PR 状态 · {html.escape(age)}"
     else:
-        head_right = "PR 状态更新于 未知"
+        head_right = "PR 状态 · 未知"
 
     def _url_for(number: int, info: dict) -> str | None:
         url = info.get("url")

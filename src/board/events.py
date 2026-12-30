@@ -20,7 +20,7 @@ EVENT_FILTERS = (
     ("open", "PR 开着"),
     ("merged", "已合并"),
     ("closed", "已关闭"),
-    ("failed", "失败"),
+    ("failed", "执行失败"),
     ("waiting", "待批准"),
     ("other", "其他"),
 )
@@ -31,7 +31,7 @@ EVENT_STATUS_GROUPS = (
     ("merged", "已合并"),
     ("open", "PR 开着"),
     ("closed", "已关闭"),
-    ("fail", "失败"),
+    ("fail", "执行失败"),
     ("waiting", "待批准"),
     ("other", "其他"),
 )
@@ -39,6 +39,7 @@ _BADGE_TO_GROUP = {
     "已合并": "merged",
     "PR 开着": "open",
     "已关闭": "closed",
+    "执行失败": "fail",
     "失败": "fail",
     "待批准": "waiting",
 }

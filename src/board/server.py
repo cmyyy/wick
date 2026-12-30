@@ -18,6 +18,7 @@ from .data import (
 from .detail import render_event_page
 from .events import EVENT_FILTER_KEYS, render_events_page
 from .home import render_page
+from .outbox_page import render_outbox_page
 from .prs import render_prs_page
 from .spend import render_spend_page
 
@@ -71,6 +72,13 @@ class BoardHandler(BaseHTTPRequestHandler):
             return
         if path == "/prs":
             page = render_prs_page(getattr(self.server, "db_path", DEFAULT_DB))
+            self._send_html(page)
+            return
+        if path == "/outbox":
+            params = parse_qs(parts.query)
+            raw_st = (params.get("st") or ["all"])[0]
+            page = render_outbox_page(
+                getattr(self.server, "db_path", DEFAULT_DB), raw_st)
             self._send_html(page)
             return
         if path == "/spend":
