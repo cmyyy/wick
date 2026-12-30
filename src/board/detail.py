@@ -8,7 +8,7 @@ from pathlib import Path
 from .data import _PR_NUMBER, _detail, _pr_state_data, _pr_url, _query, connect_ro
 from .fmt import _cny, _http_url, _parse_ts
 from .theme import _CSS
-from .widgets import _event_badge, _topbar_html
+from .widgets import _event_badge, _sidebar_html
 
 
 _SOURCE_TYPE_LABELS = {
@@ -246,8 +246,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         usd = float(row["cost_usd"])
         stats.append(
             '<div class="ev-stat"><div class="k">花费</div>'
-            f'<div class="v">{html.escape(_cny(usd))}</div>'
-            f'<div class="u">≈ ${usd:.2f}</div></div>'
+            f'<div class="v">{html.escape(_cny(usd))}</div></div>'
         )
     if row["api_calls"] is not None:
         stats.append(
@@ -384,7 +383,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         error_section,
     ) if x)
 
-    topbar = _topbar_html("events", conn)
+    sidebar = _sidebar_html("events", conn)
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -394,7 +393,8 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
 <style>{_CSS}</style>
 </head>
 <body>
-{topbar}
+<div class="shell">
+{sidebar}
 <main class="ev-main">
 {head}
 {stats_html}
@@ -402,6 +402,7 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
 {sections}
 </div>
 </main>
+</div>
 </body>
 </html>
 """

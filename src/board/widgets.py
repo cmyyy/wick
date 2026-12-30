@@ -1,4 +1,4 @@
-"""Reusable HTML widgets: pills, tiles, badges, charts, stacked bars."""
+"""Reusable HTML widgets: sidebar, cards, badges, charts, stacked bars."""
 from __future__ import annotations
 
 import html
@@ -50,52 +50,36 @@ _NAV_TABS = (
 )
 
 
-def _topbar_html(active: str, conn=None,
-                 rendered_at: str | None = None) -> str:
-    """Shared sticky topbar: wordmark, page tabs, heartbeat and update time."""
-    tabs = []
+def _sidebar_html(active: str, conn=None,
+                  rendered_at: str | None = None) -> str:
+    """Fixed left sidebar: wordmark, vertical nav, worker status + updated time."""
+    links = []
     for key, label, href in _NAV_TABS:
         current = ' aria-current="page"' if key == active else ""
-        tabs.append(f'<a class="tab"{current} href="{href}">{label}</a>')
+        links.append(f'<a{current} href="{href}">{label}</a>')
     updated = rendered_at or datetime.now().strftime("%H:%M")
-    beat = _heartbeat_pill_html(conn)
+    if conn is None:
+        worker = '<span class="dot bad"></span>worker 未知'
+    elif _worker_alive(conn):
+        worker = '<span class="dot"></span>worker alive'
+    else:
+        worker = '<span class="dot bad"></span>worker STALE'
     return (
-        '<header id="hdr" class="topbar">'
-        '<div class="topbar-inner">'
-        '<span class="brand"><span class="brand-dot"></span>wick</span>'
-        f'<nav class="tabs" aria-label="主导航">{"".join(tabs)}</nav>'
-        '<span class="right">'
-        f'{beat}<span class="updated">更新于 {html.escape(updated)}</span>'
-        '</span>'
+        '<aside id="hdr" class="side">'
+        '<div class="side-brand"><span class="brand-dot"></span>wick</div>'
+        f'<nav class="side-nav" aria-label="主导航">{"".join(links)}</nav>'
+        '<div class="side-foot">'
+        f'<div class="side-worker">{worker}</div>'
+        f'<div class="side-updated">更新于 {html.escape(updated)}</div>'
         '</div>'
-        '</header>'
+        '</aside>'
     )
 
 
-def _heartbeat_pill_html(conn: sqlite3.Connection | None) -> str:
-    if conn is None:
-        return '<span class="pill"><span class="dot bad"></span>worker 未知 · 心跳 未知</span>'
-    import worker
-    try:
-        beat = worker.read_heartbeat(conn)
-    except Exception:  # noqa: BLE001 - the header must still render
-        beat = None
-    if beat is None:
-        return '<span class="pill"><span class="dot bad"></span>worker 未知 · 心跳 未知</span>'
-    age = max(0.0, (datetime.now(timezone.utc) - beat["at"]).total_seconds())
-    alive = age <= worker.HEARTBEAT_STALE
-    dot = "dot" if alive else "dot bad"
-    state = "alive" if alive else "STALE"
-    if age < 60:
-        age_text = f"{age:.0f} 秒"
-    elif age < 3600:
-        age_text = f"{age / 60:.1f} 分钟"
-    else:
-        age_text = f"{age / 3600:.1f} 小时"
-    safe_beat = html.escape(beat["at"].isoformat(), quote=True)
-    return (f'<span class="pill"><span class="{dot}"></span>'
-            f'worker {state} · 心跳 '
-            f'<span data-beat="{safe_beat}">{age_text}</span></span>')
+def _topbar_html(active: str, conn=None,
+                 rendered_at: str | None = None) -> str:
+    """Backwards-compatible alias; the old tab bar is gone."""
+    return _sidebar_html(active, conn, rendered_at)
 
 
 def _ok_age_text(age: float) -> str:
@@ -124,15 +108,19 @@ def _poll_pill_html(conn: sqlite3.Connection | None) -> str:
             f'{html.escape(_ok_age_text(age))}</span></span>')
 
 
-_PHASE_LABELS = {
-    "claim": "领取中",
-    "prompt": "模型处理中",
-    "checks": "跑自检中",
-    "approval": "写审批中",
-}
+# ----------------------------------------------------------------- journey
+
+_JOURNEY_STEPS = (
+    ("claim", "领取"),
+    ("prompt", "执行"),
+    ("checks", "自检"),
+    ("approval", "提 PR"),
+    ("done", "完成"),
+)
+_JOURNEY_KEYS = [key for key, _ in _JOURNEY_STEPS]
 
 
-def _elapsed_text(seconds: float) -> str:
+def _journey_elapsed_text(seconds: float) -> str:
     seconds = max(0.0, seconds)
     if seconds < 60:
         return f"已 {int(seconds)} 秒"
@@ -141,121 +129,117 @@ def _elapsed_text(seconds: float) -> str:
     return f"已 {int(seconds // 3600)} 小时"
 
 
-def _now_html(conn: sqlite3.Connection | None) -> str:
-    """Top-of-main line: what the worker is doing right now, in Chinese.
-
-    Reads meta `worker:phase`; an unknown/missing value, a finished phase, or
-    a stale worker renders nothing (no empty placeholder line). The elapsed
-    time uses `data-since` so tick() can recount it every second without a
-    page reload.
-    """
-    idle = ""
-    if not _worker_alive(conn):
-        return idle
-    import worker
-    try:
-        phase = worker.read_phase(conn)
-    except Exception:  # noqa: BLE001 - a bad row must not blank the page
-        phase = None
-    if phase is None:
-        return idle
-    label = _PHASE_LABELS.get(str(phase["phase"]))
-    if label is None:
-        return idle
-
-    event_id = phase["event_id"]
-    rows = _query(conn, "SELECT source_id, payload FROM events WHERE id = ?",
-                  (event_id,))
-    if rows:
-        source_id = str(rows[0]["source_id"])
-        payload = _detail(rows[0]["payload"])
-        title = str(payload.get("title") or "").strip() or source_id
+def _journey_stepper_html(current_key: str | None) -> str:
+    """Five-step journey track; `current_key` is None for unstarted lanes."""
+    all_done = False
+    if current_key == "done":
+        current_index = len(_JOURNEY_STEPS) - 1
+    elif current_key in _JOURNEY_KEYS:
+        current_index = _JOURNEY_KEYS.index(current_key)
     else:
-        source_id = f"事件 #{event_id}"
-        title = source_id
-    title = _clip(title, 30)
-
-    since = phase["since"]
-    elapsed = max(0.0, (datetime.now(timezone.utc) - since).total_seconds())
-    safe_since = html.escape(since.isoformat(), quote=True)
-    return (
-        '<div class="now">正在处理：'
-        f'{html.escape(source_id)}「{html.escape(title)}」· '
-        f'{html.escape(label)} · '
-        f'<span data-since="{safe_since}" title="{safe_since}">'
-        f'{html.escape(_elapsed_text(elapsed))}</span></div>'
-    )
-
-
-_FLOW_STEPS = (
-    ("claim", "领取"),
-    ("prompt", "修改"),
-    ("checks", "自检"),
-    ("approval", "提 PR"),
-    ("done", "完成"),
-)
-
-
-def _flow_elapsed_text(seconds: float) -> str:
-    seconds = max(0.0, seconds)
-    if seconds < 60:
-        return f"已 {int(seconds)} 秒"
-    if seconds < 3600:
-        return f"已 {seconds / 60:.1f} 分钟"
-    return f"已 {seconds / 3600:.1f} 小时"
-
-
-def _flow_track_html(event_id: int, phase_name: str, since: datetime,
-                     elapsed_text: str) -> str:
-    """One attempt's compact 5-step stepper, with its own header row."""
-    all_done = phase_name == "done"
-    keys = [key for key, _ in _FLOW_STEPS]
-    current_index = keys.index(phase_name) if phase_name in keys else None
+        current_index = None
     parts = []
-    for index, (_key, label) in enumerate(_FLOW_STEPS):
+    for index, (_key, label) in enumerate(_JOURNEY_STEPS):
         if all_done or (current_index is not None and index < current_index):
-            cls = "flow-step done"
+            cls = "jstep done"
         elif current_index is not None and index == current_index:
-            cls = "flow-step current"
+            cls = "jstep current"
         else:
-            cls = "flow-step"
-        current_attr = ' aria-current="step"' if cls == "flow-step current" else ""
+            cls = "jstep"
+        current_attr = ' aria-current="step"' if cls == "jstep current" else ""
         parts.append(
             f'<div class="{cls}"{current_attr}>'
-            '<span class="flow-dot"></span>'
-            f'<span class="flow-label">{html.escape(label)}</span></div>'
+            '<span class="jdot"></span>'
+            f'<span class="jlabel">{html.escape(label)}</span></div>'
         )
-        if index < len(_FLOW_STEPS) - 1:
-            if all_done or (current_index is not None and index < current_index):
-                line_cls = "flow-line done"
-            else:
-                line_cls = "flow-line"
+        if index < len(_JOURNEY_STEPS) - 1:
+            line_cls = ("jline done"
+                        if all_done or (current_index is not None and index < current_index)
+                        else "jline")
             parts.append(f'<span class="{line_cls}" aria-hidden="true"></span>')
+    return "".join(parts)
 
+
+def _event_title(conn, event_id: int) -> tuple[str, str, str]:
+    rows = _query(
+        conn,
+        "SELECT source_type, source_id, payload FROM events WHERE id = ?",
+        (event_id,),
+    )
+    if not rows:
+        return f"事件 #{event_id}", "", ""
+    row = rows[0]
+    payload = _detail(row["payload"])
+    source_type = str(row["source_type"] or "")
+    source_id = str(row["source_id"] or "")
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        title = f"{source_type} {source_id}".strip()
+    return title, source_type, source_id
+
+
+def _journey_lane_running_html(conn, phase: dict, age: float) -> str:
+    event_id = int(phase["event_id"])
+    title, _st, _sid = _event_title(conn, event_id)
+    name = str(phase["phase"])
+    since = phase["since"]
     safe_since = html.escape(since.isoformat(), quote=True)
-    eid = int(event_id)
+    elapsed = _journey_elapsed_text(age)
     return (
-        '<div class="flow-attempt" role="listitem">'
-        '<div class="flow-attempt-head">'
-        f'<a class="flow-event" href="/event?id={eid}">事件 #{eid}</a>'
-        f'<span class="flow-elapsed" data-since="{safe_since}" '
-        f'title="{safe_since}">{html.escape(elapsed_text)}</span>'
+        '<div class="journey-lane">'
+        '<div class="journey-head">'
+        '<span class="journey-badge run">执行中</span>'
+        f'<span class="journey-title" title="{html.escape(title, quote=True)}">'
+        f'{html.escape(title)}</span>'
+        f'<a class="journey-id" href="/event?id={event_id}">#{event_id}</a>'
+        f'<span class="journey-time" data-since="{safe_since}" '
+        f'title="{safe_since}">{html.escape(elapsed)}</span>'
         '</div>'
-        f'<div class="flow-track" role="group" aria-label="事件 #{eid} 流程">'
-        + "".join(parts) +
-        '</div></div>'
+        '<div class="journey-track" role="group" '
+        f'aria-label="事件 #{event_id} 历程">'
+        f'{_journey_stepper_html(name)}'
+        '</div>'
+        '</div>'
     )
 
 
-def _flow_html(conn: sqlite3.Connection | None) -> str:
-    """「流程」card: one live stepper per concurrent attempt (max 3).
+def _journey_lane_pending_html(conn, row) -> str:
+    event_id = int(row["id"])
+    payload = _detail(row["payload"])
+    source_type = str(row["source_type"] or "")
+    source_id = str(row["source_id"] or "")
+    title = str(payload.get("title") or "").strip() or \
+        f"{source_type} {source_id}".strip()
+    due_raw = str(row["due_at"] or "").strip()
+    due = _parse_ts(due_raw)
+    if due_raw and due is not None:
+        due_html = (f'<span class="journey-time">⏰ '
+                    f'{due.astimezone().strftime("%H:%M")}</span>')
+    elif due_raw:
+        due_html = f'<span class="journey-time">⏰ {html.escape(due_raw)}</span>'
+    else:
+        due_html = '<span class="journey-time"></span>'
+    return (
+        '<div class="journey-lane">'
+        '<div class="journey-head">'
+        '<span class="journey-badge pending">待领</span>'
+        f'<span class="journey-title" title="{html.escape(title, quote=True)}">'
+        f'{html.escape(title)}</span>'
+        f'<a class="journey-id" href="/event?id={event_id}">#{event_id}</a>'
+        f'{due_html}'
+        '</div>'
+        '<div class="journey-track" role="group" '
+        f'aria-label="事件 #{event_id} 历程">'
+        f'{_journey_stepper_html(None)}'
+        '</div>'
+        '</div>'
+    )
 
-    Reads meta `worker:phase` as a list (old single-dict values still parse as
-    one). Attempts missing, done-expired, or older than `worker.phase_timeout`
-    are skipped; when none remain the card keeps the one-line 空闲 state.
-    """
-    valid: list[tuple[dict, float]] = []
-    if _worker_alive(conn):
+
+def _journey_html(conn: sqlite3.Connection | None) -> str:
+    """「事件旅程」card: one lane per running attempt and pending event."""
+    running: list[tuple[dict, float]] = []
+    if conn is not None:
         import worker
         try:
             phases = worker.read_phases(conn)
@@ -263,7 +247,7 @@ def _flow_html(conn: sqlite3.Connection | None) -> str:
             phases = []
         for phase in sorted(phases, key=lambda p: p["event_id"]):
             name = str(phase["phase"])
-            if name not in dict(_FLOW_STEPS):
+            if name not in _JOURNEY_KEYS:
                 continue
             since = phase["since"]
             age = max(0.0, (datetime.now(timezone.utc) - since).total_seconds())
@@ -272,69 +256,47 @@ def _flow_html(conn: sqlite3.Connection | None) -> str:
             except Exception:  # noqa: BLE001
                 expired = False
             if not expired:
-                valid.append((phase, age))
-            if len(valid) >= 3:
+                running.append((phase, age))
+            if len(running) >= 3:
                 break
 
-    if not valid:
-        idle_parts = []
-        for index, (_key, label) in enumerate(_FLOW_STEPS):
-            idle_parts.append(
-                '<div class="flow-idle-step">'
-                '<span class="flow-idle-dot"></span>'
-                f'<span class="flow-label">{html.escape(label)}</span></div>'
-            )
-            if index < len(_FLOW_STEPS) - 1:
-                idle_parts.append(
-                    '<span class="flow-idle-line" aria-hidden="true"></span>')
-        return (
-            '<section class="panel" id="flow">\n'
-            '<div class="panel-head flow-head">\n'
-            '<h2>流程</h2>\n'
-            '<span class="flow-meta">空闲</span>\n'
-            '</div>\n'
-            '<div class="body flow-body">\n'
-            '<div class="flow-idle" role="group" '
-            'aria-label="流程空闲：领取 · 修改 · 自检 · 提 PR · 完成">'
-            + "".join(idle_parts) +
-            '</div>\n'
-            '</div>\n'
-            '</section>'
-        )
+    pending_rows = _query(
+        conn,
+        "SELECT id, source_type, source_id, payload, due_at FROM events "
+        "WHERE status='pending' ORDER BY COALESCE(due_at,''), id LIMIT 5",
+    )
+    count_rows = _query(
+        conn,
+        "SELECT COUNT(*) AS c FROM events WHERE status='pending'",
+    )
+    pending_total = int(count_rows[0]["c"]) if count_rows else len(pending_rows)
 
-    tracks = []
-    for phase, age in valid:
-        tracks.append(_flow_track_html(
-            phase["event_id"], str(phase["phase"]), phase["since"],
-            _flow_elapsed_text(age)))
-    if len(valid) == 1:
-        phase, age = valid[0]
-        name = str(phase["phase"])
-        elapsed = _flow_elapsed_text(age)
-        if name == "done":
-            meta = f"事件 #{phase['event_id']} · 完成"
-            track_label = "流程进度：全部完成"
-        else:
-            meta = f"事件 #{phase['event_id']} · {elapsed}"
-            track_label = f"流程进度：当前 {dict(_FLOW_STEPS)[name]}"
+    lanes = []
+    for phase, age in running:
+        lanes.append(_journey_lane_running_html(conn, phase, age))
+    for row in pending_rows:
+        lanes.append(_journey_lane_pending_html(conn, row))
+
+    if running or pending_rows:
+        meta = f"{len(running)} 在跑 · {pending_total} 待领"
     else:
-        meta = f"{len(valid)} 个尝试进行中"
-        track_label = f"流程进度：{len(valid)} 个尝试进行中"
+        meta = "空闲"
+    if lanes:
+        body = f'<div class="journey-lanes">{"".join(lanes)}</div>'
+    else:
+        body = '<p class="empty">无在途事件</p>'
     return (
-        '<section class="panel" id="flow">\n'
-        '<div class="panel-head flow-head">\n'
-        '<h2>流程</h2>\n'
-        f'<span class="flow-meta">{html.escape(meta)}</span>\n'
-        '</div>\n'
-        '<div class="body flow-body">\n'
-        '<div class="flow-tracks" role="list" '
-        f'aria-label="{html.escape(track_label, quote=True)}">'
-        + "".join(tracks) +
-        '</div>\n'
-        '</div>\n'
+        '<section class="card span-12" id="journey">'
+        '<div class="card-head">'
+        '<h2>事件旅程</h2>'
+        f'<span class="journey-meta">{html.escape(meta)}</span>'
+        '</div>'
+        f'{body}'
         '</section>'
     )
 
+
+# ----------------------------------------------------------------- badges
 
 def _event_badge(status: str, approvals: list[tuple[str, dict]],
                  pr_states: dict[str, str] | None = None) -> tuple[str, str]:
@@ -356,7 +318,7 @@ def _event_badge(status: str, approvals: list[tuple[str, dict]],
             return "已关闭", "closed"
         return "已提 PR", "pr"
     if status == "failed":
-        return "失败", "fail"
+        return "执行失败", "fail"
     if status == "running":
         return "进行中", "run"
     if status == "pending":
@@ -471,9 +433,9 @@ def _heat_level(count: int) -> int:
 
 def _pr_heatmap_html(conn: sqlite3.Connection | None,
                      today: date | None = None) -> str:
-    """Last-12-month PR calendar: 53 week columns x 7 weekday rows."""
+    """Last-12-month PR calendar: 52 week columns x 7 weekday rows."""
     today_local = today or datetime.now().astimezone().date()
-    weeks = 53
+    weeks = 52
     grid_end = today_local + timedelta(days=6 - today_local.weekday())
     grid_start = grid_end - timedelta(days=weeks * 7 - 1)
 
@@ -522,23 +484,9 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
                 f'data-tip="{html.escape(tip, quote=True)}"></span>'
             )
 
-    month_labels = []
-    y, m = grid_start.year, grid_start.month
-    last_col = 0
-    while (y, m) <= (today_local.year, today_local.month):
-        first = date(y, m, 1)
-        if first >= grid_start:
-            col = (first - grid_start).days // 7 + 1
-            if col > last_col:
-                month_labels.append(
-                    f'<span class="heat-month" '
-                    f'style="grid-column:{col} / span 1">{m}月</span>'
-                )
-                last_col = col
-        m += 1
-        if m > 12:
-            y, m = y + 1, 1
-
+    month_labels = "".join(
+        f'<span class="heat-month">{m}月</span>' for m in range(1, 13)
+    )
     weekday_labels = "".join(
         f'<span style="grid-row:{index + 1}">{label}</span>'
         for index, label in ((0, "一"), (2, "三"), (4, "五"))
@@ -549,7 +497,7 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
     return (
         '<div class="heat-wrap">'
         f'<div class="heat-cal" style="--weeks:{weeks}">'
-        f'<div class="heat-months" aria-hidden="true">{"".join(month_labels)}</div>'
+        f'<div class="heat-months" aria-hidden="true">{month_labels}</div>'
         '<div class="heat-body-row">'
         f'<div class="heat-weekdays" aria-hidden="true">{weekday_labels}</div>'
         f'<div class="heat-grid">{"".join(cells)}</div>'
@@ -562,109 +510,19 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
     )
 
 
-def _merge_tile_html(conn: sqlite3.Connection | None) -> str:
-    """「待你合 PR」KPI tile: PRs still open per meta `github:pr_states`."""
-    pr_states, fetched_at = _pr_state_data(conn)
-    if fetched_at is None and not pr_states:
-        return ('<div class="tile t-merge" id="merge">'
-                '<a class="tile-link" href="/prs" aria-label="查看全部 PR"></a>'
-                '<div class="k">待你合 PR</div>'
-                '<div class="v">0</div>'
-                '<p class="empty">还没有 PR 状态（等下次 poll）</p>'
-                '<div class="s muted more">查看全部</div></div>')
+# ----------------------------------------------------------------- home cards
 
-    age_html = ""
-    age_text = ""
-    stale = False
-    safe_fetched = ""
-    if fetched_at is not None:
-        age = max(0.0, (datetime.now(timezone.utc) - fetched_at).total_seconds())
-        stale = age > PR_STATES_STALE.total_seconds()
-        age_text = _relative_time(fetched_at) + (" · 可能已旧" if stale else "")
-        cls = "pr-age stale" if stale else "pr-age"
-        safe_fetched = html.escape(fetched_at.isoformat(), quote=True)
-        age_html = (f'<div class="s muted {cls}" data-fetched="{safe_fetched}">'
-                    f'PR 状态更新于 <span class="pr-age-text">'
-                    f'{html.escape(age_text)}</span></div>')
-
-    open_nums = sorted(
-        (int(n) for n, s in pr_states.items() if s == "open" and n.isdigit()),
-        reverse=True,
-    )
-    merged_nums = sorted(
-        (int(n) for n, s in pr_states.items() if s == "merged" and n.isdigit()),
-        reverse=True,
-    )
-
-    repo, known, merged_at = _pr_inventory(conn)
-
-    lines = []
-    for number in open_nums:
-        info = known.get(number, {})
-        url = info.get("url")
-        if not url and repo:
-            url = f"https://github.com/{repo}/pull/{number}"
-        issue_number = info.get("number")
-        title = info.get("title") or ""
-        issue_label = f"issue #{issue_number}" if issue_number is not None else ""
-        what = " ".join(part for part in (issue_label, title) if part).strip()
-        inner = (
-            f'<span class="pr">PR #{number}</span>'
-            + (f'<span class="what"> · {html.escape(what)}</span>' if what else "")
-            + '<span class="wait">等你合</span>'
-        )
-        if url and _HTTP_URL.match(str(url)):
-            lines.append(
-                f'<a class="merge-row" href="{html.escape(str(url), quote=True)}" '
-                f'target="_blank" rel="noopener">{inner}</a>')
-        else:
-            lines.append(f'<div class="merge-row">{inner}</div>')
-
-    latest_merged = ""
-    if merged_nums:
-        timed = [(merged_at[n], n) for n in merged_nums if n in merged_at]
-        if timed:
-            ts, number = max(timed)
-            local = ts.astimezone()
-            today_local = datetime.now().astimezone().date()
-            when = (local.strftime("%H:%M") if local.date() == today_local
-                    else local.strftime("%m-%d"))
-            latest_merged = (f'<div class="s muted">最近合并：PR #{number} · '
-                             f'{when}</div>')
-        else:
-            latest_merged = (f'<div class="s muted">最近合并：PR #{merged_nums[0]}'
-                             '</div>')
-
-    if open_nums:
-        return (
-            '<div class="tile t-merge waiting" id="merge">\n'
-            '<a class="tile-link" href="/prs" aria-label="查看全部 PR"></a>\n'
-            '<div class="k">待你合 PR</div>\n'
-            f'<div class="v">{len(open_nums)}</div>\n'
-            f'{age_html}\n'
-            + "\n".join(lines) + "\n" + latest_merged +
-            '\n<div class="s muted more">查看全部</div>\n</div>'
-        )
-    return (
-        '<div class="tile t-merge" id="merge">\n'
-        '<a class="tile-link" href="/prs" aria-label="查看全部 PR"></a>\n'
-        '<div class="k">待你合 PR</div>\n'
-        '<div class="v">0</div>\n'
-        '<div class="s">PR 都合了</div>\n'
-        f'{age_html}\n'
-        f'{latest_merged}\n'
-        '<div class="s muted more">查看全部</div>\n'
-        '</div>'
-    )
-
-
-def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
+def _spend_card_html(conn: sqlite3.Connection | None) -> str:
     if conn is None:
-        return ('<div class="tile t-spend" id="spend">'
-                '<a class="tile-link" href="/spend" aria-label="查看花费历史"></a>'
-                '<div class="k">今日花费</div>'
-                '<p class="empty">（数据库不存在或无法只读打开）</p>'
-                '<div class="s muted more">查看明细</div></div>')
+        return (
+            '<section class="card hl span-8 row-2" id="spend">'
+            '<div class="card-head"><h2>今日花费</h2>'
+            '<a class="chip-link" href="/spend">明细</a></div>'
+            '<div class="spend-big">¥0.00'
+            '<span class="spend-cap">¥? 上限</span></div>'
+            '<p class="empty">（数据库不存在或无法只读打开）</p>'
+            '</section>'
+        )
     import cli
     import db
     import worker
@@ -716,37 +574,124 @@ def _spend_tile_html(conn: sqlite3.Connection | None) -> str:
     for i, day in enumerate(days):
         x = 0.0 if count <= 1 else i * 260.0 / (count - 1)
         if peak > 0:
-            y = 36.0 - 32.0 * (by_day[day] / peak)
+            y = 36.0 - 30.0 * (by_day[day] / peak)
         else:
             y = 36.0
         points.append((x, y))
-    line_d = "M" + " L".join(f"{x:.1f},{y:.1f}" for x, y in points)
+    line_d = f"M{points[0][0]:.1f},{points[0][1]:.1f}"
+    for i in range(len(points) - 1):
+        p0 = points[i - 1] if i > 0 else points[i]
+        p1 = points[i]
+        p2 = points[i + 1]
+        p3 = points[i + 2] if i + 2 < len(points) else p2
+        c1x = p1[0] + (p2[0] - p0[0]) / 6.0
+        c1y = p1[1] + (p2[1] - p0[1]) / 6.0
+        c2x = p2[0] - (p3[0] - p1[0]) / 6.0
+        c2y = p2[1] - (p3[1] - p1[1]) / 6.0
+        line_d += (f" C{c1x:.1f},{c1y:.1f} {c2x:.1f},{c2y:.1f} "
+                   f"{p2[0]:.1f},{p2[1]:.1f}")
     area_d = line_d + " L260,40 L0,40 Z"
-    last_y = points[-1][1]
+    dots = "".join(
+        f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{3 if i == len(points) - 1 else 2}" '
+        'style="fill:var(--accent)"/>'
+        for i, (x, y) in enumerate(points)
+    )
     svg = (
         '<svg class="spark" viewBox="0 0 260 40" preserveAspectRatio="none">'
         '<defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">'
-        '<stop offset="0" style="stop-color:var(--accent)" stop-opacity=".15"/>'
+        '<stop offset="0" style="stop-color:var(--accent)" stop-opacity=".18"/>'
         '<stop offset="1" style="stop-color:var(--accent)" stop-opacity="0"/>'
         '</linearGradient></defs>'
+        '<line x1="0" y1="2" x2="260" y2="2" stroke="var(--line)" '
+        'stroke-width="1" stroke-dasharray="3 3"/>'
         f'<path d="{area_d}" fill="url(#sg)"/>'
-        f'<path d="{line_d}" fill="none" style="stroke:var(--accent)" stroke-width="1.6"/>'
-        f'<circle cx="260" cy="{last_y:.1f}" r="3" style="fill:var(--accent)"/>'
+        f'<path d="{line_d}" fill="none" style="stroke:var(--accent)" '
+        'stroke-width="1.6"/>'
+        f'{dots}'
         '</svg>'
+        '<div class="spark-axis"><span>7 天前</span><span>今天</span></div>'
     )
     return (
-        '<div class="tile t-spend" id="spend">\n'
-        '<a class="tile-link" href="/spend" aria-label="查看花费历史"></a>\n'
-        '<div class="k">今日花费</div>\n'
-        f'<div class="v">¥{spent * rate:.2f} '
-        f'<span class="u">≈ ${spent:.2f}</span> '
-        f'<span class="u">/ {html.escape(cap_text)} 上限</span></div>\n'
-        f'<div class="progress"><i style="width:{pct:.1f}%"></i></div>\n'
-        f'<div class="s">{calls} 次调用 · {html.escape(tokens)} tokens · '
-        f'近 7 天 ¥{week_cost * rate:.2f}</div>\n'
-        f'{svg}\n'
-        '<div class="s muted more">查看明细</div>\n'
-        '</div>'
+        '<section class="card hl span-8 row-2" id="spend">'
+        '<div class="card-head"><h2>今日花费</h2>'
+        '<a class="chip-link" href="/spend">明细</a></div>'
+        f'<div class="spend-big">¥{spent * rate:.2f}'
+        f'<span class="spend-cap">{html.escape(cap_text)} 上限</span></div>'
+        f'<div class="spend-progress"><i style="width:{pct:.1f}%"></i></div>'
+        f'<div class="spend-meta">{calls} 次调用 · {html.escape(tokens)} tokens · '
+        f'近 7 天 ¥{week_cost * rate:.2f}</div>'
+        f'{svg}'
+        '</section>'
+    )
+
+
+def _merge_card_html(conn: sqlite3.Connection | None) -> str:
+    pr_states, fetched_at = _pr_state_data(conn)
+    if fetched_at is None and not pr_states:
+        return (
+            '<section class="card hl span-4" id="merge">'
+            '<div class="card-head"><h2>待合 PR</h2>'
+            '<a class="chip-link" href="/prs">全部</a></div>'
+            '<div class="kpi-num">0</div>'
+            '<div class="kpi-sub">还没有 PR 状态</div>'
+            '</section>'
+        )
+
+    open_nums = sorted(
+        (int(n) for n, s in pr_states.items() if s == "open" and n.isdigit()),
+        reverse=True,
+    )
+    merged_nums = sorted(
+        (int(n) for n, s in pr_states.items() if s == "merged" and n.isdigit()),
+        reverse=True,
+    )
+    repo, known, merged_at = _pr_inventory(conn)
+
+    lines = []
+    for number in open_nums:
+        info = known.get(number, {})
+        url = info.get("url")
+        if not url and repo:
+            url = f"https://github.com/{repo}/pull/{number}"
+        issue_number = info.get("number")
+        title = info.get("title") or ""
+        issue_label = f"issue #{issue_number}" if issue_number is not None else ""
+        what = " ".join(part for part in (issue_label, title) if part).strip()
+        inner = (
+            f'<span class="pr">PR #{number}</span>'
+            + (f'<span class="what"> · {html.escape(what)}</span>' if what else "")
+            + '<span class="wait">等你合</span>'
+        )
+        if url and _HTTP_URL.match(str(url)):
+            lines.append(
+                f'<a class="merge-row" href="{html.escape(str(url), quote=True)}" '
+                f'target="_blank" rel="noopener">{inner}</a>')
+        else:
+            lines.append(f'<div class="merge-row">{inner}</div>')
+
+    latest_merged = ""
+    if merged_nums:
+        timed = [(merged_at[n], n) for n in merged_nums if n in merged_at]
+        if timed:
+            _ts, number = max(timed)
+            latest_merged = f'<div class="kpi-sub">最近合并 PR #{number}</div>'
+        else:
+            latest_merged = (
+                f'<div class="kpi-sub">最近合并 PR #{merged_nums[0]}</div>')
+    if not latest_merged:
+        latest_merged = '<div class="kpi-sub">暂无合并记录</div>'
+
+    if open_nums:
+        body = "\n".join(lines) + latest_merged
+    else:
+        body = '<div class="kpi-sub">暂无待合 PR</div>' + latest_merged
+    return (
+        '<section class="card hl span-4" id="merge">'
+        '<div class="card-head"><h2>待合 PR</h2>'
+        '<a class="chip-link" href="/prs">全部</a></div>'
+        f'<div class="kpi-num">{len(open_nums)}</div>'
+        f'{body}'
+        '</section>'
     )
 
 
@@ -793,16 +738,9 @@ def _decision_bar_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
-def _decisions_html(conn: sqlite3.Connection | None) -> str:
-    """30-day decision stacked bar: auto / human-approved / rejected counts."""
+def _recent30_card_html(conn: sqlite3.Connection | None) -> str:
+    """「近 30 天」card: decision bar + failed-event count / latest failure."""
     bar = _decision_bar_html(conn)
-    if bar.startswith("<p "):
-        return bar
-    return bar + '<a class="panel-more dec-more" href="/approvals">查看全部</a>'
-
-
-def _failures_html(conn: sqlite3.Connection | None) -> str:
-    """30-day failed-event count plus the newest failure, with a /events link."""
     rows = _query(
         conn,
         "SELECT id, source_id, error, updated_at FROM events "
@@ -815,25 +753,101 @@ def _failures_html(conn: sqlite3.Connection | None) -> str:
         if ts is not None and ts >= cutoff:
             recent_rows.append((row, ts))
     total = len(recent_rows)
-    if total == 0:
-        return '<p class="empty">（暂无失败）</p>'
-    row, ts = recent_rows[0]
-    source = str(row["source_id"] or "").strip()
-    if not source:
-        error = str(row["error"] or "").strip()
-        source = error.splitlines()[0] if error else "（无错误信息）"
-    source = _clip(source, 24)
-    when = ts.astimezone().strftime("%m-%d")
-    recent = (
-        f'<div class="fail-recent" title="{html.escape(source, quote=True)}">'
-        f'最近：{html.escape(when)} {html.escape(source)}</div>'
-    )
+    fail_html = f'<span class="fail-num">{total}</span>'
+    if total:
+        row, ts = recent_rows[0]
+        source = str(row["source_id"] or "").strip()
+        if not source:
+            error = str(row["error"] or "").strip()
+            source = error.splitlines()[0] if error else "（无错误信息）"
+        if "#" in source:
+            source = "#" + source.rsplit("#", 1)[-1]
+        else:
+            source = _clip(source, 24)
+        when = ts.astimezone().strftime("%m-%d")
+        fail_html += (f'<span class="fail-recent">执行失败 · 最近 '
+                     f'{html.escape(when)} {html.escape(source)}</span>')
+    else:
+        fail_html += '<span class="fail-recent">执行失败</span>'
     return (
-        '<div class="fail-stat">'
-        f'<div class="v">{total}</div>'
-        f'{recent}'
-        '<a class="panel-more fail-more" href="/events?st=failed">查看全部</a>'
+        '<section class="card hl span-4" id="decisions">'
+        '<div class="card-head"><h2>近 30 天</h2>'
+        '<a class="chip-link" href="/approvals">审批</a></div>'
+        f'{bar}'
+        f'<div class="fail-stat" id="failures">{fail_html}</div>'
+        '</section>'
+    )
+
+
+_OUTBOX_BADGES = {
+    "sent": ("sent", "投递成功"),
+    "queued": ("queued", "排队中"),
+    "failed": ("failed", "投递失败"),
+    "throttled": ("throttled", "限流"),
+}
+
+
+def _outbox_card_html(conn: sqlite3.Connection | None) -> str:
+    """「发件箱」card: sent/failed chips and newest deliveries."""
+    count_rows = _query(
+        conn,
+        "SELECT status, COUNT(*) AS c FROM deliveries GROUP BY status",
+    )
+    counts = {str(r["status"]): int(r["c"]) for r in count_rows}
+    sent_count = counts.get("sent", 0)
+    failed_count = counts.get("failed", 0)
+    rows = _query(
+        conn,
+        "SELECT id, event_id, body, status, attempts, created_at "
+        "FROM deliveries ORDER BY id DESC LIMIT 5",
+    )
+    if not rows:
+        body = '<p class="empty">还没有投递</p>'
+    else:
+        items = []
+        for row in rows:
+            status = str(row["status"] or "")
+            badge_cls, badge_text = _OUTBOX_BADGES.get(
+                status, ("queued", status or "queued"))
+            raw_body = str(row["body"] or "")
+            created = _parse_ts(row["created_at"])
+            if created is not None:
+                safe_raw = html.escape(str(row["created_at"]), quote=True)
+                when = (
+                    f'<time class="ob-when" datetime="{safe_raw}" data-rel '
+                    f'title="{html.escape(_local_time(row["created_at"]) or str(row["created_at"]), quote=True)}">'
+                    f'{html.escape(_relative_time(created))}</time>'
+                )
+            else:
+                when = '<span class="ob-when">—</span>'
+            if row["event_id"] is not None:
+                event_html = (
+                    f'<a class="ob-event" href="/event?id={row["event_id"]}">'
+                    f'#{row["event_id"]}</a>')
+            else:
+                event_html = '<span class="ob-event"></span>'
+            items.append(
+                '<div class="ob-row">'
+                f'<span class="badge {badge_cls}">{html.escape(badge_text)}</span>'
+                f'<span class="ob-body" title="{html.escape(raw_body, quote=True)}">'
+                f'{html.escape(_clip(raw_body, 120))}</span>'
+                f'{event_html}'
+                f'{when}'
+                '</div>'
+            )
+        body = "\n".join(items)
+    return (
+        '<section class="card span-12" id="outbox">'
+        '<div class="card-head">'
+        '<h2>发件箱</h2>'
+        '<div class="card-chips">'
+        f'<span class="chip-link ok">投递成功 {sent_count}</span>'
+        f'<span class="chip-link bad">投递失败 {failed_count}</span>'
+        '<a class="chip-link" href="/outbox">全部</a>'
         '</div>'
+        '</div>'
+        f'<div class="outbox-list">{body}</div>'
+        '</section>'
     )
 
 
@@ -864,10 +878,11 @@ def _alarm_recovered(conn: sqlite3.Connection | None, row) -> bool:
     return False
 
 
-def _alarm_html(conn: sqlite3.Connection | None) -> str:
+def _alarm_bar_html(conn: sqlite3.Connection | None) -> str:
     row = _latest_alarm(conn)
     if row is None:
-        return '<p class="empty">无</p>'
+        return ('<div class="alarm-bar"><span class="dot"></span>'
+                '<span class="alarm-line">无未恢复告警</span></div>')
     payload = _detail(row["payload"])
     title = str(payload.get("title") or "").strip() or str(row["source_id"])
     raw_ts = str(row["updated_at"])
@@ -876,20 +891,26 @@ def _alarm_html(conn: sqlite3.Connection | None) -> str:
     recovered = _alarm_recovered(conn, row)
     if recovered:
         day = ts.astimezone().strftime("%m-%d") if ts is not None else raw_ts
-        line = f"无未恢复告警 · 上次告警：{title} · {day}"
+        pretty = title.replace("：", "，", 1)
+        line = f"无未恢复告警 · 上次：{pretty}（{day}）"
         return (
-            '<div class="alarm recovered">'
-            f'<div class="alarm-line" title="{html.escape(line, quote=True)}">'
-            f'无未恢复告警 · 上次告警：{html.escape(title)} · '
-            f'{html.escape(day)}</div>'
-            '</div>'
+            '<div class="alarm-bar">'
+            '<span class="dot"></span>'
+            f'<span class="alarm-line" title="{html.escape(line, quote=True)}">'
+            f'{html.escape(line)}</span></div>'
         )
+    line = f"{title} · {when}"
     return (
-        '<div class="alarm open">'
-        f'<div class="alarm-title">{html.escape(title)}</div>'
-        f'<div class="t">{html.escape(when)} · 最近一条</div>'
-        "</div>"
+        '<div class="alarm-bar open">'
+        '<span class="dot bad"></span>'
+        f'<span class="alarm-line" title="{html.escape(line, quote=True)}">'
+        f'{html.escape(line)}</span></div>'
     )
+
+
+def _alarm_html(conn: sqlite3.Connection | None) -> str:
+    """Backwards-compatible alias for the alarm strip content."""
+    return _alarm_bar_html(conn)
 
 
 def _alarm_banner_html(conn: sqlite3.Connection | None) -> str:
@@ -915,154 +936,6 @@ def _alarm_banner_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
-_INBOX_SOURCES = ("github_issue", "manual", "self_alarm")
-
-
-def _inbox_panel_html(conn: sqlite3.Connection | None) -> str:
-    """Pending-queue panel: newest 5 due-first events plus per-source counts."""
-    count_rows = _query(
-        conn,
-        "SELECT source_type, COUNT(*) AS c FROM events "
-        "WHERE status='pending' GROUP BY source_type",
-    )
-    counts = {str(r["source_type"]): int(r["c"]) for r in count_rows}
-    order = list(_INBOX_SOURCES) + sorted(
-        k for k in counts if k not in _INBOX_SOURCES
-    )
-    counts_text = " · ".join(
-        f"{html.escape(src)} {counts.get(src, 0)}" for src in order
-    )
-    rows = _query(
-        conn,
-        "SELECT id, source_type, source_id, payload, due_at, created_at "
-        "FROM events WHERE status='pending' "
-        "ORDER BY COALESCE(due_at,''), id LIMIT 5",
-    )
-    if not rows:
-        body = '<p class="empty">队列空了</p>'
-    else:
-        items = []
-        now = datetime.now(timezone.utc)
-        for row in rows:
-            source = str(row["source_type"] or "")
-            payload = _detail(row["payload"])
-            title = str(payload.get("title") or "").strip() or str(row["source_id"] or "")
-            sub = ""
-            if source == "github_issue":
-                raw_source = str(row["source_id"] or "")
-                number = payload.get("number")
-                if number is None and "#" in raw_source:
-                    number = raw_source.rsplit("#", 1)[-1]
-                if number is not None:
-                    sub = f'<span class="io-sub">issue #{html.escape(str(number))}</span>'
-            created = _parse_ts(row["created_at"])
-            if created is not None:
-                safe_raw = html.escape(str(row["created_at"]), quote=True)
-                enq = (
-                    f'入队 <time datetime="{safe_raw}" data-rel '
-                    f'title="{html.escape(_local_time(row["created_at"]) or str(row["created_at"]), quote=True)}">'
-                    f'{html.escape(_relative_time(created))}</time>'
-                )
-            else:
-                enq = "入队 —"
-            due = _parse_ts(row["due_at"])
-            if due is not None and due > now:
-                due_html = f'<span class="io-due">⏰ {due.astimezone().strftime("%H:%M")}</span>'
-            else:
-                due_html = '<span class="io-due none">—</span>'
-            items.append(
-                f'<a class="io-row" href="/event?id={row["id"]}">'
-                f'<span class="io-id">#{row["id"]}</span>'
-                f'<span class="io-main"><span class="io-title" '
-                f'title="{html.escape(title, quote=True)}">{html.escape(_clip(title, 60))}</span>'
-                f'{sub}</span>'
-                f'<span class="io-when">{enq}</span>'
-                f'{due_html}'
-                '</a>'
-            )
-        body = "\n".join(items)
-    return (
-        '<section class="panel" id="inbox">\n'
-        '<div class="panel-head">\n'
-        '<h2>Inbox · 待领</h2>\n'
-        f'<span class="io-counts">{html.escape(counts_text)}</span>\n'
-        '</div>\n'
-        f'<div class="body">\n{body}\n</div>\n'
-        '</section>'
-    )
-
-
-_OUTBOX_BADGES = {
-    "sent": ("sent", "已发"),
-    "queued": ("queued", "排队"),
-    "failed": ("failed", "失败"),
-    "throttled": ("throttled", "限流"),
-}
-
-
-def _outbox_panel_html(conn: sqlite3.Connection | None) -> str:
-    """Delivery panel: unsent first, newest 5, with status counts."""
-    count_rows = _query(
-        conn,
-        "SELECT status, COUNT(*) AS c FROM deliveries GROUP BY status",
-    )
-    counts = {str(r["status"]): int(r["c"]) for r in count_rows}
-    counts_text = " · ".join(
-        f"{st} {counts.get(st, 0)}" for st in ("sent", "queued", "failed")
-    )
-    if counts.get("throttled"):
-        counts_text += f" · throttled {counts['throttled']}"
-    rows = _query(
-        conn,
-        "SELECT id, event_id, body, status, attempts, created_at "
-        "FROM deliveries ORDER BY (status='sent'), id DESC LIMIT 5",
-    )
-    if not rows:
-        body = '<p class="empty">还没有投递</p>'
-    else:
-        items = []
-        for row in rows:
-            status = str(row["status"] or "")
-            badge_cls, badge_text = _OUTBOX_BADGES.get(
-                status, ("queued", status or "queued"))
-            raw_body = str(row["body"] or "")
-            created = _parse_ts(row["created_at"])
-            if created is not None:
-                safe_raw = html.escape(str(row["created_at"]), quote=True)
-                when = (
-                    f'<time class="io-when" datetime="{safe_raw}" data-rel '
-                    f'title="{html.escape(_local_time(row["created_at"]) or str(row["created_at"]), quote=True)}">'
-                    f'{html.escape(_relative_time(created))}</time>'
-                )
-            else:
-                when = '<span class="io-when">—</span>'
-            event_html = ""
-            if row["event_id"] is not None:
-                event_html = (
-                    f'<a class="io-event" href="/event?id={row["event_id"]}">'
-                    f'#{row["event_id"]}</a>'
-                )
-            items.append(
-                '<div class="io-row outbox-row">'
-                f'<span class="badge {badge_cls}">{html.escape(badge_text)}</span>'
-                f'{when}'
-                f'<span class="io-body" title="{html.escape(raw_body, quote=True)}">'
-                f'{html.escape(_clip(raw_body, 80))}</span>'
-                f'{event_html}'
-                '</div>'
-            )
-        body = "\n".join(items)
-    return (
-        '<section class="panel" id="outbox">\n'
-        '<div class="panel-head">\n'
-        '<h2>Outbox</h2>\n'
-        f'<span class="io-counts">{html.escape(counts_text)}</span>\n'
-        '</div>\n'
-        f'<div class="body">\n{body}\n</div>\n'
-        '</section>'
-    )
-
-
 def _subpage_html(title: str, body: str, head_right: str = "",
                   crumb: bool = False, main_class: str = "",
                   active: str = "", conn=None) -> str:
@@ -1071,7 +944,7 @@ def _subpage_html(title: str, body: str, head_right: str = "",
     if not active:
         active = {"活动": "events", "花费": "spend",
                   "PR": "prs", "审批": "approvals"}.get(title, "")
-    topbar = _topbar_html(active, conn)
+    side = _sidebar_html(active, conn)
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1081,11 +954,13 @@ def _subpage_html(title: str, body: str, head_right: str = "",
 <style>{_CSS}</style>
 </head>
 <body>
-{topbar}
+<div class="shell">
+{side}
 <main{main_attr}>
 <div class="page-head"><h1>{html.escape(title)}</h1>{right}</div>
 {body}
 </main>
+</div>
 </body>
 </html>
 """

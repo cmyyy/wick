@@ -47,7 +47,7 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
     def tile_html(label: str, row) -> str:
         usd = float(row["cost"] or 0)
         return (
-            f'<div class="tile t-spend" title="≈ ${usd:.2f}">'
+            f'<div class="tile t-spend" title="{_cny(usd, rate)}">'
             f'<div class="k">{html.escape(label)}</div>'
             f'<div class="v">{_cny(usd, rate)}</div>'
             '</div>')
