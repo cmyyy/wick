@@ -30,6 +30,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -637,6 +638,18 @@ def _event_worktree(row) -> Path:
     return sandbox.WORKTREE_ROOT / repo_dir.name / branch.replace("/", "-")
 
 
+def _parse_process_lines(text: str) -> list[tuple[int, str]]:
+    pairs = []
+    for line in text.splitlines():
+        head, sep, cmd = line.strip().partition("\t")
+        if not sep:
+            head, sep, cmd = line.strip().partition(" ")
+        if not sep or not head.isdigit():
+            continue
+        pairs.append((int(head), cmd.strip()))
+    return pairs
+
+
 def _process_command_lines() -> list[tuple[int, str]]:
     """(pid, command line) for every process we can read, with no new dependency.
 
@@ -644,6 +657,10 @@ def _process_command_lines() -> list[tuple[int, str]]:
     Windows builds and psutil would be a dependency this repo does not take.
     POSIX: `ps`. Rows without a readable command line (system processes) are
     skipped instead of guessed at.
+
+    #300: a CIM query under load can time out or return nothing. Retrying
+    before reporting "no processes" keeps callers (cancel, the cli selftest)
+    from mistaking a slow WMI response for a vanished process.
     """
     if os.name == "nt":
         # One output line per process: a CommandLine contains the whole prompt,
@@ -657,35 +674,35 @@ Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object
     "$($_.ProcessId)`t$line"
 }
 """
-        try:
-            p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                               capture_output=True, timeout=120)
-        except (OSError, subprocess.SubprocessError):
-            return []  # no listing available: callers treat it as "no match", never a crash
-        raw = p.stdout or b""
-        text = ""
-        for enc in ("utf-8", "gbk", "mbcs"):
+        pairs: list[tuple[int, str]] = []
+        for attempt in range(3):
             try:
-                text = raw.decode(enc)
-                break
-            except (UnicodeDecodeError, LookupError):
-                continue
-    else:
-        try:
-            p = subprocess.run(["ps", "-eww", "-o", "pid=,args="], capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=120)
-        except (OSError, subprocess.SubprocessError):
-            return []
-        text = p.stdout or ""
-    pairs = []
-    for line in text.splitlines():
-        head, sep, cmd = line.strip().partition("\t")
-        if not sep:
-            head, sep, cmd = line.strip().partition(" ")
-        if not sep or not head.isdigit():
-            continue
-        pairs.append((int(head), cmd.strip()))
-    return pairs
+                p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                                    "-Command", script],
+                                   capture_output=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                p = None
+            text = ""
+            if p is not None:
+                raw = p.stdout or b""
+                for enc in ("utf-8", "gbk", "mbcs"):
+                    try:
+                        text = raw.decode(enc)
+                        break
+                    except (UnicodeDecodeError, LookupError):
+                        continue
+            pairs = _parse_process_lines(text)
+            if pairs:
+                return pairs
+            if attempt < 2:
+                time.sleep(1.0)
+        return pairs
+    try:
+        p = subprocess.run(["ps", "-eww", "-o", "pid=,args="], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return _parse_process_lines(p.stdout or "")
 
 
 def _pids_matching(needle: str) -> list[int]:
@@ -1765,9 +1782,13 @@ def _selftest() -> int:
         # die while the row still says running and requeue the cancelled work.
         # A real process carrying the derived worktree path on its command line
         # is spawned, so taskkill /F /T is exercised, not stubbed.
-        run_id, _ = db.enqueue(cconn, "manual", "cancel-running",
-                               {"title": "跑一半要停",
-                                "repo_dir": str(Path(td) / "cancel-repo")})
+        # Unique per selftest process: `_event_worktree` uses repo_dir.name and
+        # the event id/attempt (both constant here), so a shared name made
+        # concurrent selftests kill each other's fake process (#300).
+        run_id, _ = db.enqueue(
+            cconn, "manual", "cancel-running",
+            {"title": "跑一半要停",
+             "repo_dir": str(Path(td) / f"cancel-repo-{os.getpid()}")})
         assert run_id is not None
         cconn.commit()
         crow = db.claim_next(cconn, "cli-cancel")
@@ -1776,8 +1797,11 @@ def _selftest() -> int:
         fake = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
                                  str(wt)])
         try:
-            deadline = time.time() + 30
+            deadline = time.time() + 90
             while fake.pid not in _pids_matching(str(wt)):
+                if fake.poll() is not None:
+                    raise AssertionError(
+                        f"假进程提前退出（{fake.returncode}），命令行里找不到 {wt}")
                 if time.time() > deadline:
                     raise AssertionError(f"假进程的命令行里找不到 {wt}")
                 time.sleep(0.5)
