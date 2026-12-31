@@ -623,8 +623,21 @@ def _checks_line(checks: dict) -> str:
         note = f"；清单取自 worktree：main 的 {checks.get('main_missing', 0)} 项脚本已不存在"
     if checks["all_ok"]:
         return f"{checks['passed']}/{checks['total']} 通过（本机实跑，非 agent 自报{note}）"
-    failed = [r["cmd"] for r in checks["results"] if not r["ok"]]
-    return f"{checks['passed']}/{checks['total']} 通过；失败: {', '.join(failed)}（本机实跑{note}）"
+    # #300: a failed check's last output line is what says WHICH assertion
+    # broke; the script name alone made every flake look identical.
+    failed = []
+    for r in checks["results"]:
+        if r.get("ok"):
+            continue
+        tail = r.get("tail") or []
+        if isinstance(tail, str):
+            tail = [tail]
+        lines = [" ".join(str(line).split()) for line in tail if str(line).strip()]
+        last = lines[-1] if lines else ""
+        if len(last) > 200:
+            last = last[:200] + "…"
+        failed.append(f"{r['cmd']}（{last}）" if last else r["cmd"])
+    return f"{checks['passed']}/{checks['total']} 通过；失败: {'；'.join(failed)}（本机实跑{note}）"
 
 
 def compose_fix_report(payload: dict, text: str, run_error: Exception | None,
@@ -2337,6 +2350,15 @@ def _selftest() -> int:
         assert not checks["all_ok"] and checks["passed"] == total - 1, checks
         assert checks["source"] == "main", checks
         assert "src/db.py" in _checks_line(checks)
+
+        # #300: the report must carry the failed check's last output line so
+        # the next flake is diagnosable from the event error alone.
+        (wt / "src" / "db.py").write_text(
+            "import sys\nprint('AssertionError: 假进程的命令行里找不到 X', file=sys.stderr)\n"
+            "raise SystemExit(1)\n", encoding="utf-8")
+        checks = run_checks(wt)
+        line = _checks_line(checks)
+        assert "src/db.py" in line and "假进程的命令行里找不到 X" in line, line
 
     # #248: the worktree CHECKS parser reads a literal with ast, never exec.
     with tempfile.TemporaryDirectory() as td4:
