@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import re
 from datetime import date, datetime, timedelta, timezone
 
 from .data import (
@@ -354,6 +355,14 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
     sub = source_id
     if "#" in source_id:
         sub = f"issue #{source_id.rsplit('#', 1)[-1]}"
+    else:
+        match = re.match(
+            r"^\d{4}-(\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2})?"
+            r"(?:[+-]\d{2}:\d{2}|Z)?-(.{6})$",
+            source_id,
+        )
+        if match:
+            sub = f"{match.group(1)} {match.group(2)} · {match.group(3)}"
 
     raw_ts = str(row["updated_at"])
     safe_raw = html.escape(raw_ts, quote=True)
@@ -608,29 +617,56 @@ def _spend_card_html(conn: sqlite3.Connection | None) -> str:
     ymax = max(cap, peak)
     if ymax <= 0:
         ymax = 1.0
-    # 7 rounded bars: 8px side padding, 18px bars, 6px gaps, 40px plot.
-    bar_w, gap, base, plot = 18.0, 6.0, 44.0, 40.0
+    # 7 rounded bars across the card width (620x96 viewBox).
+    width, pad_x, base, plot = 620.0, 10.0, 92.0, 88.0
+    slot = (width - 2 * pad_x) / len(days)
+    bar_w = min(44.0, slot * 0.5)
+    peak_day = max(days, key=lambda d: by_day[d]) if peak > 0 else None
     bars_html = []
     for i, day in enumerate(days):
         value = by_day[day]
-        h = max(2.0, plot * value / ymax) if value > 0 else 2.0
-        x = 8.0 + i * (bar_w + gap)
-        fill = "var(--accent)" if day == today_local else "#bfe9e0"
+        ghost = value <= 0
+        h = 6.0 if ghost else max(3.0, plot * value / ymax)
+        x = pad_x + i * slot + (slot - bar_w) / 2
+        center = x + bar_w / 2
+        if ghost:
+            fill = "#e6eaee"
+        elif day == today_local:
+            fill = "var(--accent)"
+        else:
+            fill = "#63cdb8"
         tip = f"{day.strftime('%m-%d')} ¥{value * rate:.2f}"
         bars_html.append(
             f'<rect x="{x:.1f}" y="{base - h:.1f}" width="{bar_w:.1f}" '
             f'height="{h:.1f}" rx="3" style="fill:{fill}" '
             f'title="{html.escape(tip, quote=True)}"/>'
         )
+        if day == peak_day:
+            label_y = max(12.0, base - h - 4.0)
+            bars_html.append(
+                f'<text x="{center:.1f}" y="{label_y:.1f}" '
+                'text-anchor="middle" font-size="12" '
+                f'style="fill:var(--muted)">¥{peak * rate:.2f}</text>'
+            )
     cap_y = base - plot * (cap / ymax) if cap > 0 else base
+    axis_ticks = []
+    for i, day in enumerate(days):
+        if i == 0:
+            label = "7 天前"
+        elif i == len(days) - 1:
+            label = "今天"
+        else:
+            label = day.strftime("%m-%d")
+        axis_ticks.append(f"<span>{html.escape(label)}</span>")
     svg = (
-        '<svg class="spark" viewBox="0 0 178 46" role="img" '
+        '<svg class="spark" viewBox="0 0 620 96" role="img" '
         'aria-label="近 7 天花费">'
-        f'<line x1="8" y1="{cap_y:.1f}" x2="170" y2="{cap_y:.1f}" '
+        f'<line x1="{pad_x:.0f}" y1="{cap_y:.1f}" '
+        f'x2="{width - pad_x:.0f}" y2="{cap_y:.1f}" '
         'stroke="var(--line)" stroke-width="1" stroke-dasharray="3 3"/>'
         f'{"".join(bars_html)}'
         '</svg>'
-        '<div class="spark-axis"><span>7 天前</span><span>今天</span></div>'
+        f'<div class="spark-axis">{"".join(axis_ticks)}</div>'
     )
     return (
         '<section class="card hl span-8 row-2" id="spend">'
