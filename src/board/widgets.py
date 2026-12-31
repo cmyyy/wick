@@ -496,7 +496,39 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
     legend_cells = "".join(
         f'<span class="heat-cell lv{i}"></span>' for i in range(5)
     )
+    # Curve view: the same daily counts over the last 365 days.
+    curve_days = [today_local - timedelta(days=i) for i in range(364, -1, -1)]
+    curve_vals = [counts.get(day, 0) for day in curve_days]
+    cmax = max(curve_vals) if curve_vals else 0
+    if cmax <= 0:
+        cmax = 1
+    cw, ctop, cbase = 520.0, 4.0, 76.0
+    pts = []
+    for i, val in enumerate(curve_vals):
+        x = i * cw / (len(curve_vals) - 1)
+        y = cbase - (cbase - ctop) * (val / cmax)
+        pts.append(f"{x:.1f},{y:.1f}")
+    line_points = " ".join(pts)
+    area_points = line_points + f" {cw:.1f},{cbase:.1f} 0,{cbase:.1f}"
+    curve_axis = "".join(f"<span>{m}月</span>" for m in range(1, 13))
+    curve = (
+        '<div class="pr-curve" id="pr-curve" hidden>'
+        '<svg class="pr-curve-svg" viewBox="0 0 520 80" '
+        'preserveAspectRatio="none" role="img" aria-label="每日 PR 曲线">'
+        '<defs><linearGradient id="pr-curve-g" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0" stop-color="#0d9488" stop-opacity=".22"/>'
+        '<stop offset="1" stop-color="#0d9488" stop-opacity="0"/>'
+        '</linearGradient></defs>'
+        f'<polygon points="{area_points}" fill="url(#pr-curve-g)"/>'
+        f'<polyline points="{line_points}" '
+        'style="stroke:var(--accent);stroke-width:2;fill:none" '
+        'vector-effect="non-scaling-stroke"/>'
+        '</svg>'
+        f'<div class="pr-curve-axis" aria-hidden="true">{curve_axis}</div>'
+        '</div>'
+    )
     return (
+        '<div class="pr-view" id="pr-heat">'
         '<div class="heat-wrap">'
         f'<div class="heat-cal" style="--weeks:{weeks}">'
         f'<div class="heat-months" aria-hidden="true">{month_labels}</div>'
@@ -509,6 +541,8 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         '<div class="heat-side">'
         f'<div class="heat-legend">少 {legend_cells} 多</div>'
         '</div>'
+        '</div>'
+        f'{curve}'
     )
 
 
@@ -571,45 +605,30 @@ def _spend_card_html(conn: sqlite3.Connection | None) -> str:
         if day in day_set:
             by_day[day] += float(row["cost_usd"] or 0)
     peak = max(by_day.values()) if by_day else 0.0
-    points = []
-    count = len(days)
+    ymax = max(cap, peak)
+    if ymax <= 0:
+        ymax = 1.0
+    # 7 rounded bars: 8px side padding, 18px bars, 6px gaps, 40px plot.
+    bar_w, gap, base, plot = 18.0, 6.0, 44.0, 40.0
+    bars_html = []
     for i, day in enumerate(days):
-        x = 0.0 if count <= 1 else i * 260.0 / (count - 1)
-        if peak > 0:
-            y = 36.0 - 30.0 * (by_day[day] / peak)
-        else:
-            y = 36.0
-        points.append((x, y))
-    line_d = f"M{points[0][0]:.1f},{points[0][1]:.1f}"
-    for i in range(len(points) - 1):
-        p0 = points[i - 1] if i > 0 else points[i]
-        p1 = points[i]
-        p2 = points[i + 1]
-        p3 = points[i + 2] if i + 2 < len(points) else p2
-        c1x = p1[0] + (p2[0] - p0[0]) / 6.0
-        c1y = p1[1] + (p2[1] - p0[1]) / 6.0
-        c2x = p2[0] - (p3[0] - p1[0]) / 6.0
-        c2y = p2[1] - (p3[1] - p1[1]) / 6.0
-        line_d += (f" C{c1x:.1f},{c1y:.1f} {c2x:.1f},{c2y:.1f} "
-                   f"{p2[0]:.1f},{p2[1]:.1f}")
-    area_d = line_d + " L260,40 L0,40 Z"
-    dots = "".join(
-        f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{3 if i == len(points) - 1 else 2}" '
-        'style="fill:var(--accent)"/>'
-        for i, (x, y) in enumerate(points)
-    )
+        value = by_day[day]
+        h = max(2.0, plot * value / ymax) if value > 0 else 2.0
+        x = 8.0 + i * (bar_w + gap)
+        fill = "var(--accent)" if day == today_local else "#bfe9e0"
+        tip = f"{day.strftime('%m-%d')} ¥{value * rate:.2f}"
+        bars_html.append(
+            f'<rect x="{x:.1f}" y="{base - h:.1f}" width="{bar_w:.1f}" '
+            f'height="{h:.1f}" rx="3" style="fill:{fill}" '
+            f'title="{html.escape(tip, quote=True)}"/>'
+        )
+    cap_y = base - plot * (cap / ymax) if cap > 0 else base
     svg = (
-        '<svg class="spark" viewBox="0 0 260 40" preserveAspectRatio="none">'
-        '<defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">'
-        '<stop offset="0" style="stop-color:var(--accent)" stop-opacity=".18"/>'
-        '<stop offset="1" style="stop-color:var(--accent)" stop-opacity="0"/>'
-        '</linearGradient></defs>'
-        '<line x1="0" y1="2" x2="260" y2="2" stroke="var(--line)" '
-        'stroke-width="1" stroke-dasharray="3 3"/>'
-        f'<path d="{area_d}" fill="url(#sg)"/>'
-        f'<path d="{line_d}" fill="none" style="stroke:var(--accent)" '
-        'stroke-width="1.6"/>'
-        f'{dots}'
+        '<svg class="spark" viewBox="0 0 178 46" role="img" '
+        'aria-label="近 7 天花费">'
+        f'<line x1="8" y1="{cap_y:.1f}" x2="170" y2="{cap_y:.1f}" '
+        'stroke="var(--line)" stroke-width="1" stroke-dasharray="3 3"/>'
+        f'{"".join(bars_html)}'
         '</svg>'
         '<div class="spark-axis"><span>7 天前</span><span>今天</span></div>'
     )

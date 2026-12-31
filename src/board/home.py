@@ -53,7 +53,11 @@ def render_page(db_path: Path | str, month: str | None = None,
     )
     heatmap_card = (
         '<section class="card span-12" id="heatmap">\n'
-        '<div class="card-head"><h2>每日 PR</h2></div>\n'
+        '<div class="card-head"><h2>每日 PR</h2>'
+        '<div class="card-chips">'
+        '<button class="seg-btn" data-view="heat" aria-pressed="true">热力图</button>'
+        '<button class="seg-btn" data-view="line" aria-pressed="false">曲线</button>'
+        '</div></div>\n'
         f'<div class="body heat-body">\n{heatmap}\n</div>\n'
         '</section>'
     )

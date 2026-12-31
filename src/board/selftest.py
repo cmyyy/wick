@@ -114,6 +114,15 @@ def _selftest() -> int:
             assert ".dec-seg.reject{background:var(--bad)}" in _CSS
             assert "@keyframes update-flash" in _CSS
             assert "radial-gradient" not in _CSS and "linear-gradient" not in _CSS
+            # #296: one font scale, one sans variable, no 土黄 left.
+            sizes = {float(s) for s in re.findall(r"font-size:([\d.]+)px", _CSS)}
+            assert sizes <= {12, 13, 14, 18, 24, 28}, sizes
+            assert 'font-family:"Segoe UI"' not in _CSS
+            for gone_color in ("b45309", "fef3c7", "92400e", "fff4e0",
+                               "180, 83, 9", "180,83,9", "--warn"):
+                assert gone_color not in _CSS, gone_color
+            row_css = [line for line in _CSS.splitlines() if line.startswith(".row{")]
+            assert row_css and "max-content" in row_css[0], row_css
             board_dir = Path(__file__).resolve().parent
             old_purple = ("#" + "5b5bd6", "#" + "4f4fc9")
             for src in board_dir.glob("*.py"):
@@ -323,8 +332,11 @@ def _selftest() -> int:
             assert 'class="chip-link" href="/events">全部 34</a>' in data_html
             assert 'class="chip-link" href="/outbox">全部</a>' in data_html
             assert "查看明细" not in data_html
-            assert data_html.count('<svg') == 1
-            assert data_html.count('<circle ') == 7
+            assert data_html.count('<svg') == 2
+            assert data_html.count('<rect ') == 7
+            assert 'data-view="line"' in data_html
+            assert 'id="pr-curve"' in data_html
+            assert 'id="pr-heat"' in data_html
             svg_block = data_html.split('<svg class="spark"', 1)[1].split("</svg>", 1)[0]
             assert "上限" not in svg_block, svg_block
             assert 'class="alarm-bar"' in data_html
@@ -859,7 +871,9 @@ def _selftest() -> int:
             assert "http-equiv=\"refresh\"" not in low
             assert "30 秒" not in data_html
             assert low.count("<script") == 1 and "</script>" in low
-            assert "<form" not in low and "<button" not in low
+            # #296: the only buttons allowed are the read-only view toggles.
+            btnless = re.sub(r'<button class="seg-btn"[^>]*>', "", low)
+            assert "<form" not in low and "<button" not in btnless
             assert "radial-gradient" not in low
             assert 'classList.add("flash")' in data_html
             assert 'id="hdr"' in data_html and 'id="main"' in data_html
