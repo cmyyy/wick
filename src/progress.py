@@ -77,6 +77,9 @@ REPORT_CHARS = 2000  # analysis report kept per round
 PATCH_LINES = 100    # lines of the previous round's patch kept per round
 PAST_DELIVERIES = 20   # already-delivered messages injected into a prompt
 DELIVERY_CHARS = 100   # of each one's body: the first line only (#148)
+# Daily digests (outbox.digest_message) start with this line and carry only a
+# title, no content: they must not take up the "already said it" slots (#302).
+DIGEST_PREFIX = "[wick] 进展摘要"
 
 
 def _dir(env: Mapping[str, str] | None = None) -> Path:
@@ -415,16 +418,19 @@ def past_deliveries(conn, limit: int = PAST_DELIVERIES) -> list[dict]:
     `sent` only, and ordered by the send clock rather than the id: a throttled
     row was never delivered (counting it as "already said" would suppress a
     notice the user never got), and a retried row is sent long after it was
-    queued. Never raises -- a prompt that cannot read history reads as one with
-    no history, which is exactly the case before the first delivery.
+    queued. Digest summaries (`[wick] 进展摘要…`, one title line, no content)
+    are filtered out in SQL so they cannot eat the limit (#302). Never raises
+    -- a prompt that cannot read history reads as one with no history, which
+    is exactly the case before the first delivery.
     """
     if conn is None or limit <= 0:
         return []
     try:
         rows = conn.execute(
             "SELECT body, COALESCE(sent_at, created_at) AS at FROM deliveries "
-            "WHERE status='sent' ORDER BY at DESC, id DESC LIMIT ?",
-            (int(limit),),
+            "WHERE status='sent' AND body NOT LIKE ? "
+            "ORDER BY at DESC, id DESC LIMIT ?",
+            (DIGEST_PREFIX + "%", int(limit)),
         ).fetchall()
     except sqlite3.Error:
         return []
@@ -589,12 +595,20 @@ def _selftest() -> int:
             d4 = dbmod.add_delivery(dconn, None, "更早发出，但 id 更大")
             dconn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
                           ("2026-12-06T01:00:00+00:00", d4))
+            # #302: digest summaries (event_id NULL, body starts with the digest
+            # title) are sent but carry no content -- they must not get in.
+            dg = dbmod.add_delivery(dconn, None, "[wick] 进展摘要：2 件\n- cmyyy/wick#1 · 已提 PR")
+            dconn.execute("UPDATE deliveries SET status='sent', sent_at=? WHERE id=?",
+                          ("2026-12-07T09:30:00+00:00", dg))
             dconn.commit()
             got = past_deliveries(dconn)
             assert [r["line"] for r in got] == [
                 "已提 PR #139（README 三处）",
                 "已提 PR #121（cancel 子命令）",
                 "更早发出，但 id 更大"], got
+            assert not any("进展摘要" in r["line"] for r in got), \
+                f"摘要行进了「别重复报」{got}"
+            assert len(past_deliveries(dconn, limit=2)) == 2, "摘要行占掉了限额"
             assert not any("详细" in r["line"] or "正文" in r["line"] for r in got), \
                 f"正文第二段进了 prompt：{got}"
             assert "还在队列里" not in "".join(r["line"] for r in got), \
@@ -671,7 +685,7 @@ def _selftest() -> int:
 
     print("progress.py selftest OK: 任务 id 映射 / 追加不覆盖 / 索引只在途 / 尾部截断 / "
           "只带本任务 / 缺文件降级 / 坏索引与坏进度文件降级 / 写入 fence / 索引按 ts 比较 / "
-          "已投递摘要只取 sent 首行、按发送时间倒序、限额 / notes 首行摘要 / 归档旧 progress 与清理过期索引")
+          "已投递摘要只取 sent 首行、按发送时间倒序、限额、不含摘要行 / notes 首行摘要 / 归档旧 progress 与清理过期索引")
     return 0
 
 
