@@ -18,7 +18,7 @@ from .prs import render_prs_page
 from .server import BoardServer
 from .spend import render_spend_page
 from .theme import _CSS
-from .widgets import _NAV_TABS, _event_badge, _pr_heatmap_html
+from .widgets import _NAV_TABS, _event_badge, _pr_heatmap_html, _progress_row_html
 
 
 def _selftest() -> int:
@@ -122,7 +122,21 @@ def _selftest() -> int:
                                "180, 83, 9", "180,83,9", "--warn"):
                 assert gone_color not in _CSS, gone_color
             row_css = [line for line in _CSS.splitlines() if line.startswith(".row{")]
-            assert row_css and "max-content" in row_css[0], row_css
+            assert row_css and "96px 88px minmax(0,1fr) 88px" in row_css[0], row_css
+            assert ".row .sub.issue{" in _CSS
+            assert "overflow:hidden;text-overflow:ellipsis;min-width:0" in _CSS
+            for rule in (
+                ".badge.done{color:#12683a;background:#e6f5ec}",
+                ".badge.fail{color:#a51f1f;background:#fbeaea}",
+                ".badge.pr{color:#0b5f8a;background:#e4f1fb}",
+                ".badge.wait{color:#0b5f8a;background:#e4f1fb}",
+                ".badge.merged{color:#43536b;background:#eef2f6}",
+                ".badge.closed{color:#66768c;background:#f3f5f8}",
+            ):
+                assert rule in _CSS, rule
+            for line in _CSS.splitlines():
+                if re.search(r"\.badge(?=[.{ :,])", line):
+                    assert "border:1px" not in line, line
             board_dir = Path(__file__).resolve().parent
             old_purple = ("#" + "5b5bd6", "#" + "4f4fc9")
             for src in board_dir.glob("*.py"):
@@ -339,6 +353,15 @@ def _selftest() -> int:
             assert 'id="pr-heat"' in data_html
             svg_block = data_html.split('<svg class="spark"', 1)[1].split("</svg>", 1)[0]
             assert "上限" not in svg_block, svg_block
+            assert 'viewBox="0 0 620 96"' in svg_block, svg_block
+            assert svg_block.count("<rect ") == 7, svg_block
+            assert "今天" in data_html.split('class="spark-axis"', 1)[1][:400]
+            manual_row = _progress_row_html({
+                "id": 0, "source_id": "2026-12-31T14:34:23+00:00-0378ea",
+                "payload": "{}", "status": "done",
+                "updated_at": "2026-12-31T14:34:23+00:00",
+            }, [], {})
+            assert "12-31 14:34 · 0378ea" in manual_row, manual_row
             assert 'class="alarm-bar"' in data_html
             assert 'class="alarm-bar open"' not in data_html
             assert 'class="journey-badge pending">待领</span>' in data_html
