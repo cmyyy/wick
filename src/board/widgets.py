@@ -343,13 +343,13 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
         url = _pr_url(detail)
         if url:
             break
+    pr_html = ""
     if url:
         match = _PR_NUMBER.search(url)
         anchor = f"PR #{match.group(1)}" if match else "PR"
         safe_url = html.escape(url, quote=True)
-        pr_html = f'<span class="pr" title="{safe_url}">{html.escape(anchor)}</span>'
-    else:
-        pr_html = '<span class="pr none">—</span>'
+        pr_html = (f'<a class="pr" href="{safe_url}" title="{safe_url}" '
+                   f'target="_blank" rel="noopener">{html.escape(anchor)}</a>')
 
     sub = source_id
     if "#" in source_id:
@@ -371,14 +371,16 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
     if str(row["status"]) == "failed":
         row_cls += " failed"
     return (
-        f'<a class="{row_cls}" href="/event?id={row["id"]}">'
+        f'<div class="{row_cls}">'
         f'<span><span class="badge {badge_cls}">{html.escape(badge_text)}</span></span>'
-        f'<span><div class="title" title="{html.escape(title, quote=True)}">'
-        f'{html.escape(title)}</div>'
-        f'<div class="sub">{html.escape(sub)}</div></span>'
-        f'{pr_html}'
+        f'<span class="sub issue">{html.escape(sub)}</span>'
+        f'<span class="row-mid">'
+        f'<a class="row-title" href="/event?id={row["id"]}" '
+        f'title="{html.escape(title, quote=True)}">'
+        f'<span class="title">{html.escape(title)}</span></a>'
+        f'{pr_html}</span>'
         f"{time_html}"
-        "</a>"
+        "</div>"
     )
 
 
@@ -936,11 +938,38 @@ def _alarm_banner_html(conn: sqlite3.Connection | None) -> str:
     )
 
 
+def _event_lnode_stepper_html(current_key: str | None,
+                             all_done: bool = False) -> str:
+    """Five-step event journey stepper for the /event detail page."""
+    if current_key in _JOURNEY_KEYS:
+        current_index = _JOURNEY_KEYS.index(current_key)
+    else:
+        current_index = None
+    parts = []
+    for index, (_key, label) in enumerate(_JOURNEY_STEPS):
+        if all_done or (current_index is not None and index < current_index):
+            cls = "lnode done"
+        elif current_index is not None and index == current_index:
+            cls = "lnode current"
+        else:
+            cls = "lnode"
+        current_attr = ' aria-current="step"' if cls == "lnode current" else ""
+        parts.append(
+            f'<div class="{cls}"{current_attr}>'
+            '<span class="jdot"></span>'
+            f'<span class="jlabel">{html.escape(label)}</span></div>'
+        )
+        if index < len(_JOURNEY_STEPS) - 1:
+            line_cls = ("jline done"
+                        if all_done or (current_index is not None and index < current_index)
+                        else "jline")
+            parts.append(f'<span class="{line_cls}" aria-hidden="true"></span>')
+    return "".join(parts)
+
+
 def _subpage_html(title: str, body: str, head_right: str = "",
                   crumb: bool = False, main_class: str = "",
                   active: str = "", conn=None) -> str:
-    right = f'<span class="s">{head_right}</span>' if head_right else ""
-    main_attr = f' class="{main_class}"' if main_class else ""
     if not active:
         active = {"活动": "events", "花费": "spend",
                   "PR": "prs", "审批": "approvals"}.get(title, "")
@@ -956,8 +985,7 @@ def _subpage_html(title: str, body: str, head_right: str = "",
 <body>
 <div class="shell">
 {side}
-<main{main_attr}>
-<div class="page-head"><h1>{html.escape(title)}</h1>{right}</div>
+<main class="bento">
 {body}
 </main>
 </div>

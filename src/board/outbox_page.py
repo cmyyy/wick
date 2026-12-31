@@ -1,4 +1,4 @@
-"""`/outbox` page: recent deliveries with status filters."""
+"""`/outbox` page: recent deliveries with status filters and pagination."""
 from __future__ import annotations
 
 import html
@@ -7,38 +7,63 @@ from pathlib import Path
 
 from .data import _query, connect_ro
 from .fmt import _local_time, _parse_ts, _relative_time
-from .widgets import _OUTBOX_BADGES, _subpage_html
+from .widgets import _OUTBOX_BADGES, _ghost_button_html, _subpage_html
 
+OUTBOX_PAGE_SIZE = 20
 OUTBOX_FILTERS = (
     ("all", "全部"),
     ("sent", "投递成功"),
     ("failed", "投递失败"),
-    ("queued", "queued"),
+    ("queued", "排队中"),
 )
 OUTBOX_FILTER_KEYS = {key for key, _ in OUTBOX_FILTERS}
 
 
-def _outbox_page_html(conn: sqlite3.Connection | None, st: str = "all") -> str:
+def _outbox_page_html(conn: sqlite3.Connection | None, st: str = "all",
+                      page: int = 1) -> str:
     if st not in OUTBOX_FILTER_KEYS:
         st = "all"
-    sql = (
-        "SELECT id, event_id, body, status, attempts, created_at, sent_at "
-        "FROM deliveries "
-    )
+    if page < 1:
+        page = 1
+    where = ""
     params: tuple = ()
     if st != "all":
-        sql += "WHERE status = ? "
+        where = "WHERE status = ? "
         params = (st,)
-    sql += "ORDER BY id DESC LIMIT 50"
-    rows = _query(conn, sql, params)
+    count_rows = _query(
+        conn, f"SELECT COUNT(*) AS c FROM deliveries {where}", params)
+    total = int(count_rows[0]["c"]) if count_rows else 0
+    pages = max(1, (total + OUTBOX_PAGE_SIZE - 1) // OUTBOX_PAGE_SIZE)
+    if page > pages:
+        page = pages
+    offset = (page - 1) * OUTBOX_PAGE_SIZE
+    rows = _query(
+        conn,
+        "SELECT id, event_id, body, status, attempts, created_at, sent_at "
+        f"FROM deliveries {where}ORDER BY id DESC LIMIT ? OFFSET ?",
+        params + (OUTBOX_PAGE_SIZE, offset),
+    )
 
     chips = "\n".join(
         '<a' + (' class="on"' if key == st else '')
         + f' href="/outbox?st={key}">{label}</a>'
         for key, label in OUTBOX_FILTERS
     )
+    prev_html = _ghost_button_html(
+        "上一页",
+        f"/outbox?st={st}&page={page - 1}" if page > 1 else None,
+    )
+    next_html = _ghost_button_html(
+        "下一页",
+        f"/outbox?st={st}&page={page + 1}" if page < pages else None,
+    )
+    pager_html = (
+        f'<span class="events-meta">共 {total} 条 · 第 {page} / {pages} 页</span>'
+        f'<span class="pager">{prev_html}{next_html}</span>'
+    )
+
     if not rows:
-        list_html = '<p class="empty">没有符合条件的投递</p>'
+        list_html = '<p class="empty">无投递</p>'
     else:
         items = []
         for row in rows:
@@ -47,7 +72,7 @@ def _outbox_page_html(conn: sqlite3.Connection | None, st: str = "all") -> str:
                 status, ("queued", status or "queued"))
             attempts = int(row["attempts"] or 0)
             attempts_html = (f'<span class="ob-attempts">×{attempts}</span>'
-                             if attempts > 1 else '<span></span>')
+                             if attempts > 1 else "")
             created = _parse_ts(row["created_at"])
             if created is not None:
                 safe_raw = html.escape(str(row["created_at"]), quote=True)
@@ -57,7 +82,7 @@ def _outbox_page_html(conn: sqlite3.Connection | None, st: str = "all") -> str:
                     f'{html.escape(_relative_time(created))}</time>'
                 )
             else:
-                when = '<span class="ob-time">—</span>'
+                when = '<span class="ob-time"></span>'
             raw_body = str(row["body"] or "")
             if row["event_id"] is not None:
                 event_html = (
@@ -66,31 +91,35 @@ def _outbox_page_html(conn: sqlite3.Connection | None, st: str = "all") -> str:
             else:
                 event_html = '<span class="ob-event"></span>'
             inner = (
+                '<span class="ob-badge-wrap">'
                 f'<span class="badge {badge_cls}">{html.escape(badge_text)}</span>'
-                f'{when}'
-                f'{attempts_html}'
+                f'{attempts_html}</span>'
                 f'<span class="ob-body" title="{html.escape(raw_body, quote=True)}">'
                 f'{html.escape(raw_body)}</span>'
                 f'{event_html}'
+                f'{when}'
             )
             items.append(f'<div class="outbox-row">{inner}</div>')
         list_html = "\n".join(items)
 
     body = (
-        '<div class="stack">'
-        f'<div class="chips">{chips}</div>'
-        '<section class="panel"><div class="body">'
-        f'{list_html}'
-        '</div></section>'
+        '<section class="card span-12" id="outbox-list">'
+        '<div class="card-head">'
+        '<h2>发件箱</h2>'
+        f'<div class="card-chips chips">{chips}</div>'
+        f'<div class="events-bar">{pager_html}</div>'
         '</div>'
+        f'<div class="body">{list_html}</div>'
+        '</section>'
     )
     return _subpage_html("发件箱", body, active="", conn=conn)
 
 
-def render_outbox_page(db_path: Path | str, st: str = "all") -> str:
+def render_outbox_page(db_path: Path | str, st: str = "all",
+                       page: int = 1) -> str:
     conn = connect_ro(Path(db_path))
     try:
-        return _outbox_page_html(conn, st)
+        return _outbox_page_html(conn, st, page)
     finally:
         if conn is not None:
             conn.close()

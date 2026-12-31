@@ -47,10 +47,10 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
     def tile_html(label: str, row) -> str:
         usd = float(row["cost"] or 0)
         return (
-            f'<div class="tile t-spend" title="{_cny(usd, rate)}">'
+            f'<section class="card span-3 t-spend" title="{_cny(usd, rate)}">'
             f'<div class="k">{html.escape(label)}</div>'
             f'<div class="v">{_cny(usd, rate)}</div>'
-            '</div>')
+            '</section>')
 
     daily_avg = {"cost": float(month["cost"] or 0) / 30}
     summary_body = "".join((
@@ -149,7 +149,7 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             '</table>'
             f'<p class="spend-note">仅显示有花费的 {len(daily_rows)} 天</p>')
     else:
-        daily_body = '<p class="empty">（最近窗口内暂无花费）</p>'
+        daily_body = '<p class="empty">无记录</p>'
 
     top_rows = _query(
         conn,
@@ -178,24 +178,28 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         else:
             top_html.append(f'<div class="spend-top-row">{cells}</div>')
     top_body = "\n".join(top_html) if top_html else \
-        '<p class="empty">（暂无花费记录）</p>'
+        '<p class="empty">无记录</p>'
 
     chips = "".join(
         '<a' + (' class="on"' if d == days else '')
         + f' href="/spend?days={d}">{d} 天</a>'
         for d in (7, 30, 90))
     range_text = f"{day_list[0]:%m-%d} ~ {day_list[-1]:%m-%d}"
+    budget_card = (f'<section class="card span-12">{budget_note}</section>'
+                   if budget_note else "")
     body = (
-        '<div class="stack">'
-        f'<div class="spend-top"><div class="chips spend-chips">{chips}</div>'
+        f'{budget_card}'
+        f'{summary_body}'
+        '<section class="card span-12" id="spend-daily">'
+        '<div class="card-head">'
+        f'<h2>每日花费 · 近 {days} 天</h2>'
+        f'<div class="card-chips"><div class="chips spend-chips">{chips}</div>'
         f'<span class="spend-range">{range_text}</span></div>'
-        f'{budget_note}'
-        f'<div class="tiles spend-tiles">{summary_body}</div>'
-        f'<section class="panel"><h2>每日花费 · 近 {days} 天</h2>'
-        f'<div class="body">{chart_html}{daily_body}</div></section>'
-        '<section class="panel"><h2>最贵 10 个事件</h2>'
-        f'<div class="body">{top_body}</div></section>'
         '</div>'
+        f'<div class="body">{chart_html}{daily_body}</div></section>'
+        '<section class="card span-12" id="spend-top">'
+        '<div class="card-head"><h2>最贵 10 个事件</h2></div>'
+        f'<div class="body">{top_body}</div></section>'
     )
     return _subpage_html("花费", body, active="spend", conn=conn)
 

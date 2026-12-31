@@ -6,9 +6,13 @@ import re
 from pathlib import Path
 
 from .data import _PR_NUMBER, _detail, _pr_state_data, _pr_url, _query, connect_ro
-from .fmt import _cny, _http_url, _parse_ts
+from .fmt import _cny, _http_url, _parse_ts, _relative_time
 from .theme import _CSS
-from .widgets import _event_badge, _sidebar_html
+from .widgets import (
+    _event_badge,
+    _event_lnode_stepper_html,
+    _sidebar_html,
+)
 
 
 _SOURCE_TYPE_LABELS = {
@@ -191,7 +195,7 @@ def _delivery_line_html(row) -> str:
     )
 
 
-def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | None:
+def _event_detail_html(conn, event_id: int) -> str | None:
     rows = _query(conn, "SELECT * FROM events WHERE id = ?", (event_id,))
     if not rows:
         return None
@@ -225,20 +229,60 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         safe = html.escape(pr_url, quote=True)
         pr_link = (f'<a class="ev-pr" href="{safe}" title="{safe}" '
                    f'rel="noopener">{html.escape(label)}</a>')
-    time_range = _time_range_text(row["created_at"], row["updated_at"])
-    meta_items = [
-        f'<span class="badge ev-badge {badge_cls}">{html.escape(badge_text)}</span>',
-        pr_link,
-        f'<span class="ev-id"><span class="ev-run">run</span> #{row["id"]}</span>',
-        (f'<span class="ev-range">{html.escape(time_range)}</span>'
-         if time_range else ""),
-        f'<span class="ev-attempts">尝试 {int(row["attempts"] or 0)}</span>',
-    ]
-    head = (
-        '<div class="ev-head">'
-        f'<h1>{html.escape(heading)}</h1>'
-        f'<div class="ev-meta">{"".join(meta_items)}</div>'
+    updated_ts = _parse_ts(row["updated_at"])
+    if updated_ts is not None:
+        safe_raw = html.escape(str(row["updated_at"]), quote=True)
+        rel_html = (
+            f'<time class="when" datetime="{safe_raw}" data-rel '
+            f'title="{html.escape(_short_clock(row["updated_at"]), quote=True)}">'
+            f'{html.escape(_relative_time(updated_ts))}</time>')
+    else:
+        rel_html = ""
+    head_meta = (
+        f'<span class="badge ev-badge {badge_cls}">{html.escape(badge_text)}</span>'
+        f'{pr_link}'
+        f'{rel_html}'
+    )
+    head_card = (
+        '<section class="card span-12" id="ev-head">'
+        '<div class="card-head ev-head-row">'
+        f'<h2 class="ev-title">{html.escape(heading)}</h2>'
+        f'<div class="ev-meta">{head_meta}</div>'
         '</div>'
+        '</section>'
+    )
+
+    phase_key = None
+    if conn is not None:
+        import worker
+        try:
+            phases = worker.read_phases(conn)
+        except Exception:  # noqa: BLE001 - a bad phase row must not blank detail
+            phases = []
+        for phase in phases:
+            if int(phase["event_id"]) == int(event_id):
+                phase_key = str(phase["phase"])
+                break
+    status = str(row["status"])
+    all_done = False
+    if phase_key == "done" or (phase_key is None and status == "done"):
+        all_done = True
+        current_key = None
+    elif phase_key is not None:
+        current_key = phase_key
+    elif status == "failed":
+        current_key = "done"
+    elif status == "running":
+        current_key = "claim"
+    else:
+        current_key = None
+    stepper = _event_lnode_stepper_html(current_key, all_done=all_done)
+    journey_card = (
+        '<section class="card span-12" id="ev-journey">'
+        '<div class="card-head"><h2>旅程</h2></div>'
+        f'<div class="journey-track" role="group" aria-label="事件 #{event_id} 历程">'
+        f'{stepper}</div>'
+        '</section>'
     )
 
     stats = []
@@ -266,6 +310,34 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
             f'<div class="v">{html.escape(duration)}</div></div>'
         )
     stats_html = f'<div class="ev-stats">{"".join(stats)}</div>' if stats else ""
+
+    source_text = " ".join(
+        part for part in (str(row["source_type"] or "").strip(),
+                          str(row["source_id"] or "").strip()) if part)
+    worker_text = str(row["worker_id"] or "").strip() or "无"
+    created_text = _short_clock(row["created_at"])
+    updated_text = _short_clock(row["updated_at"])
+    meta_rows = [
+        ('事件', f'<span class="ev-id"><span class="ev-run">run</span> '
+                 f'#{row["id"]}</span>'),
+        ('来源', html.escape(source_text)),
+        ('worker', html.escape(worker_text)),
+        ('attempts', f'尝试 {int(row["attempts"] or 0)}'),
+        ('创建', html.escape(created_text)),
+        ('更新', html.escape(updated_text)),
+    ]
+    meta_rows_html = "".join(
+        f'<div class="ev-kv-row"><span class="k">{html.escape(k)}</span>'
+        f'<span class="v">{v}</span></div>'
+        for k, v in meta_rows
+    )
+    meta_card = (
+        '<section class="card span-5" id="ev-meta">'
+        '<div class="card-head"><h2>元数据</h2></div>'
+        f'<div class="ev-kv-rows">{meta_rows_html}</div>'
+        f'{stats_html}'
+        '</section>'
+    )
 
     judge_bits = []
     if latest is not None:
@@ -303,13 +375,25 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         if checks_text:
             judge_bits.append(
                 f'<span class="ev-kv">自检 {html.escape(checks_text)}</span>')
-    approval_body = ""
+    conclusion_html = ""
     if judge_bits:
-        approval_parts = (
+        conclusion_html = (
             '<div class="ev-judge">'
             + '<span class="ev-sep">·</span>'.join(judge_bits)
             + '</div>')
-        approval_body = _detail_section("结论", approval_parts)
+
+    summary = adetail.get("summary")
+    summary_text = str(summary or "").strip()
+    summary_html = ""
+    if summary_text:
+        first_line = next(
+            (line.strip() for line in summary_text.splitlines() if line.strip()),
+            summary_text,
+        )
+        summary_html = _details_html(
+            first_line,
+            f'<pre class="dump">{html.escape(str(summary))}</pre>',
+        )
 
     change_parts = []
     diff_raw = adetail.get("diff")
@@ -321,39 +405,68 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
     elif files:
         change_parts.append(
             f'<div class="file-line">{html.escape(str(files))}</div>')
-    meta_rows = []
+    change_meta_rows = []
     commit = adetail.get("commit")
     if commit:
-        meta_rows.append(
+        change_meta_rows.append(
             '<dt>提交</dt>'
             f'<dd><code class="change-code">{html.escape(str(commit))}</code></dd>')
     branch = adetail.get("branch")
     if branch:
         safe_branch = html.escape(str(branch), quote=True)
-        meta_rows.append(
+        change_meta_rows.append(
             '<dt>分支</dt>'
             f'<dd class="change-branch" title="{safe_branch}">'
             f'{html.escape(str(branch))}</dd>')
-    if meta_rows:
+    if change_meta_rows:
         change_parts.append(
-            f'<dl class="change-dl">{"".join(meta_rows)}</dl>')
-    change_section = _detail_section("改动", "".join(change_parts))
+            f'<dl class="change-dl">{"".join(change_meta_rows)}</dl>')
+    change_html = "".join(change_parts)
 
-    summary = adetail.get("summary")
-    summary_text = str(summary or "").strip()
-    summary_section = ""
-    if summary_text:
-        first_line = next(
-            (line.strip() for line in summary_text.splitlines() if line.strip()),
-            summary_text,
-        )
-        summary_section = _detail_section(
-            "摘要",
-            _details_html(
-                first_line,
-                f'<pre class="dump">{html.escape(str(summary))}</pre>',
-            ),
-        )
+    error = str(row["error"] or "").strip()
+    error_html = (f'<pre class="dump">{html.escape(str(row["error"]))}</pre>'
+                  if error else "")
+
+    result_parts = []
+    if conclusion_html:
+        result_parts.append(
+            '<div class="ev-block"><h3>结论</h3>'
+            f'{conclusion_html}</div>')
+    if summary_html:
+        result_parts.append(
+            '<div class="ev-block"><h3>摘要</h3>'
+            f'{summary_html}</div>')
+    if change_html:
+        result_parts.append(
+            '<div class="ev-block"><h3>改动</h3>'
+            f'{change_html}</div>')
+    if error_html:
+        result_parts.append(
+            '<div class="ev-block"><h3>错误</h3>'
+            f'{error_html}</div>')
+    result_body = "".join(result_parts) or '<p class="empty">无记录</p>'
+    result_card = (
+        '<section class="card span-7" id="ev-result">'
+        '<div class="card-head"><h2>结论 / 摘要 / 改动</h2></div>'
+        f'<div class="body">{result_body}</div>'
+        '</section>'
+    )
+
+    approvals_html = ""
+    if approvals:
+        approval_rows = []
+        for a in approvals:
+            when = _short_clock(a["decided_at"] or a["executed_at"])
+            approval_rows.append(
+                '<div class="ev-approval-row">'
+                f'<span class="ev-id">#{html.escape(str(a["id"]))}</span>'
+                f'<span>{html.escape(str(a["action"] or ""))}</span>'
+                f'<span class="badge run">{html.escape(str(a["status"] or ""))}</span>'
+                f'<span class="when">{html.escape(when)}</span>'
+                '</div>')
+        approvals_html = "".join(approval_rows)
+    else:
+        approvals_html = '<p class="empty">无</p>'
 
     deliveries = _query(
         conn,
@@ -362,26 +475,34 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
         (event_id,),
     )
     delivery_lines = [_delivery_line_html(d) for d in deliveries]
-    delivery_section = ""
     if delivery_lines:
         delivery_body = "".join(delivery_lines[:3])
         if len(delivery_lines) > 3:
             rest = "".join(delivery_lines[3:])
             delivery_body += _details_html(
                 f"其余 {len(delivery_lines) - 3} 条投递", rest)
-        delivery_section = _detail_section("投递", delivery_body)
-
-    error = str(row["error"] or "").strip()
-    error_section = _detail_section(
-        "错误",
-        f'<pre class="dump">{html.escape(str(row["error"]))}</pre>'
-        if error else "",
+        delivery_html = delivery_body
+    else:
+        delivery_html = '<p class="empty">无</p>'
+    flow_card = (
+        '<section class="card span-12" id="ev-flow">'
+        '<div class="card-head"><h2>审批 / 投递</h2></div>'
+        '<div class="body">'
+        '<div class="ev-block"><h3>审批</h3>'
+        f'{approvals_html}</div>'
+        '<div class="ev-block"><h3>投递</h3>'
+        f'{delivery_html}</div>'
+        '</div></section>'
     )
 
-    sections = "\n".join(x for x in (
-        approval_body, change_section, summary_section, delivery_section,
-        error_section,
-    ) if x)
+    raw_payload = str(row["payload"] or "")
+    payload_pre = f'<pre class="dump">{html.escape(raw_payload)}</pre>'
+    payload_card = (
+        '<section class="card span-12" id="ev-payload">'
+        '<div class="card-head"><h2>原始数据</h2></div>'
+        f'{_details_html("原始 payload", payload_pre)}'
+        '</section>'
+    )
 
     sidebar = _sidebar_html("events", conn)
     return f"""<!doctype html>
@@ -395,12 +516,13 @@ def _event_detail_html(conn: sqlite3.Connection | None, event_id: int) -> str | 
 <body>
 <div class="shell">
 {sidebar}
-<main class="ev-main">
-{head}
-{stats_html}
-<div class="ev-sections">
-{sections}
-</div>
+<main class="bento">
+{head_card}
+{journey_card}
+{result_card}
+{meta_card}
+{flow_card}
+{payload_card}
 </main>
 </div>
 </body>

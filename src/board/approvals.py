@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import sqlite3
 from pathlib import Path
 
 from .data import _detail, _query, connect_ro
@@ -29,7 +30,7 @@ def _approvals_page_html(conn: sqlite3.Connection | None) -> str:
             )
         waiting_body = "\n".join(rows)
     else:
-        waiting_body = '<p class="empty">没有等待中的审批</p>'
+        waiting_body = '<p class="empty">暂无待批准</p>'
 
     recent = _query(
         conn,
@@ -64,18 +65,18 @@ def _approvals_page_html(conn: sqlite3.Connection | None) -> str:
                 rows.append(f'<div class="appr-row">{inner}</div>')
         recent_body = "\n".join(rows)
     else:
-        recent_body = '<p class="empty">（暂无决定）</p>'
+        recent_body = '<p class="empty">无记录</p>'
 
     body = (
-        '<div class="stack">'
-        '<section class="panel" id="approval-share">'
-        '<h2>近 30 天决定占比</h2>'
+        '<section class="card span-12" id="approval-share">'
+        '<div class="card-head"><h2>近 30 天决定占比</h2></div>'
         f'<div class="body">{_decision_bar_html(conn)}</div></section>'
-        '<section class="panel"><h2>等待中的</h2>'
+        '<section class="card span-12" id="approval-waiting">'
+        '<div class="card-head"><h2>待批准</h2></div>'
         f'<div class="body">{waiting_body}</div></section>'
-        '<section class="panel"><h2>最近的</h2>'
+        '<section class="card span-12" id="approval-recent">'
+        '<div class="card-head"><h2>最近的</h2></div>'
         f'<div class="body">{recent_body}</div></section>'
-        '</div>'
     )
     return _subpage_html("审批", body, active="approvals", conn=conn)
 

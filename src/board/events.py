@@ -81,7 +81,8 @@ def _event_status_bar_html(counts: dict[str, int]) -> str:
             )
     legend = "".join(
         f'<span class="ev-status-key">'
-        f'<i class="ev-status-swatch {key}"></i>{label} {counts.get(key, 0)}</span>'
+        f'<i class="ev-status-swatch {key}"></i>{label} '
+        f'<b>{counts.get(key, 0)}</b></span>'
         for key, label in EVENT_STATUS_GROUPS
     )
     return (
@@ -150,7 +151,6 @@ def _pager_html(st: str, page: int, pages: int, total: int) -> str:
         f'<span class="pager">{prev_html}{next_html}</span>'
     )
 
-
 def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
                       page: int = 1) -> str:
     if st not in EVENT_FILTER_KEYS:
@@ -180,7 +180,7 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
             for row in page_rows
         )
     else:
-        list_html = '<p class="empty">没有符合条件的记录</p>'
+        list_html = '<p class="empty">无记录</p>'
 
     filter_counts = {"all": len(rows)}
     for key, group in _FILTER_TO_GROUP.items():
@@ -190,29 +190,25 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
         + f' href="/events?st={key}">{label} {filter_counts.get(key, 0)}</a>'
         for key, label in EVENT_FILTERS
     )
-    overview = (
-        '<section class="panel" id="events-overview">'
-        f'<div class="body ev-overview">'
-        f'{_event_status_bar_html(counts)}'
-        f'{_event_daily_html(rows)}'
-        '</div></section>'
-    )
     pager_html = _pager_html(st, page, pages, total)
     body = (
-        '<div class="stack">'
-        f'{overview}'
-        '<section class="panel" id="events-list">'
-        f'<div class="chips">{chips}</div>'
-        '<div class="events-bar">'
-        f'{pager_html}'
+        '<section class="card span-12" id="events-status">'
+        '<div class="card-head"><h2>状态分布</h2></div>'
+        f'<div class="ev-overview">{_event_status_bar_html(counts)}</div>'
+        '</section>'
+        '<section class="card span-12" id="events-daily">'
+        '<div class="card-head"><h2>近 30 天活动</h2></div>'
+        f'{_event_daily_html(rows)}'
+        '</section>'
+        '<section class="card span-12" id="events-list">'
+        '<div class="card-head">'
+        f'<div class="card-chips chips">{chips}</div>'
+        f'<div class="events-bar">{pager_html}</div>'
         '</div>'
         f'<div class="body">{list_html}</div>'
-        f'<div class="pager pager-bottom">{pager_html}</div>'
         '</section>'
-        '</div>'
     )
-    return _subpage_html("活动", body, active="events", conn=conn,
-                         main_class="ev-list-main")
+    return _subpage_html("活动", body, active="events", conn=conn)
 
 
 def render_events_page(db_path: Path | str, st: str = "all",
