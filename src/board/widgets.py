@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import html
-import re
 from datetime import date, datetime, timedelta, timezone
 
 from .data import (
@@ -60,11 +59,11 @@ def _sidebar_html(active: str, conn=None,
         links.append(f'<a{current} href="{href}">{label}</a>')
     updated = rendered_at or datetime.now().strftime("%H:%M")
     if conn is None:
-        worker = '<span class="dot bad"></span>worker 未知'
+        worker = '<span class="dot bad"></span>后台未知'
     elif _worker_alive(conn):
-        worker = '<span class="dot"></span>worker alive'
+        worker = '<span class="dot"></span>后台运行中'
     else:
-        worker = '<span class="dot bad"></span>worker STALE'
+        worker = '<span class="dot bad"></span>后台已停'
     return (
         '<aside id="hdr" class="side">'
         '<div class="side-brand"><span class="brand-dot"></span>wick</div>'
@@ -238,7 +237,7 @@ def _journey_lane_pending_html(conn, row) -> str:
 
 
 def _journey_html(conn: sqlite3.Connection | None) -> str:
-    """「事件旅程」card: one lane per running attempt and pending event."""
+    """「在途任务」card: one lane per running attempt and pending event."""
     running: list[tuple[dict, float]] = []
     if conn is not None:
         import worker
@@ -285,11 +284,11 @@ def _journey_html(conn: sqlite3.Connection | None) -> str:
     if lanes:
         body = f'<div class="journey-lanes">{"".join(lanes)}</div>'
     else:
-        body = '<p class="empty">无在途事件</p>'
+        body = ''
     return (
         '<section class="card span-12" id="journey">'
         '<div class="card-head">'
-        '<h2>事件旅程</h2>'
+        '<h2>在途任务</h2>'
         f'<span class="journey-meta">{html.escape(meta)}</span>'
         '</div>'
         f'{body}'
@@ -312,7 +311,7 @@ def _event_badge(status: str, approvals: list[tuple[str, dict]],
             if match:
                 state = pr_states.get(match.group(1))
         if state == "open":
-            return "PR 开着", "pr"
+            return "PR 待合", "pr"
         if state == "merged":
             return "已合并", "merged"
         if state == "closed":
@@ -352,18 +351,6 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
         pr_html = (f'<a class="pr" href="{safe_url}" title="{safe_url}" '
                    f'target="_blank" rel="noopener">{html.escape(anchor)}</a>')
 
-    sub = source_id
-    if "#" in source_id:
-        sub = f"issue #{source_id.rsplit('#', 1)[-1]}"
-    else:
-        match = re.match(
-            r"^\d{4}-(\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2})?"
-            r"(?:[+-]\d{2}:\d{2}|Z)?-(.{6})$",
-            source_id,
-        )
-        if match:
-            sub = f"{match.group(1)} {match.group(2)} · {match.group(3)}"
-
     raw_ts = str(row["updated_at"])
     safe_raw = html.escape(raw_ts, quote=True)
     ts = _parse_ts(raw_ts)
@@ -382,7 +369,6 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
     return (
         f'<div class="{row_cls}">'
         f'<span><span class="badge {badge_cls}">{html.escape(badge_text)}</span></span>'
-        f'<span class="sub issue">{html.escape(sub)}</span>'
         f'<span class="row-mid">'
         f'<a class="row-title" href="/event?id={row["id"]}" '
         f'title="{html.escape(title, quote=True)}">'
@@ -546,9 +532,7 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         f'<div class="heat-grid">{"".join(cells)}</div>'
         '</div>'
         '</div>'
-        '</div>'
-        '<div class="heat-side">'
-        f'<div class="heat-legend">少 {legend_cells} 多</div>'
+        f'<div class="heat-legend heat-legend-foot">少 {legend_cells} 多</div>'
         '</div>'
         '</div>'
         f'{curve}'
@@ -617,38 +601,29 @@ def _spend_card_html(conn: sqlite3.Connection | None) -> str:
     ymax = max(cap, peak)
     if ymax <= 0:
         ymax = 1.0
-    # 7 rounded bars across the card width (620x96 viewBox).
-    width, pad_x, base, plot = 620.0, 10.0, 92.0, 88.0
-    slot = (width - 2 * pad_x) / len(days)
-    bar_w = min(44.0, slot * 0.5)
     peak_day = max(days, key=lambda d: by_day[d]) if peak > 0 else None
+    cap_html = ""
+    if cap > 0:
+        cap_html = (f'<div class="spend7-cap" '
+                    f'style="bottom:{min(100.0, 100.0 * cap / ymax):.1f}%"></div>')
     bars_html = []
-    for i, day in enumerate(days):
+    for day in days:
         value = by_day[day]
-        ghost = value <= 0
-        h = 6.0 if ghost else max(3.0, plot * value / ymax)
-        x = pad_x + i * slot + (slot - bar_w) / 2
-        center = x + bar_w / 2
-        if ghost:
-            fill = "#e6eaee"
-        elif day == today_local:
-            fill = "var(--accent)"
-        else:
-            fill = "#63cdb8"
-        tip = f"{day.strftime('%m-%d')} ¥{value * rate:.2f}"
+        h = 100.0 * value / ymax if ymax > 0 else 0.0
+        classes = ["spend7-col"]
+        if day == today_local:
+            classes.append("today")
+        if value <= 0:
+            classes.append("ghost")
+        val_html = ""
+        if peak > 0 and day == peak_day:
+            val_html = (f'<span class="spend7-val" '
+                        f'style="bottom:calc({h:.1f}% + 6px)">'
+                        f'{html.escape(_cny(value, rate))}</span>')
         bars_html.append(
-            f'<rect x="{x:.1f}" y="{base - h:.1f}" width="{bar_w:.1f}" '
-            f'height="{h:.1f}" rx="3" style="fill:{fill}" '
-            f'title="{html.escape(tip, quote=True)}"/>'
+            f'<div class="{" ".join(classes)}">{val_html}'
+            f'<i style="height:{max(h, 1.0):.1f}%"></i></div>'
         )
-        if day == peak_day:
-            label_y = max(12.0, base - h - 4.0)
-            bars_html.append(
-                f'<text x="{center:.1f}" y="{label_y:.1f}" '
-                'text-anchor="middle" font-size="12" '
-                f'style="fill:var(--muted)">¥{peak * rate:.2f}</text>'
-            )
-    cap_y = base - plot * (cap / ymax) if cap > 0 else base
     axis_ticks = []
     for i, day in enumerate(days):
         if i == 0:
@@ -658,26 +633,23 @@ def _spend_card_html(conn: sqlite3.Connection | None) -> str:
         else:
             label = day.strftime("%m-%d")
         axis_ticks.append(f"<span>{html.escape(label)}</span>")
-    svg = (
-        '<svg class="spark" viewBox="0 0 620 96" role="img" '
-        'aria-label="近 7 天花费">'
-        f'<line x1="{pad_x:.0f}" y1="{cap_y:.1f}" '
-        f'x2="{width - pad_x:.0f}" y2="{cap_y:.1f}" '
-        'stroke="var(--line)" stroke-width="1" stroke-dasharray="3 3"/>'
-        f'{"".join(bars_html)}'
-        '</svg>'
-        f'<div class="spark-axis">{"".join(axis_ticks)}</div>'
-    )
     return (
         '<section class="card hl span-8 row-2" id="spend">'
         '<div class="card-head"><h2>今日花费</h2>'
         '<a class="chip-link" href="/spend">明细</a></div>'
+        '<div class="spend-cols">'
+        '<div class="spend-left">'
         f'<div class="spend-big">¥{spent * rate:.2f}'
         f'<span class="spend-cap">{html.escape(cap_text)} 上限</span></div>'
         f'<div class="spend-progress"><i style="width:{pct:.1f}%"></i></div>'
         f'<div class="spend-meta">{calls} 次调用 · {html.escape(tokens)} tokens · '
         f'近 7 天 ¥{week_cost * rate:.2f}</div>'
-        f'{svg}'
+        '</div>'
+        '<div class="spend-graph">'
+        f'<div class="spend7">{cap_html}{"".join(bars_html)}</div>'
+        f'<div class="spark-axis">{"".join(axis_ticks)}</div>'
+        '</div>'
+        '</div>'
         '</section>'
     )
 
@@ -810,20 +782,12 @@ def _recent30_card_html(conn: sqlite3.Connection | None) -> str:
         if ts is not None and ts >= cutoff:
             recent_rows.append((row, ts))
     total = len(recent_rows)
-    fail_html = f'<span class="fail-num">{total}</span>'
+    fail_html = f'<a class="fail-num" href="/events?st=failed">{total}</a>'
     if total:
         row, ts = recent_rows[0]
-        source = str(row["source_id"] or "").strip()
-        if not source:
-            error = str(row["error"] or "").strip()
-            source = error.splitlines()[0] if error else "（无错误信息）"
-        if "#" in source:
-            source = "#" + source.rsplit("#", 1)[-1]
-        else:
-            source = _clip(source, 24)
         when = ts.astimezone().strftime("%m-%d")
         fail_html += (f'<span class="fail-recent">执行失败 · 最近 '
-                     f'{html.escape(when)} {html.escape(source)}</span>')
+                     f'{html.escape(when)} · #{row["id"]}</span>')
     else:
         fail_html += '<span class="fail-recent">执行失败</span>'
     return (

@@ -97,7 +97,7 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
 
     body = (
         '<section class="card span-12" id="prs-open">'
-        '<div class="card-head"><h2>开着的（待你合）</h2></div>'
+        '<div class="card-head"><h2>待你合</h2></div>'
         f'<div class="body">{open_body}</div>'
         '</section>'
         '<section class="card span-12" id="prs-recent">'
