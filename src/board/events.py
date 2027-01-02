@@ -176,7 +176,8 @@ def _events_page_html(conn: sqlite3.Connection | None, st: str = "all",
     page_rows = filtered[start:start + EVENTS_PAGE_SIZE]
     if page_rows:
         list_html = "\n".join(
-            _progress_row_html(row, by_event.get(row["id"], []), pr_states)
+            _progress_row_html(row, by_event.get(row["id"], []), pr_states,
+                               from_st=st)
             for row in page_rows
         )
     else:

@@ -221,8 +221,8 @@ def _pr_inventory(conn: sqlite3.Connection | None):
     rows = _query(
         conn,
         "SELECT a.detail AS adetail, a.decided_at AS decided_at, "
-        "a.executed_at AS executed_at, e.payload AS epayload, "
-        "e.source_id AS source_id "
+        "a.executed_at AS executed_at, e.id AS event_id, "
+        "e.payload AS epayload, e.source_id AS source_id "
         "FROM approvals a LEFT JOIN events e ON e.id = a.event_id "
         "ORDER BY a.id DESC",
     )
@@ -253,7 +253,8 @@ def _pr_inventory(conn: sqlite3.Connection | None):
             issue_number = source_id.rsplit("#", 1)[-1]
         title = str(payload.get("title") or detail.get("title")
                     or detail.get("pr_title") or "").strip()
-        entry = {"url": url, "number": issue_number, "title": title}
+        entry = {"url": url, "number": issue_number, "title": title,
+                 "event_id": row["event_id"]}
         for key in ("merged_at", "closed_at", "mergedAt", "closedAt"):
             ts_when = _parse_ts(detail.get(key))
             if ts_when is not None:

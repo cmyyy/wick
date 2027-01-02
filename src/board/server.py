@@ -58,8 +58,11 @@ class BoardHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self.send_error(404, "not found")
                 return
+            raw_from = (params.get("from") or [""])[0]
+            from_st = raw_from if raw_from in EVENT_FILTER_KEYS else None
             page = render_event_page(
-                getattr(self.server, "db_path", DEFAULT_DB), event_id)
+                getattr(self.server, "db_path", DEFAULT_DB), event_id,
+                from_st)
             if page is None:
                 self.send_error(404, "not found")
                 return

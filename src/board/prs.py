@@ -38,19 +38,31 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
 
     def _row(number: int, info: dict, scope: str, title: str,
              badge_html: str) -> str:
-        inner = (
-            f'<span class="pr-num">PR #{number}</span>'
-            f'{_scope_html(scope)}'
-            f'<span class="pr-title" title="{html.escape(title, quote=True)}">'
-            f'{html.escape(title or "（无标题）")}</span>'
-            f'{badge_html}'
-        )
         url = _url_for(number, info)
+        safe_title = html.escape(title or "（无标题）", quote=True)
+        title_html = html.escape(title or "（无标题）")
         if url:
-            return (
-                f'<a class="pr-row" href="{html.escape(url, quote=True)}" '
-                f'target="_blank" rel="noopener">{inner}</a>')
-        return f'<div class="pr-row">{inner}</div>'
+            safe_url = html.escape(url, quote=True)
+            num_html = (
+                f'<a class="pr-num" href="{safe_url}" target="_blank" '
+                f'rel="noopener">PR #{number}</a>')
+            title_link = (
+                f'<a class="pr-title" href="{safe_url}" target="_blank" '
+                f'rel="noopener" title="{safe_title}">{title_html}</a>')
+        else:
+            num_html = f'<span class="pr-num">PR #{number}</span>'
+            title_link = (
+                f'<span class="pr-title" title="{safe_title}">'
+                f'{title_html}</span>')
+        event_id = info.get("event_id")
+        event_html = (
+            f'<a class="pr" href="/event?id={event_id}">事件</a>'
+            if event_id is not None else "")
+        return (
+            f'<div class="pr-row">{num_html}{_scope_html(scope)}'
+            f'<span class="pr-main">{title_link}{event_html}</span>'
+            f'{badge_html}</div>'
+        )
 
     open_nums = sorted(
         (int(n) for n, s in pr_states.items() if s == "open" and n.isdigit()),

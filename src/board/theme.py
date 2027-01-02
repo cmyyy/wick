@@ -516,15 +516,16 @@ a.chip:hover{border-color:var(--accent);color:var(--ink);text-decoration:none}
   border-top:1px solid var(--line2);color:inherit;text-decoration:none;
   font-size:13px;transition:background .15s ease}
 .pr-row:first-child{border-top:0}
-a.pr-row:hover{background:#f8fafc;text-decoration:none}
+.pr-row:hover{background:#f8fafc;text-decoration:none}
 .pr-row .pr-num{font-family:var(--mono);font-size:12px;font-weight:600;
   color:var(--accent-ink);white-space:nowrap}
+.pr-row .pr-main{display:flex;align-items:center;gap:6px;min-width:0}
 .pr-scope{display:inline-block;max-width:88px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap;text-align:center;
   font-size:12px;line-height:1.3;padding:1px 6px;border-radius:999px;
   border:0;background:var(--p-idle-bg);color:var(--p-idle-ink);
   vertical-align:baseline}
-.pr-row .pr-title{min-width:0;white-space:nowrap;overflow:hidden;
+.pr-row .pr-title{min-width:0;flex:1;white-space:nowrap;overflow:hidden;
   text-overflow:ellipsis;color:var(--ink2)}
 .pr-row .pr-date{grid-column:5;font-size:12px;color:var(--dim);
   white-space:nowrap;text-align:right}
@@ -554,7 +555,7 @@ a.outbox-row:hover{background:var(--panel2);text-decoration:none}
 .code-chip{display:inline-block;font-family:var(--mono);font-size:12px;
   padding:1px 6px;border-radius:4px;border:1px solid var(--line);
   background:var(--panel2);color:var(--ink2)}
-.ev-stats{display:grid;grid-template-columns:repeat(4,1fr);align-items:stretch;
+.ev-stats{display:grid;grid-template-columns:repeat(4,minmax(96px,1fr));align-items:stretch;
   gap:0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);
   padding:12px 0;margin-bottom:4px}
 .ev-stat{padding:0 18px;border-left:1px solid var(--line);min-width:0}
@@ -563,7 +564,7 @@ a.outbox-row:hover{background:var(--panel2);text-decoration:none}
 .ev-stat .k{font-size:12px;letter-spacing:.1em;
   color:var(--muted);font-weight:600}
 .ev-stat .v{font-size:24px;font-weight:700;line-height:1.2;
-  font-family:var(--mono);margin-top:2px}
+  font-family:var(--mono);margin-top:2px;white-space:nowrap}
 .ev-stat .u{font-size:12px;font-weight:500;color:var(--muted);
   font-family:var(--sans);margin-top:1px}
 .ev-chips{display:flex;flex-wrap:wrap;gap:6px;padding:10px 0 2px}
@@ -576,8 +577,11 @@ a.outbox-row:hover{background:var(--panel2);text-decoration:none}
 .ev-sec-body{font-size:13px}
 .ev-judge{display:flex;align-items:center;gap:6px;flex-wrap:wrap;
   font-size:13px;color:var(--ink2)}
+.ev-judge .fold{margin-left:6px}
 .ev-kv{color:var(--ink2)}
 .ev-sep{color:var(--dim)}
+.crumb{grid-column:span 12;font-size:12px;color:var(--muted);
+  margin-bottom:8px}
 .fold{margin:4px 0 0;font-size:12px;color:var(--ink2)}
 .fold-inline{margin:0;display:inline-block}
 .fold summary{display:flex;align-items:center;gap:8px;list-style:none;

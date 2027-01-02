@@ -112,7 +112,7 @@ def _outbox_page_html(conn: sqlite3.Connection | None, st: str = "all",
         f'<div class="body">{list_html}</div>'
         '</section>'
     )
-    return _subpage_html("发件箱", body, active="", conn=conn)
+    return _subpage_html("发件箱", body, active="outbox", conn=conn)
 
 
 def render_outbox_page(db_path: Path | str, st: str = "all",
