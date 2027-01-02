@@ -17,7 +17,7 @@ from .widgets import _event_badge, _ghost_button_html, _progress_row_html, _subp
 
 EVENT_FILTERS = (
     ("all", "全部"),
-    ("open", "PR 开着"),
+    ("open", "PR 待合"),
     ("merged", "已合并"),
     ("closed", "已关闭"),
     ("failed", "执行失败"),
@@ -29,7 +29,7 @@ EVENT_FILTER_KEYS = {key for key, _ in EVENT_FILTERS}
 # badge palette (merged/closed/other grey, open/wait amber, fail red).
 EVENT_STATUS_GROUPS = (
     ("merged", "已合并"),
-    ("open", "PR 开着"),
+    ("open", "PR 待合"),
     ("closed", "已关闭"),
     ("fail", "执行失败"),
     ("waiting", "待批准"),
@@ -37,7 +37,7 @@ EVENT_STATUS_GROUPS = (
 )
 _BADGE_TO_GROUP = {
     "已合并": "merged",
-    "PR 开着": "open",
+    "PR 待合": "open",
     "已关闭": "closed",
     "执行失败": "fail",
     "失败": "fail",

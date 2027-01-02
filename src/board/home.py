@@ -84,8 +84,8 @@ def render_page(db_path: Path | str, month: str | None = None,
 {spend}
 {merge}
 {recent30}
-{journey}
 {heatmap_card}
+{journey}
 {outbox}
 {progress_card}
 {alarm_card}

@@ -52,12 +52,13 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             f'<div class="v">{_cny(usd, rate)}</div>'
             '</section>')
 
-    daily_avg = {"cost": float(month["cost"] or 0) / 30}
+    daily_avg = float(month["cost"] or 0) / 30
+    total = window("2000-01-01T00:00:00+00:00")
     summary_body = "".join((
         tile_html("今日", today),
         tile_html("近 7 天", week),
         tile_html("近 30 天", month),
-        tile_html("日均", daily_avg),
+        tile_html("累计总花费", total),
     ))
 
     today_local = now.astimezone().date()
@@ -194,7 +195,8 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         '<div class="card-head">'
         f'<h2>每日花费 · 近 {days} 天</h2>'
         f'<div class="card-chips"><div class="chips spend-chips">{chips}</div>'
-        f'<span class="spend-range">{range_text}</span></div>'
+        f'<span class="spend-range">{range_text} · '
+        f'日均 {_cny(daily_avg, rate)}</span></div>'
         '</div>'
         f'<div class="body">{chart_html}{daily_body}</div></section>'
         '<section class="card span-12" id="spend-top">'
