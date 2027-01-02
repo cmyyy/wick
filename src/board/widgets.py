@@ -47,6 +47,7 @@ _NAV_TABS = (
     ("spend", "花费", "/spend"),
     ("prs", "PR", "/prs"),
     ("approvals", "审批", "/approvals"),
+    ("outbox", "发件箱", "/outbox"),
 )
 
 
@@ -327,7 +328,8 @@ def _event_badge(status: str, approvals: list[tuple[str, dict]],
 
 
 def _progress_row_html(row, approvals: list[tuple[str, dict]],
-                       pr_states: dict[str, str] | None = None) -> str:
+                       pr_states: dict[str, str] | None = None,
+                       from_st: str | None = None) -> str:
     source_id = str(row["source_id"])
     payload = _detail(row["payload"])
     pr_title = ""
@@ -366,11 +368,15 @@ def _progress_row_html(row, approvals: list[tuple[str, dict]],
     row_cls = "row progress-row"
     if str(row["status"]) == "failed":
         row_cls += " failed"
+    event_href = f"/event?id={row['id']}"
+    if from_st:
+        event_href += f"&from={from_st}"
+    event_href = html.escape(event_href, quote=True)
     return (
         f'<div class="{row_cls}">'
         f'<span><span class="badge {badge_cls}">{html.escape(badge_text)}</span></span>'
         f'<span class="row-mid">'
-        f'<a class="row-title" href="/event?id={row["id"]}" '
+        f'<a class="row-title" href="{event_href}" '
         f'title="{html.escape(title, quote=True)}">'
         f'<span class="title">{html.escape(title)}</span></a>'
         f'{pr_html}</span>'

@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from .data import _PR_NUMBER, _detail, _pr_state_data, _pr_url, _query, connect_ro
+from .events import EVENT_FILTERS
 from .fmt import _cny, _http_url, _parse_ts, _relative_time
 from .theme import _CSS
 from .widgets import (
@@ -20,6 +21,16 @@ _SOURCE_TYPE_LABELS = {
     "manual": "手动",
     "self_alarm": "自检告警",
     "followup": "跟进",
+}
+_FROM_LABELS = dict(EVENT_FILTERS)
+_GITHUB_ISSUE_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
+_RISK_LABELS = {"auto": "自动", "ask": "需确认"}
+_REVIEW_LABELS = {"auto": "自动", "ask": "需人工"}
+_APPROVAL_STATUS = {
+    "approved": ("已批准", "done"),
+    "rejected": ("已驳回", "fail"),
+    "pending": ("待批准", "wait"),
+    "waiting": ("待批准", "wait"),
 }
 
 
@@ -195,7 +206,8 @@ def _delivery_line_html(row) -> str:
     )
 
 
-def _event_detail_html(conn, event_id: int) -> str | None:
+def _event_detail_html(conn, event_id: int,
+                       from_st: str | None = None) -> str | None:
     rows = _query(conn, "SELECT * FROM events WHERE id = ?", (event_id,))
     if not rows:
         return None
@@ -238,9 +250,20 @@ def _event_detail_html(conn, event_id: int) -> str | None:
             f'{html.escape(_relative_time(updated_ts))}</time>')
     else:
         rel_html = ""
+    if from_st not in _FROM_LABELS:
+        from_st = None
+    if from_st is not None:
+        crumb_link = (
+            f'<a href="/events?st={html.escape(from_st, quote=True)}">'
+            f'活动 · {html.escape(_FROM_LABELS[from_st])}</a>')
+    else:
+        crumb_link = '<a href="/events">活动</a>'
+    crumb_html = (
+        f'<nav class="crumb">{crumb_link} / #{int(event_id)}</nav>')
     head_meta = (
         f'<span class="badge ev-badge {badge_cls}">{html.escape(badge_text)}</span>'
         f'{pr_link}'
+        '<a class="chip-link" href="/prs">PR 列表</a>'
         f'{rel_html}'
     )
     head_card = (
@@ -311,18 +334,28 @@ def _event_detail_html(conn, event_id: int) -> str | None:
         )
     stats_html = f'<div class="ev-stats">{"".join(stats)}</div>' if stats else ""
 
-    source_text = " ".join(
-        part for part in (str(row["source_type"] or "").strip(),
-                          str(row["source_id"] or "").strip()) if part)
+    source_type = str(row["source_type"] or "").strip()
+    source_id = str(row["source_id"] or "").strip()
+    issue_match = (_GITHUB_ISSUE_RE.match(source_id)
+                   if source_type == "github_issue" else None)
+    if issue_match:
+        owner_repo, issue_no = issue_match.groups()
+        issue_href = f"https://github.com/{owner_repo}/issues/{issue_no}"
+        source_html = (
+            '<span class="code-chip">github_issue</span> '
+            f'<a class="pr" href="{html.escape(issue_href, quote=True)}" '
+            f'target="_blank" rel="noopener">{html.escape(source_id)}</a>')
+    else:
+        source_text = " ".join(part for part in (source_type, source_id) if part)
+        source_html = html.escape(source_text)
     worker_text = str(row["worker_id"] or "").strip() or "无"
     created_text = _short_clock(row["created_at"])
     updated_text = _short_clock(row["updated_at"])
     meta_rows = [
-        ('事件', f'<span class="ev-id"><span class="ev-run">run</span> '
-                 f'#{row["id"]}</span>'),
-        ('来源', html.escape(source_text)),
+        ('事件', f'<span class="ev-id">#{row["id"]}</span>'),
+        ('来源', source_html),
         ('worker', html.escape(worker_text)),
-        ('attempts', f'尝试 {int(row["attempts"] or 0)}'),
+        ('尝试次数', str(int(row["attempts"] or 0))),
         ('创建', html.escape(created_text)),
         ('更新', html.escape(updated_text)),
     ]
@@ -344,7 +377,8 @@ def _event_detail_html(conn, event_id: int) -> str | None:
         risk = str(adetail.get("risk") or "").strip()
         risk_reason = str(adetail.get("risk_reason") or "").strip()
         if risk or risk_reason:
-            label = f"判定 {risk}".strip()
+            risk_text = _RISK_LABELS.get(risk, risk)
+            label = f"风险 {risk_text}".strip()
             title_attr = (f' title="{html.escape(risk_reason, quote=True)}"'
                           if risk_reason else "")
             judge_bits.append(
@@ -358,14 +392,15 @@ def _event_detail_html(conn, event_id: int) -> str | None:
         elif reviewer is not None:
             review_decision = str(reviewer).strip()
         if review_decision or review_reason:
-            label = f"复核 {review_decision}".strip()
+            review_text = _REVIEW_LABELS.get(review_decision, review_decision)
+            label = f"复核 {review_text}".strip()
             title_attr = (f' title="{html.escape(review_reason, quote=True)}"'
                           if review_reason else "")
             review_html = (
                 f'<span class="ev-kv"{title_attr}>{html.escape(label)}</span>')
             if review_reason:
                 review_html += _details_html(
-                    "复核理由",
+                    "查看理由",
                     f"<p>{html.escape(review_reason)}</p>",
                     inline=True,
                 )
@@ -457,11 +492,15 @@ def _event_detail_html(conn, event_id: int) -> str | None:
         approval_rows = []
         for a in approvals:
             when = _short_clock(a["decided_at"] or a["executed_at"])
+            raw_status = str(a["status"] or "").strip()
+            status_text, status_cls = _APPROVAL_STATUS.get(
+                raw_status, (raw_status, "run"))
             approval_rows.append(
                 '<div class="ev-approval-row">'
                 f'<span class="ev-id">#{html.escape(str(a["id"]))}</span>'
                 f'<span>{html.escape(str(a["action"] or ""))}</span>'
-                f'<span class="badge run">{html.escape(str(a["status"] or ""))}</span>'
+                f'<span class="badge {status_cls}">'
+                f'{html.escape(status_text)}</span>'
                 f'<span class="when">{html.escape(when)}</span>'
                 '</div>')
         approvals_html = "".join(approval_rows)
@@ -483,10 +522,15 @@ def _event_detail_html(conn, event_id: int) -> str | None:
                 f"其余 {len(delivery_lines) - 3} 条投递", rest)
         delivery_html = delivery_body
     else:
-        delivery_html = '<p class="empty">无</p>'
+        delivery_html = '<p class="empty">未投递</p>'
     flow_card = (
         '<section class="card span-12" id="ev-flow">'
-        '<div class="card-head"><h2>审批 / 投递</h2></div>'
+        '<div class="card-head">'
+        '<h2>审批 / 投递</h2>'
+        '<div class="card-chips">'
+        '<a class="chip-link" href="/approvals">全部审批</a>'
+        '<a class="chip-link" href="/outbox?st=all">发件箱</a>'
+        '</div></div>'
         '<div class="body">'
         '<div class="ev-block"><h3>审批</h3>'
         f'{approvals_html}</div>'
@@ -517,6 +561,7 @@ def _event_detail_html(conn, event_id: int) -> str | None:
 <div class="shell">
 {sidebar}
 <main class="bento">
+{crumb_html}
 {head_card}
 {journey_card}
 {result_card}
@@ -530,11 +575,12 @@ def _event_detail_html(conn, event_id: int) -> str | None:
 """
 
 
-def render_event_page(db_path: Path | str, event_id: int) -> str | None:
+def render_event_page(db_path: Path | str, event_id: int,
+                      from_st: str | None = None) -> str | None:
     path = Path(db_path)
     conn = connect_ro(path)
     try:
-        return _event_detail_html(conn, event_id)
+        return _event_detail_html(conn, event_id, from_st)
     finally:
         if conn is not None:
             conn.close()

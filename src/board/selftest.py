@@ -91,6 +91,7 @@ def _selftest() -> int:
                 assert banned not in empty_html, banned
 
             # Global v6 CSS contract.
+            assert len(_NAV_TABS) == 6, _NAV_TABS
             for css in (
                 "--bg:#f4f5f7", "--accent:#0d9488", "--accent2:#0f766e",
                 ".bento{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:14px}",
@@ -207,7 +208,9 @@ def _selftest() -> int:
             aid_wait = dbmod.request_approval(
                 conn, e_wait, "提 PR",
                 {"repo": "cmyyy/wick", "number": 11,
-                 "title": "等待批准的标题", "pr_title": "等待批准的 PR 标题"},
+                 "title": "等待批准的标题", "pr_title": "等待批准的 PR 标题",
+                 "risk": "ask", "risk_reason": "要人看一眼",
+                 "reviewer": {"decision": "ask", "reason": "不确定"}},
                 worker_id="board-selftest", attempts=ev2["attempts"])
             assert aid_wait is not None
             assert dbmod.finish_event(conn, e_wait, "done", "board-selftest", ev2["attempts"])
@@ -375,7 +378,7 @@ def _selftest() -> int:
             assert 'class="badge sent">投递成功</span>' in data_html
             assert 'class="badge failed">投递失败</span>' in data_html
             outbox_html = render_outbox_page(data)
-            assert_sidebar(outbox_html)
+            assert_sidebar(outbox_html, "outbox")
             for marker in (
                 "<h2>发件箱</h2>",
                 'href="/outbox?st=all"', 'href="/outbox?st=sent"',
@@ -519,16 +522,25 @@ def _selftest() -> int:
             for marker in (
                 "#10 有 PR 那条", ">已提 PR<",
                 'class="badge ev-badge pr"',
-                'class="ev-meta"', f"#{e_pr}", "尝试 1",
-                f'<span class="ev-id"><span class="ev-run">run</span> #{e_pr}</span>',
+                'class="ev-meta"', f"#{e_pr}", "尝试次数",
+                f'<span class="k">尝试次数</span><span class="v">1</span>',
+                f'<span class="ev-id">#{e_pr}</span>',
+                f'<nav class="crumb"><a href="/events">活动</a> / #{e_pr}</nav>',
+                'class="chip-link" href="/prs">PR 列表</a>',
+                'class="chip-link" href="/approvals">全部审批</a>',
+                'class="chip-link" href="/outbox?st=all">发件箱</a>',
+                '<span class="code-chip">github_issue</span>',
+                'href="https://github.com/cmyyy/wick/issues/10" '
+                'target="_blank" rel="noopener">cmyyy/wick#10</a>',
                 'href="https://github.com/cmyyy/wick/pull/4242"',
                 ">PR #4242</a>",
                 'class="ev-stats"', "花费", "¥0.86",
                 "调用", ">2<", "Tokens", "1.2k", "耗时",
                 'class="ev-judge"', 'class="ev-kv"',
-                "判定 auto", 'title="改动小而可逆"',
-                "复核 auto", 'title="只读了看板代码"', "自检 12/12",
-                '<details class="fold fold-inline">', "<summary>复核理由</summary>",
+                "风险 自动", 'title="改动小而可逆"',
+                "复核 自动", 'title="只读了看板代码"', "自检 12/12",
+                'class="badge done">已批准</span>',
+                '<details class="fold fold-inline">', "<summary>查看理由</summary>",
                 "<p>只读了看板代码</p>",
                 'class="diff-bar"', 'class="diff-seg add"',
                 'class="diff-seg del"', ">+12<", ">-3<",
@@ -543,10 +555,26 @@ def _selftest() -> int:
                 'class="dump"',
                 "已提 PR #4242",
                 "<h3>结论</h3>",
-                'class="bento"', "github_issue cmyyy/wick#10",
+                'class="bento"',
                 "创建", "更新",
             ):
                 assert marker in detail_html, (marker, detail_html[:800])
+            detail_failed_crumb = render_event_page(data, e_pr, "failed")
+            assert detail_failed_crumb is not None
+            assert ('<a href="/events?st=failed">活动 · 执行失败</a>'
+                    f' / #{e_pr}</nav>') in detail_failed_crumb
+            detail_bad_crumb = render_event_page(data, e_pr, "bogus")
+            assert detail_bad_crumb is not None
+            assert '<a href="/events">活动</a>' in detail_bad_crumb
+            assert 'href="/events?st=bogus"' not in detail_bad_crumb
+            detail_wait = render_event_page(data, e_wait)
+            assert detail_wait is not None
+            for marker in ("风险 需确认", 'title="要人看一眼"',
+                           "复核 需人工", "<summary>查看理由</summary>",
+                           "<p>不确定</p>",
+                           'class="badge wait">待批准</span>',
+                           "未投递"):
+                assert marker in detail_wait, (marker, detail_wait[:800])
             assert detail_html.count('class="lnode') == 5, detail_html
             assert detail_html.count('class="lnode done"') == 5, detail_html
             assert ('<span class="jlabel">执行</span>'
@@ -555,7 +583,10 @@ def _selftest() -> int:
             assert "≈ $" not in detail_html
             assert "来源 GitHub issue" not in detail_html, detail_html
             assert 'class="chips ev-chips"' not in detail_html
-            assert "grid-template-columns:repeat(4,1fr)" in _CSS
+            assert "grid-template-columns:repeat(4,minmax(96px,1fr))" in _CSS
+            assert ".ev-stat .v{" in _CSS and "white-space:nowrap" in _CSS
+            assert ".ev-judge .fold{margin-left:6px}" in _CSS
+            assert ".crumb{" in _CSS and "font-size:12px;color:var(--muted)" in _CSS
             assert ".ev-meta .ev-badge{border:0" in _CSS
             assert "height:5px;border-radius:3px" in _CSS
             assert "<h2>判定</h2>" not in detail_html
@@ -580,6 +611,7 @@ def _selftest() -> int:
                 events_failed.count('<div class="row progress-row failed"')
             assert ">—<" not in events_failed
             assert "失败的活" in events_failed and "等待批准的活" not in events_failed
+            assert f'href="/event?id={e_fail}&amp;from=failed"' in events_failed
             assert '<a class="on" href="/events?st=failed">执行失败 4</a>' in events_failed
             assert "待批准" in events_failed and "等审批" not in events_failed
             assert events_failed.count("共 4 条 · 第 1 / 1 页") == 1
@@ -683,6 +715,8 @@ def _selftest() -> int:
             for marker in ("待你合", "最近合并 / 关闭",
                            "PR #4242", "issue #10 有 PR 那条", "待你合",
                            'href="https://github.com/cmyyy/wick/pull/4242"',
+                           f'href="/event?id={e_pr}">事件</a>',
+                           '<div class="pr-row">',
                            "显示最近 20 条", 'class="pr-row"', 'class="bento"'):
                 assert marker in prs_html, (marker, prs_html[:800])
             assert "没有 —— PR 都合了" not in prs_html
@@ -857,6 +891,11 @@ def _selftest() -> int:
             assert "判定与审批" not in fail_detail
             assert "<h3>错误</h3>" in fail_detail
             assert "<h3>审批</h3>" in fail_detail and "<h3>投递</h3>" in fail_detail
+            assert "未投递" in fail_detail
+            assert ('class="chip-link" href="/approvals">全部审批</a>'
+                    in fail_detail)
+            assert ('class="chip-link" href="/outbox?st=all">发件箱</a>'
+                    in fail_detail)
             assert "None" not in fail_detail
 
             assert render_event_page(data, 999999) is None
@@ -963,6 +1002,12 @@ def _selftest() -> int:
                 detail_body = detail_resp.read().decode("utf-8")
                 assert detail_resp.status == 200
                 assert 'aria-current="page" href="/events">活动</a>' in detail_body
+                hc.request("GET", f"/event?id={e_pr}&from=failed")
+                from_resp = hc.getresponse()
+                from_body = from_resp.read().decode("utf-8")
+                assert from_resp.status == 200
+                assert ('<a href="/events?st=failed">活动 · 执行失败</a>'
+                        in from_body)
                 hc.request("GET", "/approvals")
                 approvals_resp = hc.getresponse()
                 approvals_body = approvals_resp.read().decode("utf-8")
@@ -1057,7 +1102,7 @@ def _selftest() -> int:
                 ("spend", spend_html, "spend"),
                 ("prs", prs_html, "prs"),
                 ("approvals", approvals_html, "approvals"),
-                ("outbox", outbox_html, None),
+                ("outbox", outbox_html, "outbox"),
             ):
                 assert_sidebar(page, active)
                 assert 'class="crumbs"' not in page, name
