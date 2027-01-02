@@ -17,6 +17,7 @@ from .widgets import _event_badge, _ghost_button_html, _progress_row_html, _subp
 
 EVENT_FILTERS = (
     ("all", "全部"),
+    ("done", "完成"),
     ("open", "PR 待合"),
     ("merged", "已合并"),
     ("closed", "已关闭"),
@@ -29,6 +30,7 @@ EVENT_FILTER_KEYS = {key for key, _ in EVENT_FILTERS}
 # badge palette (merged/closed/other grey, open/wait amber, fail red).
 EVENT_STATUS_GROUPS = (
     ("merged", "已合并"),
+    ("done", "完成"),
     ("open", "PR 待合"),
     ("closed", "已关闭"),
     ("fail", "执行失败"),
@@ -37,6 +39,7 @@ EVENT_STATUS_GROUPS = (
 )
 _BADGE_TO_GROUP = {
     "已合并": "merged",
+    "完成": "done",
     "PR 待合": "open",
     "已关闭": "closed",
     "执行失败": "fail",
@@ -44,6 +47,7 @@ _BADGE_TO_GROUP = {
     "待批准": "waiting",
 }
 _FILTER_TO_GROUP = {
+    "done": "done",
     "open": "open",
     "merged": "merged",
     "closed": "closed",
@@ -127,12 +131,24 @@ def _event_daily_html(rows, today: date | None = None) -> str:
             f'<div class="ev-day" title="{html.escape(tip, quote=True)}">'
             f'{peak}<span class="{cls}" style="{style}"></span></div>'
         )
+    axis_positions = [0] + list(range(5, len(days) - 1, 5)) + [len(days) - 1]
+    axis_labels = []
+    for pos in axis_positions:
+        if pos == 0:
+            label = f"{EVENT_DAILY_DAYS} 天前"
+        elif pos == len(days) - 1:
+            label = "今天"
+        else:
+            label = days[pos].strftime("%m-%d")
+        axis_labels.append(f'<span>{html.escape(label)}</span>')
     return (
         '<div class="ev-daily-wrap">'
-        f'<div class="ev-daily-label">近 {EVENT_DAILY_DAYS} 天活动</div>'
-        f'<div class="ev-daily">{"".join(bars)}</div>'
-        f'<div class="ev-daily-axis"><span>{EVENT_DAILY_DAYS} 天前</span>'
-        '<span>今天</span></div>'
+        '<div class="ev-daily">'
+        '<span class="ev-daily-gridline" style="bottom:50%"></span>'
+        '<span class="ev-daily-gridline" style="bottom:100%"></span>'
+        f'{"".join(bars)}'
+        '</div>'
+        f'<div class="ev-daily-axis">{"".join(axis_labels)}</div>'
         '</div>'
     )
 

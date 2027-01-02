@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import re
 from datetime import date, datetime, timedelta, timezone
 
 from .data import (
@@ -277,14 +278,10 @@ def _journey_html(conn: sqlite3.Connection | None) -> str:
     for row in pending_rows:
         lanes.append(_journey_lane_pending_html(conn, row))
 
-    if running or pending_rows:
-        meta = f"{len(running)} 在跑 · {pending_total} 待领"
-    else:
-        meta = "空闲"
-    if lanes:
-        body = f'<div class="journey-lanes">{"".join(lanes)}</div>'
-    else:
-        body = ''
+    if not lanes:
+        return ""
+    meta = f"{len(running)} 在跑 · {pending_total} 待领"
+    body = f'<div class="journey-lanes">{"".join(lanes)}</div>'
     return (
         '<section class="card span-12" id="journey">'
         '<div class="card-head">'
@@ -429,12 +426,12 @@ def _heat_level(count: int) -> int:
 
 
 def _pr_heatmap_html(conn: sqlite3.Connection | None,
-                     today: date | None = None) -> str:
-    """Last-12-month PR calendar: 52 week columns x 7 weekday rows."""
+                     today: date | None = None, weeks: int = 13) -> str:
+    """PR calendar: `weeks` week columns x 7 weekday rows (13 = 90 days)."""
     today_local = today or datetime.now().astimezone().date()
-    weeks = 52
     grid_end = today_local + timedelta(days=6 - today_local.weekday())
     grid_start = grid_end - timedelta(days=weeks * 7 - 1)
+    count_start = min(grid_start, today_local - timedelta(days=364))
 
     counts: dict[date, int] = {}
     seen: set[str] = set()
@@ -442,7 +439,7 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
     for number, ts in created.items():
         seen.add(number)
         day = ts.astimezone().date()
-        if day < grid_start or day > today_local:
+        if day < count_start or day > today_local:
             continue
         counts[day] = counts.get(day, 0) + 1
     rows = _query(
@@ -458,7 +455,7 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
         if ts is None:
             continue
         day = ts.astimezone().date()
-        if day < grid_start or day > today_local:
+        if day < count_start or day > today_local:
             continue
         match = _PR_NUMBER.search(url)
         key = match.group(1) if match else url
@@ -481,8 +478,18 @@ def _pr_heatmap_html(conn: sqlite3.Connection | None,
                 f'data-tip="{html.escape(tip, quote=True)}"></span>'
             )
 
+    months: list[tuple[int, int]] = []
+    cursor = date(grid_start.year, grid_start.month, 1)
+    last_visible = min(grid_end, today_local)
+    last_month = (last_visible.year, last_visible.month)
+    while (cursor.year, cursor.month) <= last_month:
+        months.append((cursor.year, cursor.month))
+        if cursor.month == 12:
+            cursor = date(cursor.year + 1, 1, 1)
+        else:
+            cursor = date(cursor.year, cursor.month + 1, 1)
     month_labels = "".join(
-        f'<span class="heat-month">{m}月</span>' for m in range(1, 13)
+        f'<span class="heat-month">{m}月</span>' for _y, m in months
     )
     weekday_labels = "".join(
         f'<span style="grid-row:{index + 1}">{label}</span>'
@@ -807,6 +814,15 @@ _OUTBOX_BADGES = {
     "throttled": ("throttled", "限流"),
 }
 
+_PR_LINK_RE = re.compile(r"https://github\.com/cmyyy/wick/pull/(\d+)")
+_ISSUE_LINK_RE = re.compile(r"https://github\.com/cmyyy/wick/issues/(\d+)")
+
+
+def _short_urls(text: str) -> str:
+    """Shorten GitHub PR/issue URLs to compact references for display."""
+    text = _PR_LINK_RE.sub(r"PR #\1", text)
+    return _ISSUE_LINK_RE.sub(r"#\1", text)
+
 
 def _outbox_card_html(conn: sqlite3.Connection | None) -> str:
     """「发件箱」card: sent/failed chips and newest deliveries."""
@@ -851,7 +867,7 @@ def _outbox_card_html(conn: sqlite3.Connection | None) -> str:
                 '<div class="ob-row">'
                 f'<span class="badge {badge_cls}">{html.escape(badge_text)}</span>'
                 f'<span class="ob-body" title="{html.escape(raw_body, quote=True)}">'
-                f'{html.escape(_clip(raw_body, 120))}</span>'
+                f'{html.escape(_clip(_short_urls(raw_body), 120))}</span>'
                 f'{event_html}'
                 f'{when}'
                 '</div>'

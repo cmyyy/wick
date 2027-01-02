@@ -7,7 +7,12 @@ from pathlib import Path
 
 from .data import _query, connect_ro
 from .fmt import _local_time, _parse_ts, _relative_time
-from .widgets import _OUTBOX_BADGES, _ghost_button_html, _subpage_html
+from .widgets import (
+    _OUTBOX_BADGES,
+    _ghost_button_html,
+    _short_urls,
+    _subpage_html,
+)
 
 OUTBOX_PAGE_SIZE = 20
 OUTBOX_FILTERS = (
@@ -95,7 +100,7 @@ def _outbox_page_html(conn: sqlite3.Connection | None, st: str = "all",
                 f'<span class="badge {badge_cls}">{html.escape(badge_text)}</span>'
                 f'{attempts_html}</span>'
                 f'<span class="ob-body" title="{html.escape(raw_body, quote=True)}">'
-                f'{html.escape(raw_body)}</span>'
+                f'{html.escape(_short_urls(raw_body))}</span>'
                 f'{event_html}'
                 f'{when}'
             )
