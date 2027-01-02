@@ -68,8 +68,19 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
             rows.append(_row(number, info, scope, title,
                              '<span class="badge wait">待你合</span>'))
         open_body = "\n".join(rows)
+        open_section = (
+            '<section class="card span-12" id="prs-open">'
+            '<div class="card-head"><h2>待你合</h2></div>'
+            f'<div class="body">{open_body}</div>'
+            '</section>'
+        )
     else:
-        open_body = '<p class="empty">无待合 PR</p>'
+        open_section = (
+            '<section class="card span-12" id="prs-open">'
+            '<div class="card-head"><h2>待你合</h2>'
+            '<span class="card-meta">无待合 PR</span></div>'
+            '</section>'
+        )
 
     recent_nums = [int(n) for n, s in pr_states.items()
                    if s in ("merged", "closed") and n.isdigit()]
@@ -96,10 +107,7 @@ def _prs_page_html(conn: sqlite3.Connection | None) -> str:
         recent_body = '<p class="empty">无记录</p>'
 
     body = (
-        '<section class="card span-12" id="prs-open">'
-        '<div class="card-head"><h2>待你合</h2></div>'
-        f'<div class="body">{open_body}</div>'
-        '</section>'
+        f'{open_section}'
         '<section class="card span-12" id="prs-recent">'
         '<div class="card-head"><h2>最近合并 / 关闭</h2></div>'
         f'<div class="body">{recent_body}</div>'

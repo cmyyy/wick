@@ -59,11 +59,12 @@ def _selftest() -> int:
             missing_html = render_page(missing)
             assert not missing.exists(), "看板不该创建数据库文件"
             assert_sidebar(missing_html, "home")
-            for marker in ("今日花费", "待合 PR", "近 30 天", "在途任务",
+            for marker in ("今日花费", "待合 PR", "近 30 天",
                            "每日 PR", "发件箱", "最近活动",
                            "告警", "无未恢复告警", "还没有 PR 状态",
-                           'id="journey"'):
+                           "在途任务 空闲"):
                 assert marker in missing_html, (marker, missing_html[:600])
+            assert 'id="journey"' not in missing_html
             for banned in ("PR 都合了", "队列空了", "≈ $", "等待新 issue",
                            "状态更新于 刚刚", "查看全部", "修改"):
                 assert banned not in missing_html, banned
@@ -77,12 +78,13 @@ def _selftest() -> int:
             empty_html = render_page(empty)
             assert digest(empty) == empty_before, "空库渲染改动了数据库文件"
             assert_sidebar(empty_html, "home")
-            for marker in ('id="journey"', "空闲",
+            for marker in ("在途任务 空闲",
                            "（暂无决定）",
                            '<a class="fail-num" href="/events?st=failed">0</a>',
                            "还没有投递", "全部 0", "无未恢复告警",
                            'class="alarm-bar"'):
                 assert marker in empty_html, (marker, empty_html[:600])
+            assert 'id="journey"' not in empty_html
             assert "最近告警" not in empty_html
             assert "近 30 天人工决定" not in empty_html
             assert 'class="now' not in empty_html
@@ -328,6 +330,8 @@ def _selftest() -> int:
                            "状态更新于 刚刚", "查看全部", "修改",
                            "最近活动 · 最近 5 条", "Inbox · 待领", "<h2>Outbox</h2>"):
                 assert banned not in data_html, banned
+            assert 'id="alarm"' in data_html
+            assert "在途任务 空闲" not in data_html
             assert "第一行错误" not in data_html
             assert "第二行不该出现" not in data_html
             assert "old-fail-1" not in data_html
@@ -376,6 +380,22 @@ def _selftest() -> int:
             assert 'class="badge failed">投递失败</span>' in data_html
             outbox_html = render_outbox_page(data)
             assert_sidebar(outbox_html)
+            # Shortened URLs in body, original kept in title.
+            url_db = root / "outbox-url.db"
+            uconn = dbmod.connect(url_db)
+            e_u, _ = dbmod.enqueue(uconn, "manual", "url", {"title": "url"})
+            url_body = ("进展 · 已提 PR: https://github.com/cmyyy/wick/pull/304"
+                        " · issue https://github.com/cmyyy/wick/issues/305")
+            assert dbmod.add_delivery(uconn, e_u, url_body) is not None
+            uconn.commit()
+            uconn.close()
+            url_home = render_page(url_db)
+            assert "PR #304" in url_home and ">#305<" not in url_home
+            assert f'title="{url_body}"' in url_home
+            assert "进展 · 已提 PR: PR #304 · issue #305" in url_home
+            url_page = render_outbox_page(url_db)
+            assert "进展 · 已提 PR: PR #304 · issue #305" in url_page
+            assert f'title="{url_body}"' in url_page
             for marker in (
                 "<h2>发件箱</h2>",
                 'href="/outbox?st=all"', 'href="/outbox?st=sent"',
@@ -410,7 +430,7 @@ def _selftest() -> int:
             bad_outbox = render_outbox_page(data, "bogus")
             assert '<a class="on" href="/outbox?st=all">全部</a>' in bad_outbox
 
-            # Heatmap: 52 weeks * 7 rows = 364 cells; teal 5 levels.
+            # Heatmap: default 90 days = 13 weeks * 7 rows; ?heat=all = 52 weeks.
             heat_today = date(2026, 12, 27)
             heat_page = render_page(data, today=heat_today)
             heat_block = heat_page.split('<section class="card span-12" id="heatmap">', 1)[1] \
@@ -418,15 +438,32 @@ def _selftest() -> int:
             assert "<h2>每日 PR</h2>" in heat_block, heat_block
             heat_grid = heat_block.split('<div class="heat-grid">', 1)[1] \
                 .split("</div>", 1)[0]
-            assert heat_grid.count('class="heat-cell ') == 364, \
+            assert heat_grid.count('class="heat-cell ') == 13 * 7, \
                 heat_grid.count('class="heat-cell ')
-            assert "--weeks:52" in heat_block
-            assert heat_grid.count("title=") == 364
-            assert heat_block.count('class="heat-month"') == 12
-            for month in range(1, 13):
+            assert "--weeks:13" in heat_block
+            assert '<a class="on" href="/?heat=90">近 90 天</a>' in heat_block
+            assert '<a href="/?heat=all">全年</a>' in heat_block
+            assert heat_grid.count("title=") == 13 * 7
+            assert heat_block.count('class="heat-month"') == 4
+            for month in (9, 10, 11, 12):
                 assert f">{month}月</span>" in heat_block, month
             assert "少" in heat_block and "多" in heat_block
             assert 'class="heat-weekdays"' in heat_block
+
+            heat_all_page = render_page(data, today=heat_today, heat="all")
+            heat_all_block = heat_all_page.split(
+                '<section class="card span-12" id="heatmap">', 1)[1] \
+                .split("</section>", 1)[0]
+            heat_all_grid = heat_all_block.split('<div class="heat-grid">', 1)[1] \
+                .split("</div>", 1)[0]
+            assert heat_all_grid.count('class="heat-cell ') == 52 * 7, \
+                heat_all_grid.count('class="heat-cell ')
+            assert "--weeks:52" in heat_all_block
+            assert '<a href="/?heat=90">近 90 天</a>' in heat_all_block
+            assert '<a class="on" href="/?heat=all">全年</a>' in heat_all_block
+            assert heat_all_block.count('class="heat-month"') == 13
+            assert heat_all_block.count('class="heat-cell ') != \
+                heat_block.count('class="heat-cell ')
 
             # #268: heatmap counts PR creation days from github:pr_states.
             heat_pr_db = root / "heat-pr.db"
@@ -505,12 +542,11 @@ def _selftest() -> int:
                    '<span class="jlabel">执行</span></div>' in journey_block
             assert 'class="jstep current" aria-current="step"><span class="jdot"></span>' \
                    '<span class="jlabel">自检</span></div>' in journey_block
-            # Empty journey.
+            # Empty journey: card hidden, idle meta sits on the alarm header.
             ej_h = render_page(empty)
-            ej_block = ej_h.split('<section class="card span-12" id="journey">', 1)[1] \
-                .split("</section>", 1)[0]
-            assert "空闲" in ej_block and "无在途事件" not in ej_block
-            assert 'class="journey-lane' not in ej_block
+            assert 'id="journey"' not in ej_h
+            assert "在途任务 空闲" in ej_h
+            assert 'class="journey-lane' not in ej_h
 
             # ---------------------------------------------------------- detail
             detail_html = render_event_page(data, e_pr)
@@ -599,9 +635,14 @@ def _selftest() -> int:
             assert "无记录" in events_merged
             assert "共 0 条 · 第 1 / 1 页" in events_merged
 
+            events_done = render_events_page(data, "done", 1)
+            assert "昨日花费" in events_done
+            assert '<a class="on" href="/events?st=done">完成 1</a>' in events_done
+            assert "共 1 条 · 第 1 / 1 页" in events_done
+
             events_other = render_events_page(data, "other", 1)
-            assert "其他 <b>28</b>" in events_other
-            assert "共 28 条 · 第 1 / 2 页" in events_other
+            assert "其他 <b>27</b>" in events_other
+            assert "共 27 条 · 第 1 / 2 页" in events_other
             assert events_other.count('class="row progress-row') == 25
             assert events_other.count('<div class="row progress-row') == 25
             assert "正在跑" in events_other and "失败的活" not in events_other
@@ -625,23 +666,31 @@ def _selftest() -> int:
             events_bad = render_events_page(data, "bogus", 0)
             assert "共 34 条 · 第 1 / 2 页" in events_bad
             for marker in ('class="ev-status-bar"',
+                           'class="ev-status-seg done"',
                            'class="ev-status-seg open"',
                            'class="ev-status-seg fail"',
                            'class="ev-status-seg waiting"',
                            'class="ev-status-seg other"',
                            'class="ev-status-swatch merged"',
+                           'class="ev-status-swatch done"',
                            'class="ev-status-swatch open"',
                            'class="ev-status-swatch closed"',
                            'class="ev-status-swatch fail"',
                            'class="ev-status-swatch waiting"',
                            'class="ev-status-swatch other"',
                            'class="ev-status-key"',
-                           "已合并 <b>0</b>", "PR 待合 <b>1</b>", "已关闭 <b>0</b>",
-                           "执行失败 <b>4</b>", "待批准 <b>1</b>", "其他 <b>28</b>",
+                           "已合并 <b>0</b>", "完成 <b>1</b>", "PR 待合 <b>1</b>",
+                           "已关闭 <b>0</b>",
+                           "执行失败 <b>4</b>", "待批准 <b>1</b>", "其他 <b>27</b>",
                            "近 30 天活动", 'class="ev-day"',
                            'class="ev-daily-axis"', "30 天前", "今天",
+                           'class="ev-daily-gridline"',
                            '<h2>状态分布</h2>'):
                 assert marker in events_p1, (marker, events_p1[:800])
+            assert "ev-daily-label" not in events_p1
+            ev_axis = events_p1.split('<div class="ev-daily-axis">', 1)[1] \
+                .split("</div>", 1)[0]
+            assert ev_axis.count("<span>") == 7, ev_axis
             assert 'class="pager pager-bottom"' not in events_p1
             assert "等审批" not in events_p1
             assert events_p1.count("共 34 条 · 第 1 / 2 页") == 1
@@ -658,7 +707,7 @@ def _selftest() -> int:
             approvals_html = render_approvals_page(data)
             assert_sidebar(approvals_html, "approvals")
             for marker in (
-                "<h2>待批准</h2>", "最近的",
+                "<h2>待批准</h2>", "最近决定",
                 "近 30 天决定占比", 'class="dec-bar"',
                 'class="dec-seg auto"', 'class="dec-seg human"',
                 'class="dec-seg reject"',
@@ -702,13 +751,14 @@ def _selftest() -> int:
                 "每日花费 · 近 30 天", 'class="spend-chart"',
                 'class="spend-bars"', 'class="spend-axis"',
                 'class="spend-tick"', 'class="spend-table"',
+                "最贵 10 个事件 · 全部时间",
                 "<th>日期</th>", '<th class="num">花费</th>',
                 '<th class="num">调用</th>', '<th class="num">Tokens</th>',
                 '<a class="on" href="/spend?days=30">30 天</a>',
                 'href="/spend?days=7"', 'href="/spend?days=90"',
                 f'title="{today_spend:%m-%d} · ¥0.86 · 2 次调用"',
                 'class="spend-bar today"', 'title="1,234"',
-                "最贵 10 个事件", "¥0.86", "¥4.46",
+                "¥0.86", "¥4.46",
                 f'href="/event?id={e_pr}"', 'class="spend-top-row"',
                 '<span class="spend-top-issue">#10</span>',
                 ">有 PR 那条</span>", 'class="bento"',
@@ -725,7 +775,11 @@ def _selftest() -> int:
             assert "汇总" not in spend_html
             assert '<div class="spend-yaxis">' in spend_html
             assert '<span class="spend-ymax">¥3.60</span>' in spend_html
+            assert '<span class="spend-ymid">' in spend_html
+            assert spend_html.count('class="spend-ymid"') == 2
+            assert 'class="spend-gridline"' in spend_html
             assert '<span class="spend-peak">¥3.60</span>' in spend_html
+            assert '<span class="spend-peak second"' in spend_html
             assert f'<span class="spend-tick">{today_spend:%m-%d}</span>' in spend_html
             assert "仅显示有花费的 2 天" in spend_html
             assert 'class="tiles spend-tiles"' not in spend_html
@@ -819,6 +873,8 @@ def _selftest() -> int:
             assert "PR 状态 ·" not in render_prs_page(data)
             merged_prs_html = render_prs_page(data)
             assert "无待合 PR" in merged_prs_html
+            assert '<span class="card-meta">无待合 PR</span>' in merged_prs_html
+            assert '<p class="empty">无待合 PR</p>' not in merged_prs_html
             assert "✓" not in merged_prs_html
             assert "没有 —— PR 都合了" not in merged_prs_html
             assert ">PR #4242<" in merged_prs_html
@@ -1098,6 +1154,9 @@ def _selftest() -> int:
             events_empty = render_events_page(data, "waiting", 1)
             assert "无记录" in events_empty
             assert "共 0 条 · 第 1 / 1 页" in events_empty
+            approvals_settled = render_approvals_page(data)
+            assert '<span class="card-meta">暂无待批准</span>' in approvals_settled
+            assert "暂无待批准</p>" not in approvals_settled
 
             # _event_badge semantics survive the copy change.
             assert _event_badge("done", [("approved", {
@@ -1121,7 +1180,7 @@ def _selftest() -> int:
             os.environ["WICK_USD_CNY"] = original_usd_cny
 
     print("board.py selftest OK: v6 侧边栏 + bento 12 列 / 今日花费+待合PR+近30天 / "
-          "在途任务多 lane（执行步骤）/ 每日 PR 52 周年历 / 发件箱与 /outbox 筛选 / "
+          "在途任务多 lane（执行步骤）/ 每日 PR 90 天与全年日历 / 发件箱与 /outbox 筛选 / "
           "最近活动 6 条 / 告警条 / 无美元文案 / 只读不写库 / SSE 刷新 / "
           "prefers-reduced-motion")
     return 0

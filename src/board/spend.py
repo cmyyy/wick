@@ -87,7 +87,10 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
     day_costs = [float(by_day.get(day.isoformat(), {}).get("cost", 0.0))
                  for day in day_list]
     max_cost = max(day_costs) if day_costs else 0.0
-    peak_idx = day_costs.index(max_cost) if max_cost > 0 else -1
+    nonzero = [i for i, cost in enumerate(day_costs) if cost > 0]
+    nonzero.sort(key=lambda i: day_costs[i], reverse=True)
+    peak_idx = nonzero[0] if nonzero else -1
+    second_idx = nonzero[1] if len(nonzero) > 1 else -1
     bars = []
     ticks = []
     tick_step = max(1, days // 6)
@@ -101,6 +104,7 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
             cls = f"spend-bar{today_cls}"
             style = f"height:{height:.1f}%"
         else:
+            height = 0.0
             cls = f"spend-bar zero{today_cls}"
             style = "height:2px"
         tip = f"{day:%m-%d} · {_cny(cost, rate)} · {calls} 次调用"
@@ -108,6 +112,11 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         if idx == peak_idx and max_cost > 0:
             peak_html = (f'<span class="spend-peak">'
                          f'{html.escape(_cny(max_cost, rate))}</span>')
+        elif idx == second_idx and cost > 0:
+            peak_html = (
+                f'<span class="spend-peak second" '
+                f'style="bottom:calc({height:.1f}% + 6px)">'
+                f'{html.escape(_cny(cost, rate))}</span>')
         bars.append(
             f'<div class="spend-day" title="{html.escape(tip, quote=True)}">'
             f'{peak_html}'
@@ -115,14 +124,24 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         tick = (f"{day:%m-%d}"
                 if idx % tick_step == 0 or idx == len(day_list) - 1 else "")
         ticks.append(f'<span class="spend-tick">{tick}</span>')
+    mid2 = _cny(max_cost * 2 / 3, rate)
+    mid1 = _cny(max_cost / 3, rate)
     chart_html = (
         '<div class="spend-chart">'
         '<div class="spend-plot">'
-        f'<div class="spend-yaxis"><span class="spend-ymax">'
-        f'{html.escape(_cny(max_cost, rate))}</span>'
+        '<div class="spend-yaxis">'
+        f'<span class="spend-ymax">{html.escape(_cny(max_cost, rate))}</span>'
+        f'<span class="spend-ymid">{html.escape(mid2)}</span>'
+        f'<span class="spend-ymid">{html.escape(mid1)}</span>'
         '<span class="spend-yunit">元</span></div>'
         '<div class="spend-bars-wrap">'
-        f'<div class="spend-bars">{"".join(bars)}</div>'
+        '<div class="spend-bars">'
+        '<div class="spend-grid" aria-hidden="true">'
+        '<span class="spend-gridline" style="bottom:66.7%"></span>'
+        '<span class="spend-gridline" style="bottom:33.3%"></span>'
+        '</div>'
+        f'{"".join(bars)}'
+        '</div>'
         f'<div class="spend-axis">{"".join(ticks)}</div>'
         '</div>'
         '</div>'
@@ -200,7 +219,7 @@ def _spend_page_html(conn: sqlite3.Connection | None, days: int = 30) -> str:
         '</div>'
         f'<div class="body">{chart_html}{daily_body}</div></section>'
         '<section class="card span-12" id="spend-top">'
-        '<div class="card-head"><h2>最贵 10 个事件</h2></div>'
+        '<div class="card-head"><h2>最贵 10 个事件 · 全部时间</h2></div>'
         f'<div class="body">{top_body}</div></section>'
     )
     return _subpage_html("花费", body, active="spend", conn=conn)

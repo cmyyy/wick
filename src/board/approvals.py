@@ -29,8 +29,17 @@ def _approvals_page_html(conn: sqlite3.Connection | None) -> str:
                 '</div></div>'
             )
         waiting_body = "\n".join(rows)
+        waiting_section = (
+            '<section class="card span-12" id="approval-waiting">'
+            '<div class="card-head"><h2>待批准</h2></div>'
+            f'<div class="body">{waiting_body}</div></section>'
+        )
     else:
-        waiting_body = '<p class="empty">暂无待批准</p>'
+        waiting_section = (
+            '<section class="card span-12" id="approval-waiting">'
+            '<div class="card-head"><h2>待批准</h2>'
+            '<span class="card-meta">暂无待批准</span></div></section>'
+        )
 
     recent = _query(
         conn,
@@ -71,11 +80,9 @@ def _approvals_page_html(conn: sqlite3.Connection | None) -> str:
         '<section class="card span-12" id="approval-share">'
         '<div class="card-head"><h2>近 30 天决定占比</h2></div>'
         f'<div class="body">{_decision_bar_html(conn)}</div></section>'
-        '<section class="card span-12" id="approval-waiting">'
-        '<div class="card-head"><h2>待批准</h2></div>'
-        f'<div class="body">{waiting_body}</div></section>'
+        f'{waiting_section}'
         '<section class="card span-12" id="approval-recent">'
-        '<div class="card-head"><h2>最近的</h2></div>'
+        '<div class="card-head"><h2>最近决定</h2></div>'
         f'<div class="body">{recent_body}</div></section>'
     )
     return _subpage_html("审批", body, active="approvals", conn=conn)

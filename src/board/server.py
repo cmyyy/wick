@@ -106,8 +106,9 @@ class BoardHandler(BaseHTTPRequestHandler):
             return
         params = parse_qs(parts.query)
         raw_month = (params.get("m") or [None])[0]
+        raw_heat = (params.get("heat") or [None])[0]
         page = render_page(getattr(self.server, "db_path", DEFAULT_DB),
-                           raw_month)
+                           raw_month, heat=raw_heat)
         self._send_html(page)
 
     def _send_html(self, page: str) -> None:
